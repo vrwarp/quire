@@ -1,0 +1,446 @@
+/**
+ * Zero-Allocation Main-Thread Capture Shim for the Dedicated Input Telemetry Recorder Worker.
+ *
+ * - Strictly `{ capture: true, passive: true }` listeners: never blocks WebKit's compositor
+ *   scrolling or 120 Hz ProMotion ink path.
+ * - Zero heap allocations on the hot path: writes 16 numeric Float64 values directly into a
+ *   pre-allocated 64 KB `Float64Array` chunk and transfers the `ArrayBuffer` in O(1) zero-copy
+ *   to `inputRecorder.worker.ts` (which recycles buffers back into `pool`).
+ * - Completely dormant (zero listeners, zero worker) unless enabled via `settings.recordInputTrace`.
+ */
+
+import {
+  ArbitrationDecision,
+  CHUNK_CAPACITY,
+  InputEventKind,
+  InputFlagBits,
+  InputTypeCode,
+  RECORD_STRIDE,
+  encodePointerType,
+  type ArbitrationDecisionCode,
+  type InputEventKindCode,
+  type InputRecorderFromWorkerMessage,
+  type InputRecorderStats,
+  type InputRecorderToWorkerMessage,
+  type InputTraceMeta,
+  type InputTypeCodeValue,
+} from './inputRecorderProtocol';
+
+type SafariGestureEvent = Event & { scale?: number; clientX?: number; clientY?: number };
+
+export class InputTraceRecorder {
+  private worker: Worker | null = null;
+  private active = false;
+  private target: HTMLElement | null = null;
+  private getContextFlags: (() => number) | null = null;
+
+  private activeBuf: Float64Array = new Float64Array(CHUNK_CAPACITY * RECORD_STRIDE);
+  private writeCount = 0;
+  private pool: Float64Array[] = [new Float64Array(CHUNK_CAPACITY * RECORD_STRIDE)];
+  private idleFlushTimer = 0;
+
+  private reqSeq = 1;
+  private pendingStats = new Map<number, (stats: InputRecorderStats) => void>();
+  private pendingExport = new Map<
+    number,
+    (res: { blob: Blob; filename: string; recordCount: number }) => void
+  >();
+
+  get isActive(): boolean {
+    return this.active;
+  }
+
+  private ensureWorker(): Worker | null {
+    if (this.worker) return this.worker;
+    if (typeof Worker === 'undefined') return null;
+    try {
+      const worker = new Worker(
+        new URL('../workers/inputRecorder.worker.ts', import.meta.url),
+        { type: 'module', name: 'quire-input-recorder' }
+      );
+      worker.onmessage = (ev: MessageEvent<InputRecorderFromWorkerMessage>) => {
+        const msg = ev.data;
+        if (!msg) return;
+        if (msg.type === 'recycle') {
+          if (this.pool.length < 4 && msg.buffer.byteLength === CHUNK_CAPACITY * RECORD_STRIDE * 8) {
+            this.pool.push(new Float64Array(msg.buffer));
+          }
+        } else if (msg.type === 'stats') {
+          const cb = this.pendingStats.get(msg.reqId);
+          if (cb) {
+            this.pendingStats.delete(msg.reqId);
+            cb(msg.stats);
+          }
+        } else if (msg.type === 'export-result') {
+          const cb = this.pendingExport.get(msg.reqId);
+          if (cb) {
+            this.pendingExport.delete(msg.reqId);
+            const mime = msg.compressed ? 'application/gzip' : 'application/x-ndjson';
+            const ext = msg.compressed ? 'jsonl.gz' : 'jsonl';
+            const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+            const blob = new Blob([msg.buffer], { type: mime });
+            cb({
+              blob,
+              filename: `quire-input-trace-${stamp}.${ext}`,
+              recordCount: msg.recordCount,
+            });
+          }
+        }
+      };
+      this.worker = worker;
+      return worker;
+    } catch {
+      return null;
+    }
+  }
+
+  attach(target: HTMLElement, getContextFlags: () => number): void {
+    this.detach();
+    if (!this.ensureWorker()) return;
+
+    this.target = target;
+    this.getContextFlags = getContextFlags;
+    this.active = true;
+
+    const opts: AddEventListenerOptions = { capture: true, passive: true };
+    target.addEventListener('pointerdown', this.onPointerDown, opts);
+    target.addEventListener('pointermove', this.onPointerMove, opts);
+    target.addEventListener('pointerup', this.onPointerUp, opts);
+    target.addEventListener('pointercancel', this.onPointerCancel, opts);
+    target.addEventListener('touchstart', this.onTouchStart, opts);
+    target.addEventListener('touchmove', this.onTouchMove, opts);
+    target.addEventListener('touchend', this.onTouchEnd, opts);
+    target.addEventListener('touchcancel', this.onTouchCancel, opts);
+    target.addEventListener('gesturestart', this.onGestureStart, opts);
+    target.addEventListener('gesturechange', this.onGestureChange, opts);
+    target.addEventListener('gestureend', this.onGestureEnd, opts);
+  }
+
+  detach(): void {
+    if (this.target) {
+      const target = this.target;
+      target.removeEventListener('pointerdown', this.onPointerDown, true);
+      target.removeEventListener('pointermove', this.onPointerMove, true);
+      target.removeEventListener('pointerup', this.onPointerUp, true);
+      target.removeEventListener('pointercancel', this.onPointerCancel, true);
+      target.removeEventListener('touchstart', this.onTouchStart, true);
+      target.removeEventListener('touchmove', this.onTouchMove, true);
+      target.removeEventListener('touchend', this.onTouchEnd, true);
+      target.removeEventListener('touchcancel', this.onTouchCancel, true);
+      target.removeEventListener('gesturestart', this.onGestureStart, true);
+      target.removeEventListener('gesturechange', this.onGestureChange, true);
+      target.removeEventListener('gestureend', this.onGestureEnd, true);
+    }
+    this.flush();
+    window.clearTimeout(this.idleFlushTimer);
+    this.target = null;
+    this.getContextFlags = null;
+    this.active = false;
+  }
+
+  /** Zero-allocation arbitration decision marker correlated with raw Safari events. */
+  recordDecision(
+    decision: ArbitrationDecisionCode,
+    pointerId = 0,
+    x = 0,
+    y = 0,
+    inputType: InputTypeCodeValue = InputTypeCode.UNKNOWN
+  ): void {
+    if (!this.active) return;
+    const now = performance.now();
+    const ctxFlags = this.getContextFlags ? this.getContextFlags() : 0;
+    this.pushRaw(
+      now,
+      now,
+      InputEventKind.DECISION,
+      pointerId,
+      inputType,
+      x,
+      y,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      ctxFlags,
+      decision
+    );
+  }
+
+  flush(): void {
+    if (this.writeCount === 0 || !this.worker) return;
+    const count = this.writeCount;
+    const bufToSend = this.activeBuf;
+    this.activeBuf =
+      this.pool.pop() ?? new Float64Array(CHUNK_CAPACITY * RECORD_STRIDE);
+    this.writeCount = 0;
+
+    const msg: InputRecorderToWorkerMessage = {
+      type: 'chunk',
+      buffer: bufToSend.buffer as ArrayBuffer,
+      count,
+    };
+    this.worker.postMessage(msg, [bufToSend.buffer]);
+  }
+
+  async getStats(): Promise<InputRecorderStats | null> {
+    const worker = this.ensureWorker();
+    if (!worker) return null;
+    this.flush();
+    const reqId = this.reqSeq++;
+    return new Promise((resolve) => {
+      this.pendingStats.set(reqId, resolve);
+      worker.postMessage({ type: 'stats', reqId } satisfies InputRecorderToWorkerMessage);
+    });
+  }
+
+  async exportTrace(
+    extraMeta?: Partial<InputTraceMeta>,
+    compress = true
+  ): Promise<{ blob: Blob; filename: string; recordCount: number } | null> {
+    const worker = this.ensureWorker();
+    if (!worker) return null;
+    this.flush();
+    const reqId = this.reqSeq++;
+    const meta: InputTraceMeta = {
+      exportedAt: new Date().toISOString(),
+      userAgent: typeof navigator !== 'undefined' ? navigator.userAgent : 'unknown',
+      platform: typeof navigator !== 'undefined' ? navigator.platform : 'unknown',
+      dpr: typeof window !== 'undefined' ? window.devicePixelRatio || 1 : 1,
+      viewportW: typeof window !== 'undefined' ? window.innerWidth : 0,
+      viewportH: typeof window !== 'undefined' ? window.innerHeight : 0,
+      standalone:
+        typeof window !== 'undefined' &&
+        (window.matchMedia?.('(display-mode: standalone)').matches ||
+          Boolean((navigator as Navigator & { standalone?: boolean }).standalone)),
+      ...extraMeta,
+    };
+    return new Promise((resolve) => {
+      this.pendingExport.set(reqId, resolve);
+      worker.postMessage({
+        type: 'export',
+        reqId,
+        compress,
+        meta,
+      } satisfies InputRecorderToWorkerMessage);
+    });
+  }
+
+  clear(): void {
+    this.writeCount = 0;
+    const worker = this.ensureWorker();
+    worker?.postMessage({ type: 'clear' } satisfies InputRecorderToWorkerMessage);
+  }
+
+  private scheduleIdleFlush(): void {
+    window.clearTimeout(this.idleFlushTimer);
+    this.idleFlushTimer = window.setTimeout(() => {
+      this.flush();
+    }, 750);
+  }
+
+  private pushRaw(
+    perfNow: number,
+    eventTs: number,
+    kind: InputEventKindCode,
+    id: number,
+    inputType: InputTypeCodeValue,
+    x: number,
+    y: number,
+    pressure: number,
+    width: number,
+    height: number,
+    altitude: number,
+    azimuth: number,
+    buttons: number,
+    countOrScale: number,
+    flags: number,
+    decision: ArbitrationDecisionCode
+  ): void {
+    const buf = this.activeBuf;
+    const o = this.writeCount * RECORD_STRIDE;
+    buf[o] = perfNow;
+    buf[o + 1] = eventTs;
+    buf[o + 2] = kind;
+    buf[o + 3] = id;
+    buf[o + 4] = inputType;
+    buf[o + 5] = x;
+    buf[o + 6] = y;
+    buf[o + 7] = pressure;
+    buf[o + 8] = width;
+    buf[o + 9] = height;
+    buf[o + 10] = altitude;
+    buf[o + 11] = azimuth;
+    buf[o + 12] = buttons;
+    buf[o + 13] = countOrScale;
+    buf[o + 14] = flags;
+    buf[o + 15] = decision;
+    this.writeCount += 1;
+
+    if (this.writeCount >= CHUNK_CAPACITY) {
+      this.flush();
+    }
+  }
+
+  private recordPointerEvent(e: PointerEvent, kind: InputEventKindCode): void {
+    const now = performance.now();
+    const ctxFlags = this.getContextFlags ? this.getContextFlags() : 0;
+    const baseFlags =
+      ctxFlags |
+      (e.isPrimary ? InputFlagBits.IS_PRIMARY : 0) |
+      (e.defaultPrevented ? InputFlagBits.DEFAULT_PREVENTED : 0);
+    const pType = encodePointerType(e.pointerType);
+
+    if (kind === InputEventKind.POINTER_MOVE && typeof e.getCoalescedEvents === 'function') {
+      const coalesced = e.getCoalescedEvents();
+      if (coalesced && coalesced.length > 0) {
+        const len = coalesced.length;
+        const cFlags = baseFlags | InputFlagBits.IS_COALESCED;
+        for (let i = 0; i < len; i++) {
+          const pe = coalesced[i] as PointerEvent & {
+            altitudeAngle?: number;
+            azimuthAngle?: number;
+          };
+          this.pushRaw(
+            now,
+            pe.timeStamp || e.timeStamp || 0,
+            kind,
+            pe.pointerId ?? e.pointerId,
+            pType,
+            pe.clientX,
+            pe.clientY,
+            pe.pressure || 0,
+            pe.width || 0,
+            pe.height || 0,
+            pe.altitudeAngle ?? 0,
+            pe.azimuthAngle ?? 0,
+            pe.buttons ?? e.buttons,
+            len,
+            cFlags,
+            ArbitrationDecision.NONE
+          );
+        }
+        return;
+      }
+    }
+
+    const anyE = e as PointerEvent & { altitudeAngle?: number; azimuthAngle?: number };
+    this.pushRaw(
+      now,
+      e.timeStamp || 0,
+      kind,
+      e.pointerId,
+      pType,
+      e.clientX,
+      e.clientY,
+      e.pressure || 0,
+      e.width || 0,
+      e.height || 0,
+      anyE.altitudeAngle ?? 0,
+      anyE.azimuthAngle ?? 0,
+      e.buttons,
+      1,
+      baseFlags,
+      ArbitrationDecision.NONE
+    );
+  }
+
+  private recordTouchEvent(e: TouchEvent, kind: InputEventKindCode): void {
+    const now = performance.now();
+    const ctxFlags =
+      (this.getContextFlags ? this.getContextFlags() : 0) |
+      (e.defaultPrevented ? InputFlagBits.DEFAULT_PREVENTED : 0);
+    const totalTouches = e.touches.length;
+    const changed = e.changedTouches;
+    for (let i = 0; i < changed.length; i++) {
+      const t = changed[i] as Touch & {
+        touchType?: string;
+        altitudeAngle?: number;
+        azimuthAngle?: number;
+      };
+      const tType =
+        t.touchType === 'stylus' ? InputTypeCode.STYLUS_TOUCH : InputTypeCode.TOUCH;
+      this.pushRaw(
+        now,
+        e.timeStamp || 0,
+        kind,
+        t.identifier,
+        tType,
+        t.clientX,
+        t.clientY,
+        t.force || 0,
+        (t.radiusX || 0) * 2,
+        (t.radiusY || 0) * 2,
+        t.altitudeAngle ?? 0,
+        t.azimuthAngle ?? 0,
+        0,
+        totalTouches,
+        ctxFlags,
+        ArbitrationDecision.NONE
+      );
+    }
+  }
+
+  private recordGestureEvent(ev: Event, kind: InputEventKindCode): void {
+    const e = ev as SafariGestureEvent;
+    const now = performance.now();
+    const ctxFlags =
+      (this.getContextFlags ? this.getContextFlags() : 0) |
+      (e.defaultPrevented ? InputFlagBits.DEFAULT_PREVENTED : 0);
+    this.pushRaw(
+      now,
+      e.timeStamp || 0,
+      kind,
+      0,
+      InputTypeCode.TOUCH,
+      e.clientX ?? 0,
+      e.clientY ?? 0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      e.scale ?? 1,
+      2,
+      ctxFlags,
+      ArbitrationDecision.NONE
+    );
+  }
+
+  private onPointerDown = (e: PointerEvent) =>
+    this.recordPointerEvent(e, InputEventKind.POINTER_DOWN);
+  private onPointerMove = (e: PointerEvent) =>
+    this.recordPointerEvent(e, InputEventKind.POINTER_MOVE);
+  private onPointerUp = (e: PointerEvent) => {
+    this.recordPointerEvent(e, InputEventKind.POINTER_UP);
+    this.scheduleIdleFlush();
+  };
+  private onPointerCancel = (e: PointerEvent) => {
+    this.recordPointerEvent(e, InputEventKind.POINTER_CANCEL);
+    this.scheduleIdleFlush();
+  };
+  private onTouchStart = (e: TouchEvent) =>
+    this.recordTouchEvent(e, InputEventKind.TOUCH_START);
+  private onTouchMove = (e: TouchEvent) =>
+    this.recordTouchEvent(e, InputEventKind.TOUCH_MOVE);
+  private onTouchEnd = (e: TouchEvent) => {
+    this.recordTouchEvent(e, InputEventKind.TOUCH_END);
+    if (e.touches.length === 0) this.scheduleIdleFlush();
+  };
+  private onTouchCancel = (e: TouchEvent) => {
+    this.recordTouchEvent(e, InputEventKind.TOUCH_CANCEL);
+    if (e.touches.length === 0) this.scheduleIdleFlush();
+  };
+  private onGestureStart = (e: Event) =>
+    this.recordGestureEvent(e, InputEventKind.GESTURE_START);
+  private onGestureChange = (e: Event) =>
+    this.recordGestureEvent(e, InputEventKind.GESTURE_CHANGE);
+  private onGestureEnd = (e: Event) => {
+    this.recordGestureEvent(e, InputEventKind.GESTURE_END);
+    this.scheduleIdleFlush();
+  };
+}
+
+export const inputTraceRecorder = new InputTraceRecorder();

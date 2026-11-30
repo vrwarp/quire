@@ -35,6 +35,8 @@ import {
   clearDiagnostics,
   getDiagnostics,
 } from '../engine/diagnostics';
+import { inputTraceRecorder } from '../engine/inputRecorder';
+import type { InputRecorderStats } from '../engine/inputRecorderProtocol';
 
 /* ============================================================================
    1. Lightweight 1-Screen Welcome Sheet (CUJ 1 — Zero Mandatory Sign-up)
@@ -658,13 +660,30 @@ export function SettingsModal({
   onClose: () => void;
 }) {
   const [busy, setBusy] = useState(false);
+  const [traceBusy, setTraceBusy] = useState(false);
+  const [traceStats, setTraceStats] = useState<InputRecorderStats | null>(null);
   const [showDiag, setShowDiag] = useState(false);
   const diagEntries = showDiag ? getDiagnostics() : [];
   const canShare = typeof navigator !== 'undefined' && typeof navigator.share === 'function';
   const canPickFolder = typeof window !== 'undefined' && 'showDirectoryPicker' in window;
 
+  useEffect(() => {
+    let active = true;
+    const refresh = () => {
+      void inputTraceRecorder.getStats().then((s) => {
+        if (active && s) setTraceStats(s);
+      });
+    };
+    refresh();
+    const timer = settings.recordInputTrace ? window.setInterval(refresh, 2000) : 0;
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [settings.recordInputTrace]);
+
   const handleDownloadDiag = () => {
-    const json = buildDiagnosticsReport({ storageHealth });
+    const json = buildDiagnosticsReport({ storageHealth, inputTraceStats: traceStats });
     const blob = new Blob([json], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
@@ -674,6 +693,35 @@ export function SettingsModal({
     a.click();
     a.remove();
     window.setTimeout(() => URL.revokeObjectURL(url), 4000);
+  };
+
+  const handleDownloadInputTrace = async () => {
+    setTraceBusy(true);
+    try {
+      const res = await inputTraceRecorder.exportTrace(
+        { fingerDrawMode: settings.fingerDrawMode },
+        true
+      );
+      if (!res) return;
+      const url = URL.createObjectURL(res.blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = res.filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 4000);
+      const nextStats = await inputTraceRecorder.getStats();
+      if (nextStats) setTraceStats(nextStats);
+    } finally {
+      setTraceBusy(false);
+    }
+  };
+
+  const handleClearInputTrace = async () => {
+    inputTraceRecorder.clear();
+    const nextStats = await inputTraceRecorder.getStats();
+    if (nextStats) setTraceStats(nextStats);
   };
 
   return (
@@ -794,6 +842,21 @@ export function SettingsModal({
                   onUpdateSettings({
                     ...settings,
                     showTelemetryHud: (e.target as HTMLInputElement).checked,
+                  })
+                }
+              />
+            </label>
+
+            <label style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: '13.5px' }}>
+              <span>Record Raw Touch &amp; Pen Trace (Worker)</span>
+              <input
+                id="chk-input-trace"
+                type="checkbox"
+                checked={settings.recordInputTrace}
+                onChange={(e) =>
+                  onUpdateSettings({
+                    ...settings,
+                    recordInputTrace: (e.target as HTMLInputElement).checked,
                   })
                 }
               />
@@ -999,6 +1062,50 @@ export function SettingsModal({
               Screen creates a fresh offline container with ~60% disk quota. Export a Full-Library{' '}
               <code>.quire</code> backup here before installing, then Restore it inside the Home
               Screen app.
+            </div>
+
+            <div
+              style={{
+                padding: '9px 11px',
+                borderRadius: '8px',
+                background: 'var(--surface-2)',
+                border: '1px solid var(--border-subtle)',
+                display: 'flex',
+                flexDirection: 'column',
+                gap: '6px',
+                fontSize: '12px',
+              }}
+            >
+              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+                <strong>Input Trace Recorder (1hr+ Worker)</strong>
+                <span style={{ color: 'var(--text-muted)', fontFamily: 'var(--font-mono)', fontSize: '11px' }}>
+                  {traceStats
+                    ? `${traceStats.retainedRecords.toLocaleString()} events · ${formatBytes(traceStats.retainedBytes)} (${traceStats.backend === 'opfs' ? 'OPFS' : 'RAM-gz'})`
+                    : 'Idle'}
+                </span>
+              </div>
+              <div style={{ display: 'flex', gap: '6px', alignItems: 'center' }}>
+                <button
+                  id="btn-export-input-trace"
+                  type="button"
+                  class="btn-secondary"
+                  style={{ fontSize: '12px', padding: '5px 10px', flex: 1 }}
+                  disabled={traceBusy || !traceStats || traceStats.retainedRecords === 0}
+                  onClick={() => void handleDownloadInputTrace()}
+                >
+                  {traceBusy ? 'Compressing…' : 'Export Input Trace (.jsonl.gz)'}
+                </button>
+                <button
+                  id="btn-clear-input-trace"
+                  type="button"
+                  class="btn-secondary"
+                  style={{ fontSize: '12px', padding: '5px 10px' }}
+                  disabled={traceBusy || !traceStats || traceStats.retainedRecords === 0}
+                  onClick={() => void handleClearInputTrace()}
+                >
+                  Clear Trace
+                </button>
+              </div>
             </div>
 
             <div style={{ display: 'flex', gap: '6px', alignItems: 'center' }}>
