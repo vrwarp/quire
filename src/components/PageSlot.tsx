@@ -20,6 +20,8 @@ import {
 } from '../engine/paperTemplate';
 import { pdfEngine, type PdfLinkAnnotation } from '../engine/pdfEngine';
 import { quireStorage } from '../engine/storage';
+import { inputTraceRecorder } from '../engine/inputRecorder';
+import { ArbitrationDecision, InputTypeCode } from '../engine/inputRecorderProtocol';
 
 function sameStrokeRefs(a: VectorStroke[], b: VectorStroke[]): boolean {
   if (a === b) return true;
@@ -49,7 +51,7 @@ interface PageSlotProps {
   replayTimeMs: number;
   onPointerDown: (e: PointerEvent, page: PageDescriptor, el: HTMLDivElement) => void;
   onPointerMove: (e: PointerEvent, page: PageDescriptor, el: HTMLDivElement) => void;
-  onPointerUp: (e: PointerEvent, page: PageDescriptor, el: HTMLDivElement) => void;
+  onPointerUp: (e: PointerEvent, page: PageDescriptor, el: HTMLDivElement, cancelled?: boolean) => void;
   onSelectTextBox: (id: string | null) => void;
   onUpdateTextBox: (pageId: string, box: TextBoxItem) => void;
   onDeleteTextBox: (pageId: string, id: string) => void;
@@ -425,13 +427,25 @@ export function PageSlot({
     const el = slotRef.current;
     if (!el) return;
     const onTouchStart = (e: TouchEvent) => {
-      if (e.touches.length >= 2) return;
+      // Always suppress iPadOS Scribble/scroll when a stylus lands, even if a palm or
+      // `#btn-thumb-eraser` thumb touch is already active on screen (`e.touches.length >= 2`).
       for (let i = 0; i < e.changedTouches.length; i++) {
         const touch = e.changedTouches[i] as Touch & { touchType?: string };
-        if (touch.touchType === 'stylus' || (fingerDrawMode && activeTool !== 'pan' && activeTool !== 'text')) {
+        if (touch.touchType === 'stylus') {
           e.preventDefault();
+          inputTraceRecorder.recordDecision(
+            ArbitrationDecision.SCRIBBLE_PREVENTED,
+            touch.identifier,
+            touch.clientX,
+            touch.clientY,
+            InputTypeCode.STYLUS_TOUCH
+          );
           return;
         }
+      }
+      if (e.targetTouches.length >= 2) return;
+      if (fingerDrawMode && activeTool !== 'pan' && activeTool !== 'text') {
+        e.preventDefault();
       }
     };
     el.addEventListener('touchstart', onTouchStart, { passive: false });
@@ -454,8 +468,8 @@ export function PageSlot({
       }}
       onPointerDown={(e) => slotRef.current && onPointerDown(e as unknown as PointerEvent, page, slotRef.current)}
       onPointerMove={(e) => slotRef.current && onPointerMove(e as unknown as PointerEvent, page, slotRef.current)}
-      onPointerUp={(e) => slotRef.current && onPointerUp(e as unknown as PointerEvent, page, slotRef.current)}
-      onPointerCancel={(e) => slotRef.current && onPointerUp(e as unknown as PointerEvent, page, slotRef.current)}
+      onPointerUp={(e) => slotRef.current && onPointerUp(e as unknown as PointerEvent, page, slotRef.current, false)}
+      onPointerCancel={(e) => slotRef.current && onPointerUp(e as unknown as PointerEvent, page, slotRef.current, true)}
       onDragOver={(e) => {
         e.preventDefault();
       }}

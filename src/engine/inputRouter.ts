@@ -101,6 +101,31 @@ export function filterCoalescedReplayPoints<T extends { point: StrokePoint }>(
   return out;
 }
 
+export function hasStylusTouch(list: TouchList): boolean {
+  for (let i = 0; i < list.length; i++) {
+    const t = list[i] as Touch & { touchType?: string };
+    if (t.touchType === 'stylus') return true;
+  }
+  return false;
+}
+
+/**
+ * Returns only direct (non-stylus) touches whose target lives inside `container`.
+ * Prevents touches on UI chrome (e.g. `#btn-thumb-eraser` or toolbar buttons) from
+ * bleeding into canvas pinch-to-zoom, double-tap, or multi-finger undo/redo recognizers.
+ */
+export function getScopedFingerTouches(list: TouchList, container: HTMLElement): Touch[] {
+  const out: Touch[] = [];
+  for (let i = 0; i < list.length; i++) {
+    const t = list[i] as Touch & { touchType?: string };
+    if (t.touchType === 'stylus') continue;
+    if (t.target instanceof Node && container.contains(t.target)) {
+      out.push(t);
+    }
+  }
+  return out;
+}
+
 export class PalmRejectionGuard {
   private penActive = false;
   private lastPenUpAt = -Infinity;
@@ -117,6 +142,19 @@ export class PalmRejectionGuard {
   notePenUp(): void {
     this.penActive = false;
     this.lastPenUpAt = performance.now();
+  }
+
+  reset(): void {
+    this.penActive = false;
+    this.lastPenUpAt = -Infinity;
+  }
+
+  isPenActive(): boolean {
+    return this.penActive;
+  }
+
+  isInCooldown(): boolean {
+    return !this.penActive && performance.now() - this.lastPenUpAt < this.guardWindowMs;
   }
 
   shouldRejectTouch(e: PointerEvent): boolean {
@@ -215,7 +253,8 @@ export function unpackPointerSamples(
 
 /**
  * Multi-finger tap recognizer for 2-finger Undo and 3-finger Redo (CUJ 2),
- * guarded against Apple Pencil contact and palm-rejection cooldown windows.
+ * scoped to `target` (excluding UI chrome touches) and guarded against Apple Pencil
+ * contact, palm-rejection cooldown windows, and OS touch cancellations.
  */
 export function attachMultiFingerUndoRedo(
   target: HTMLElement,
@@ -227,35 +266,45 @@ export function attachMultiFingerUndoRedo(
   let invalidated = false;
   const startPositions = new Map<number, { x: number; y: number }>();
 
-  const hasStylusTouch = (list: TouchList): boolean => {
-    for (let i = 0; i < list.length; i++) {
-      const t = list[i] as Touch & { touchType?: string };
-      if (t.touchType === 'stylus') return true;
-    }
-    return false;
+  const resetState = () => {
+    maxTouches = 0;
+    movedTooFar = false;
+    invalidated = false;
+    startPositions.clear();
   };
 
   const onTouchStart = (e: TouchEvent) => {
-    if (e.touches.length === 1) {
+    const scoped = getScopedFingerTouches(e.touches, target);
+    if (handlers.shouldSuppress?.() || hasStylusTouch(e.touches) || hasStylusTouch(e.changedTouches)) {
+      invalidated = true;
+      return;
+    }
+    if (scoped.length === 0) return;
+
+    if (maxTouches === 0 && scoped.length === 1) {
       startAt = performance.now();
       movedTooFar = false;
       invalidated = false;
       maxTouches = 1;
       startPositions.clear();
+    } else if (maxTouches === 0) {
+      startAt = performance.now();
+      movedTooFar = false;
+      invalidated = false;
+      startPositions.clear();
     }
-    if (handlers.shouldSuppress?.() || hasStylusTouch(e.touches) || hasStylusTouch(e.changedTouches)) {
-      invalidated = true;
-      return;
-    }
-    maxTouches = Math.max(maxTouches, e.touches.length);
-    for (let i = 0; i < e.changedTouches.length; i++) {
-      const t = e.changedTouches[i];
-      startPositions.set(t.identifier, { x: t.clientX, y: t.clientY });
+
+    maxTouches = Math.max(maxTouches, scoped.length);
+    for (let i = 0; i < scoped.length; i++) {
+      const t = scoped[i];
+      if (!startPositions.has(t.identifier)) {
+        startPositions.set(t.identifier, { x: t.clientX, y: t.clientY });
+      }
     }
   };
 
   const onTouchMove = (e: TouchEvent) => {
-    if (invalidated) return;
+    if (invalidated || maxTouches === 0) return;
     for (let i = 0; i < e.changedTouches.length; i++) {
       const t = e.changedTouches[i];
       const origin = startPositions.get(t.identifier);
@@ -266,24 +315,29 @@ export function attachMultiFingerUndoRedo(
   };
 
   const onTouchEnd = (e: TouchEvent) => {
-    if (e.touches.length !== 0) return;
+    const remaining = getScopedFingerTouches(e.touches, target);
+    if (remaining.length !== 0) return;
     const elapsed = performance.now() - startAt;
     if (!invalidated && !movedTooFar && elapsed < 260 && !handlers.shouldSuppress?.()) {
       if (maxTouches === 2) handlers.onUndo();
       else if (maxTouches === 3) handlers.onRedo();
     }
-    maxTouches = 0;
-    invalidated = false;
-    startPositions.clear();
+    resetState();
+  };
+
+  const onTouchCancel = () => {
+    resetState();
   };
 
   target.addEventListener('touchstart', onTouchStart, { passive: true });
   target.addEventListener('touchmove', onTouchMove, { passive: true });
   target.addEventListener('touchend', onTouchEnd, { passive: true });
+  target.addEventListener('touchcancel', onTouchCancel, { passive: true });
 
   return () => {
     target.removeEventListener('touchstart', onTouchStart);
     target.removeEventListener('touchmove', onTouchMove);
     target.removeEventListener('touchend', onTouchEnd);
+    target.removeEventListener('touchcancel', onTouchCancel);
   };
 }

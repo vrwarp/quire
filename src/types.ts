@@ -177,6 +177,7 @@ export interface AppSettings {
   predictionLookaheadMs: number;
   audioPreRollMs: number;
   showTelemetryHud: boolean;
+  recordInputTrace: boolean;
   lastOpenedNoteId: string | null;
   penColorPresets: string[];
   highlighterColorPresets: string[];

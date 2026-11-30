@@ -47,6 +47,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   predictionLookaheadMs: 10,
   audioPreRollMs: 2000,
   showTelemetryHud: false,
+  recordInputTrace: false,
   lastOpenedNoteId: null,
   penColorPresets: [...CURATED_PEN_COLORS],
   highlighterColorPresets: [...CURATED_HIGHLIGHTER_COLORS],
@@ -193,6 +194,8 @@ export function normalizeLoadedSettings(stored: Record<string, unknown> | null |
     activePresetId: activePreset.id,
     showTelemetryHud:
       typeof cleanStored.showTelemetryHud === 'boolean' ? cleanStored.showTelemetryHud : false,
+    recordInputTrace:
+      typeof cleanStored.recordInputTrace === 'boolean' ? cleanStored.recordInputTrace : false,
     lastOpenedNoteId:
       typeof cleanStored.lastOpenedNoteId === 'string' ? cleanStored.lastOpenedNoteId : null,
     backup: {

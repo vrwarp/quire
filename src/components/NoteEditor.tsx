@@ -53,8 +53,17 @@ import {
 import {
   PalmRejectionGuard,
   attachMultiFingerUndoRedo,
+  getScopedFingerTouches,
+  hasStylusTouch,
   unpackPointerSamples,
 } from '../engine/inputRouter';
+import { inputTraceRecorder } from '../engine/inputRecorder';
+import {
+  ArbitrationDecision,
+  InputFlagBits,
+  InputTypeCode,
+  encodePointerType,
+} from '../engine/inputRecorderProtocol';
 import { formatDuration, type RecordingState } from '../engine/audio';
 import { createBlankPage, createId, quireStorage } from '../engine/storage';
 import { drawVectorStroke, resolveStrokeColor } from '../engine/canvasRenderer';
@@ -125,6 +134,7 @@ export function NoteEditor({
   jumpToPageRequest,
   onClearJumpRequest,
 }: NoteEditorProps) {
+  const editorShellRef = useRef<HTMLDivElement>(null);
   const stageWrapperRef = useRef<HTMLDivElement>(null);
   const scrollerRef = useRef<HTMLDivElement>(null);
   const pagesTrackRef = useRef<HTMLDivElement>(null);
@@ -133,6 +143,8 @@ export function NoteEditor({
   const hzPillRef = useRef<HTMLSpanElement>(null);
   const hzLatencySpanRef = useRef<HTMLSpanElement>(null);
   const pendingScrollRestoreRef = useRef<{ left: number; top: number } | null>(null);
+  const pinchActiveRef = useRef(false);
+  const thumbPointerIdRef = useRef<number | null>(null);
 
   const workerRef = useRef<Worker | null>(null);
   const fallbackWetCtxRef = useRef<CanvasRenderingContext2D | null>(null);
@@ -153,6 +165,8 @@ export function NoteEditor({
   const activePreset = resolveActivePreset(settings.toolPresets, settings.activePresetId);
   const [tool, setTool] = useState<ToolKind>(activePreset.tool);
   const [thumbEraserHeld, setThumbEraserHeld] = useState(false);
+  const thumbEraserHeldRef = useRef(false);
+  thumbEraserHeldRef.current = thumbEraserHeld;
   const effectiveTool: ToolKind = thumbEraserHeld ? 'eraser' : tool;
   const [closePopoverSignal, setClosePopoverSignal] = useState(0);
   const [zoom, setZoom] = useState(1);
@@ -177,9 +191,11 @@ export function NoteEditor({
   const [lassoStrokeIds, setLassoStrokeIds] = useState<string[]>([]);
   const lassoPolygonRef = useRef<Array<{ x: number; y: number }>>([]);
   const lassoDrawingRef = useRef(false);
+  const lassoPointerIdRef = useRef<number | null>(null);
   const lassoBBoxRef = useRef<BBox | null>(null);
   const lassoDragRef = useRef<{
     active: boolean;
+    pointerId: number | null;
     mode: 'move' | 'resize';
     startX: number;
     startY: number;
@@ -192,6 +208,7 @@ export function NoteEditor({
     pageEl: HTMLDivElement | null;
   }>({
     active: false,
+    pointerId: null,
     mode: 'move',
     startX: 0,
     startY: 0,
@@ -468,6 +485,8 @@ export function NoteEditor({
     const pinch = {
       active: false,
       source: 'none' as 'none' | 'touch' | 'gesture' | 'wheel',
+      touchId0: -1,
+      touchId1: -1,
       startZoom: 1,
       targetZoom: 1,
       startDist: 1,
@@ -497,6 +516,7 @@ export function NoteEditor({
       window.clearTimeout(pinch.wheelTimer);
       const trackRect = track.getBoundingClientRect();
       pinch.active = true;
+      pinchActiveRef.current = true;
       pinch.source = source;
       pinch.startZoom = zoomRef.current;
       pinch.targetZoom = zoomRef.current;
@@ -513,6 +533,13 @@ export function NoteEditor({
       pinch.startScrollTop = scroller.scrollTop;
       track.style.willChange = 'transform';
       governor.wake();
+      inputTraceRecorder.recordDecision(
+        ArbitrationDecision.PINCH_STARTED,
+        0,
+        midX,
+        midY,
+        InputTypeCode.TOUCH
+      );
     };
 
     const getFitWidthForScroller = () => {
@@ -560,7 +587,10 @@ export function NoteEditor({
       const changed = Math.abs(nextZoom - pinch.startZoom) > 0.004;
 
       pinch.active = false;
+      pinchActiveRef.current = false;
       pinch.source = 'none';
+      pinch.touchId0 = -1;
+      pinch.touchId1 = -1;
       window.clearTimeout(pinch.wheelTimer);
 
       if (track) {
@@ -578,11 +608,19 @@ export function NoteEditor({
       }
     };
 
+    const findTouchById = (list: TouchList, id: number): Touch | null => {
+      for (let i = 0; i < list.length; i++) {
+        if (list[i].identifier === id) return list[i];
+      }
+      return null;
+    };
+
     const onPinchTouchMove = (e: TouchEvent) => {
-      if (!pinch.active || pinch.source !== 'touch' || e.touches.length < 2) return;
+      if (!pinch.active || pinch.source !== 'touch') return;
+      const t0 = findTouchById(e.touches, pinch.touchId0);
+      const t1 = findTouchById(e.touches, pinch.touchId1);
+      if (!t0 || !t1) return;
       e.preventDefault();
-      const t0 = e.touches[0];
-      const t1 = e.touches[1];
       const dist = Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY);
       const midX = (t0.clientX + t1.clientX) / 2;
       const midY = (t0.clientY + t1.clientY) / 2;
@@ -596,7 +634,9 @@ export function NoteEditor({
     };
 
     const onPinchTouchEnd = (e: TouchEvent) => {
-      if (e.touches.length < 2) {
+      const stillHas0 = findTouchById(e.touches, pinch.touchId0) !== null;
+      const stillHas1 = findTouchById(e.touches, pinch.touchId1) !== null;
+      if (!stillHas0 || !stillHas1) {
         detachTempTouchPinch();
         if (pinch.active && pinch.source === 'touch') {
           commitPinch();
@@ -605,7 +645,36 @@ export function NoteEditor({
     };
 
     const onPinchTouchStart = (e: TouchEvent) => {
-      if (e.touches.length !== 2) return;
+      // Never start a pinch while Apple Pencil is active, in cooldown, or present in the touch list!
+      if (palmGuardRef.current.isSuppressedNow() || activeStrokeRef.current?.pointerType === 'pen') {
+        if (e.touches.length >= 2) {
+          inputTraceRecorder.recordDecision(
+            ArbitrationDecision.PINCH_SUPPRESSED_PALM,
+            0,
+            0,
+            0,
+            InputTypeCode.TOUCH
+          );
+        }
+        return;
+      }
+      if (hasStylusTouch(e.touches) || hasStylusTouch(e.changedTouches)) {
+        if (e.touches.length >= 2) {
+          inputTraceRecorder.recordDecision(
+            ArbitrationDecision.PINCH_SUPPRESSED_STYLUS,
+            0,
+            0,
+            0,
+            InputTypeCode.STYLUS_TOUCH
+          );
+        }
+        return;
+      }
+
+      // Only count non-stylus touches inside `scroller` (excludes UI chrome like `#btn-thumb-eraser`)
+      const scoped = getScopedFingerTouches(e.touches, scroller);
+      if (scoped.length !== 2) return;
+
       // If a finger stroke started moments before the 2nd finger landed, cancel it cleanly
       if (activeStrokeRef.current && activeStrokeRef.current.pointerType !== 'pen') {
         window.clearTimeout(activeStrokeRef.current.dwellTimer);
@@ -613,8 +682,10 @@ export function NoteEditor({
         wetSeqRef.current += 1;
         sendToWetWorker({ type: 'clear' });
       }
-      const t0 = e.touches[0];
-      const t1 = e.touches[1];
+      const t0 = scoped[0];
+      const t1 = scoped[1];
+      pinch.touchId0 = t0.identifier;
+      pinch.touchId1 = t1.identifier;
       const dist = Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY);
       const midX = (t0.clientX + t1.clientX) / 2;
       const midY = (t0.clientY + t1.clientY) / 2;
@@ -636,18 +707,20 @@ export function NoteEditor({
 
     const onDoubleTapTouchStart = (e: TouchEvent) => {
       if (
-        e.touches.length !== 1 ||
         settingsRef.current.fingerDrawMode ||
-        palmGuardRef.current.isSuppressedNow()
+        palmGuardRef.current.isSuppressedNow() ||
+        hasStylusTouch(e.touches) ||
+        hasStylusTouch(e.changedTouches)
       ) {
         tapValid = false;
         return;
       }
-      const t = e.touches[0] as Touch & { touchType?: string };
-      if (t.touchType === 'stylus') {
+      const scoped = getScopedFingerTouches(e.touches, scroller);
+      if (scoped.length !== 1) {
         tapValid = false;
         return;
       }
+      const t = scoped[0];
       const targetEl = e.target as HTMLElement | null;
       if (targetEl?.closest('button, input, textarea, select, a, .canvas-textbox')) {
         tapValid = false;
@@ -660,7 +733,8 @@ export function NoteEditor({
     };
 
     const onDoubleTapTouchEnd = (e: TouchEvent) => {
-      if (!tapValid || e.touches.length !== 0 || e.changedTouches.length !== 1) {
+      const remaining = getScopedFingerTouches(e.touches, scroller);
+      if (!tapValid || remaining.length !== 0 || e.changedTouches.length !== 1) {
         tapValid = false;
         return;
       }
@@ -690,6 +764,13 @@ export function NoteEditor({
         setFitWidthMode(!isNearFit);
         pendingScrollRestoreRef.current = { left: nextLeft, top: nextTop };
         setZoom(nextZoom);
+        inputTraceRecorder.recordDecision(
+          ArbitrationDecision.DOUBLE_TAP_ZOOM,
+          t.identifier,
+          t.clientX,
+          t.clientY,
+          InputTypeCode.TOUCH
+        );
       } else {
         lastTapAt = now;
         lastTapX = t.clientX;
@@ -697,10 +778,24 @@ export function NoteEditor({
       }
     };
 
+    const onDoubleTapTouchCancel = () => {
+      tapValid = false;
+    };
+
     type SafariGestureEvent = Event & { scale?: number; clientX?: number; clientY?: number };
     const onGestureStart = (ev: Event) => {
       const e = ev as SafariGestureEvent;
       e.preventDefault();
+      if (palmGuardRef.current.isSuppressedNow() || activeStrokeRef.current?.pointerType === 'pen') {
+        inputTraceRecorder.recordDecision(
+          ArbitrationDecision.GESTURE_SUPPRESSED,
+          0,
+          e.clientX ?? 0,
+          e.clientY ?? 0,
+          InputTypeCode.TOUCH
+        );
+        return;
+      }
       if (!pinch.active) {
         const sr = scroller.getBoundingClientRect();
         beginPinch(
@@ -745,30 +840,58 @@ export function NoteEditor({
       }, 100);
     };
 
+    const onWindowBlurOrHidden = () => {
+      palmGuardRef.current.reset();
+      thumbPointerIdRef.current = null;
+      setThumbEraserHeld(false);
+      if (pinch.active && pinch.source === 'touch') {
+        detachTempTouchPinch();
+        commitPinch();
+      }
+    };
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') {
+        onWindowBlurOrHidden();
+      }
+    };
+
     scroller.addEventListener('touchstart', onPinchTouchStart, { passive: true });
     scroller.addEventListener('touchstart', onDoubleTapTouchStart, { passive: true });
     scroller.addEventListener('touchend', onDoubleTapTouchEnd, { passive: true });
+    scroller.addEventListener('touchcancel', onDoubleTapTouchCancel, { passive: true });
     scroller.addEventListener('gesturestart', onGestureStart, { passive: false });
     scroller.addEventListener('gesturechange', onGestureChange, { passive: false });
     scroller.addEventListener('gestureend', onGestureEnd, { passive: false });
     scroller.addEventListener('wheel', onPinchWheel, { passive: false });
+    window.addEventListener('blur', onWindowBlurOrHidden);
+    document.addEventListener('visibilitychange', onVisibilityChange);
 
     const detachMultiFinger = attachMultiFingerUndoRedo(scroller, {
-      onUndo: () => performUndo(true),
-      onRedo: () => performRedo(true),
-      shouldSuppress: () => palmGuardRef.current.isSuppressedNow(),
+      onUndo: () => {
+        inputTraceRecorder.recordDecision(ArbitrationDecision.UNDO_2F, 0, 0, 0, InputTypeCode.TOUCH);
+        performUndo(true);
+      },
+      onRedo: () => {
+        inputTraceRecorder.recordDecision(ArbitrationDecision.REDO_3F, 0, 0, 0, InputTypeCode.TOUCH);
+        performRedo(true);
+      },
+      shouldSuppress: () => palmGuardRef.current.isSuppressedNow() || pinchActiveRef.current,
     });
 
     return () => {
       detachTempTouchPinch();
+      pinchActiveRef.current = false;
       window.clearTimeout(pinch.wheelTimer);
       scroller.removeEventListener('touchstart', onPinchTouchStart);
       scroller.removeEventListener('touchstart', onDoubleTapTouchStart);
       scroller.removeEventListener('touchend', onDoubleTapTouchEnd);
+      scroller.removeEventListener('touchcancel', onDoubleTapTouchCancel);
       scroller.removeEventListener('gesturestart', onGestureStart);
       scroller.removeEventListener('gesturechange', onGestureChange);
       scroller.removeEventListener('gestureend', onGestureEnd);
       scroller.removeEventListener('wheel', onPinchWheel);
+      window.removeEventListener('blur', onWindowBlurOrHidden);
+      document.removeEventListener('visibilitychange', onVisibilityChange);
       detachMultiFinger();
       scroller.removeEventListener('scroll', onScroll);
       scroller.removeEventListener('touchstart', onScroll);
@@ -780,6 +903,27 @@ export function NoteEditor({
       governor.dispose();
     };
   }, []);
+
+  // Opt-in Dedicated Input Telemetry Recorder Worker (zero listeners / zero cost when disabled)
+  useEffect(() => {
+    const shell = editorShellRef.current;
+    if (!settings.recordInputTrace || !shell) {
+      inputTraceRecorder.detach();
+      return;
+    }
+    inputTraceRecorder.attach(shell, () => {
+      let flags = 0;
+      if (palmGuardRef.current.isPenActive()) flags |= InputFlagBits.PEN_ACTIVE;
+      if (palmGuardRef.current.isInCooldown()) flags |= InputFlagBits.IN_COOLDOWN;
+      if (pinchActiveRef.current) flags |= InputFlagBits.PINCH_ACTIVE;
+      if (settingsRef.current.fingerDrawMode) flags |= InputFlagBits.FINGER_DRAW_MODE;
+      if (thumbEraserHeldRef.current) flags |= InputFlagBits.THUMB_ERASER_HELD;
+      return flags;
+    });
+    return () => {
+      inputTraceRecorder.detach();
+    };
+  }, [settings.recordInputTrace]);
 
   const computeFitWidthZoom = useCallback(() => {
     const scroller = scrollerRef.current;
@@ -1033,22 +1177,70 @@ export function NoteEditor({
   const handlePointerDown = (e: PointerEvent, page: PageDescriptor, pageEl: HTMLDivElement) => {
     governorRef.current?.wake();
 
+    if (pinchActiveRef.current) {
+      inputTraceRecorder.recordDecision(
+        ArbitrationDecision.REJECTED_PINCH_ACTIVE,
+        e.pointerId,
+        e.clientX,
+        e.clientY,
+        encodePointerType(e.pointerType)
+      );
+      return;
+    }
+
     if (e.pointerType === 'pen') {
       palmGuardRef.current.notePenDown();
       // If a resting palm touched down moments before the Apple Pencil nib, preempt it immediately!
       if (activeStrokeRef.current && activeStrokeRef.current.pointerType !== 'pen') {
         window.clearTimeout(activeStrokeRef.current.dwellTimer);
         activeStrokeRef.current = null;
+        wetSeqRef.current += 1;
+        sendToWetWorker({ type: 'clear' });
+        inputTraceRecorder.recordDecision(
+          ArbitrationDecision.PREEMPTED_TOUCH_FOR_PEN,
+          e.pointerId,
+          e.clientX,
+          e.clientY,
+          InputTypeCode.PEN
+        );
+      } else {
+        inputTraceRecorder.recordDecision(
+          ArbitrationDecision.ACCEPTED_PEN,
+          e.pointerId,
+          e.clientX,
+          e.clientY,
+          InputTypeCode.PEN
+        );
       }
-    } else if (
-      palmGuardRef.current.shouldRejectTouch(e) ||
-      (e.pointerType === 'touch' && (e.width > 28 || e.height > 28))
-    ) {
+    } else if (palmGuardRef.current.shouldRejectTouch(e)) {
+      inputTraceRecorder.recordDecision(
+        ArbitrationDecision.REJECTED_PALM_GUARD,
+        e.pointerId,
+        e.clientX,
+        e.clientY,
+        InputTypeCode.TOUCH
+      );
+      return;
+    } else if (e.pointerType === 'touch' && (e.width > 28 || e.height > 28)) {
+      inputTraceRecorder.recordDecision(
+        ArbitrationDecision.REJECTED_CONTACT_SIZE,
+        e.pointerId,
+        e.clientX,
+        e.clientY,
+        InputTypeCode.TOUCH
+      );
       return;
     }
 
     // If finger-draw is off and user touches with finger, let native UIScrollView pan!
     if (e.pointerType === 'touch' && !settings.fingerDrawMode && effectiveTool !== 'pan') {
+      inputTraceRecorder.recordDecision(
+        ArbitrationDecision.REJECTED_FINGER_DRAW_OFF,
+        e.pointerId,
+        e.clientX,
+        e.clientY,
+        InputTypeCode.TOUCH
+      );
       return;
     }
 
@@ -1176,6 +1368,7 @@ export function NoteEditor({
         if (hitCorner) {
           lassoDragRef.current = {
             active: true,
+            pointerId: e.pointerId,
             mode: 'resize',
             startX: xPt,
             startY: yPt,
@@ -1198,6 +1391,7 @@ export function NoteEditor({
         ) {
           lassoDragRef.current = {
             active: true,
+            pointerId: e.pointerId,
             mode: 'move',
             startX: xPt,
             startY: yPt,
@@ -1218,6 +1412,7 @@ export function NoteEditor({
       setLassoStrokeIds([]);
       lassoPolygonRef.current = [{ x: xPt, y: yPt }];
       lassoDrawingRef.current = true;
+      lassoPointerIdRef.current = e.pointerId;
       return;
     }
 
@@ -1305,6 +1500,7 @@ export function NoteEditor({
       const pt = { x: (e.clientX - pRect.left) / zoom, y: (e.clientY - pRect.top) / zoom };
       const paperTheme: PaperTheme = getEffectivePaperTheme(page);
       if (lassoDragRef.current.active) {
+        if (lassoDragRef.current.pointerId !== e.pointerId) return;
         if (lassoDragRef.current.mode === 'resize') {
           const curDist = Math.max(
             8,
@@ -1341,7 +1537,12 @@ export function NoteEditor({
         });
         return;
       }
-      if (lassoDrawingRef.current && lassoPolygonRef.current.length > 0 && lassoStrokeIds.length === 0) {
+      if (
+        lassoDrawingRef.current &&
+        lassoPointerIdRef.current === e.pointerId &&
+        lassoPolygonRef.current.length > 0 &&
+        lassoStrokeIds.length === 0
+      ) {
         lassoPolygonRef.current.push(pt);
         sendToWetWorker({
           type: 'lasso-overlay',
@@ -1499,7 +1700,12 @@ export function NoteEditor({
     }
   };
 
-  const handlePointerUp = (e: PointerEvent, page: PageDescriptor, pageEl: HTMLDivElement) => {
+  const handlePointerUp = (
+    e: PointerEvent,
+    page: PageDescriptor,
+    pageEl: HTMLDivElement,
+    cancelled = false
+  ) => {
     if (e.pointerType === 'pen') {
       palmGuardRef.current.notePenUp();
     }
@@ -1507,13 +1713,15 @@ export function NoteEditor({
     // Finish Lasso selection or commit Lasso move/resize
     if (effectiveTool === 'lasso') {
       if (lassoDragRef.current.active) {
+        if (lassoDragRef.current.pointerId !== e.pointerId) return;
         const { dx, dy, scale, anchorX, anchorY } = lassoDragRef.current;
         lassoDragRef.current.active = false;
+        lassoDragRef.current.pointerId = null;
         const idSet = new Set(lassoStrokeIds);
         let updatedLifted: VectorStroke[] = (noteRef.current.strokesByPage[page.pageId] ?? []).filter(
           (s) => idSet.has(s.id)
         );
-        if (Math.abs(dx) > 1 || Math.abs(dy) > 1 || Math.abs(scale - 1) > 0.01) {
+        if (!cancelled && (Math.abs(dx) > 1 || Math.abs(dy) > 1 || Math.abs(scale - 1) > 0.01)) {
           updatedLifted = updatedLifted.map((s) => {
             const pts = s.points.map((p) => ({
               ...p,
@@ -1559,9 +1767,11 @@ export function NoteEditor({
         return;
       }
 
+      if (lassoPointerIdRef.current !== null && lassoPointerIdRef.current !== e.pointerId) return;
       lassoDrawingRef.current = false;
+      lassoPointerIdRef.current = null;
       const poly = lassoPolygonRef.current;
-      if (poly.length >= 3 && lassoStrokeIds.length === 0) {
+      if (!cancelled && poly.length >= 3 && lassoStrokeIds.length === 0) {
         const strokes = noteRef.current.strokesByPage[page.pageId] ?? [];
         let minX = Infinity;
         let minY = Infinity;
@@ -1631,6 +1841,21 @@ export function NoteEditor({
       if (settings.eraserAutoReturn && tool === 'eraser' && !thumbEraserHeld) {
         setTool(activePreset.tool);
       }
+      return;
+    }
+
+    // If Safari cancelled a touch pointer (e.g. OS scroll/gesture takeover), discard the accidental dot
+    if (cancelled && active.pointerType === 'touch') {
+      activeStrokeRef.current = null;
+      wetSeqRef.current += 1;
+      sendToWetWorker({ type: 'clear' });
+      inputTraceRecorder.recordDecision(
+        ArbitrationDecision.TOUCH_STROKE_CANCELLED,
+        e.pointerId,
+        e.clientX,
+        e.clientY,
+        InputTypeCode.TOUCH
+      );
       return;
     }
 
@@ -1990,7 +2215,7 @@ export function NoteEditor({
   };
 
   return (
-    <div class="editor-shell">
+    <div ref={editorShellRef} class="editor-shell">
       {/* Top Editor Header */}
       <header class="editor-header">
         <div class="editor-header-left">
@@ -2059,6 +2284,16 @@ export function NoteEditor({
         </div>
 
         <div class="editor-header-right">
+          {settings.recordInputTrace && (
+            <span
+              id="input-trace-rec-pill"
+              class="hz-pill boosted"
+              title="Dedicated Worker is recording raw touch, pen & gesture events (export in Settings → Diagnostics)"
+            >
+              <span class="rec-dot" style={{ width: '6px', height: '6px' }} />
+              Trace REC
+            </span>
+          )}
           {settings.showTelemetryHud && (
             <span
               ref={hzPillRef}
@@ -2380,11 +2615,42 @@ export function NoteEditor({
         title="Hold with non-dominant thumb to temporarily erase"
         onPointerDown={(e) => {
           e.preventDefault();
+          e.stopPropagation();
+          (e.currentTarget as HTMLElement).setPointerCapture?.(e.pointerId);
+          thumbPointerIdRef.current = e.pointerId;
           setThumbEraserHeld(true);
+          inputTraceRecorder.recordDecision(
+            ArbitrationDecision.THUMB_ERASER_DOWN,
+            e.pointerId,
+            e.clientX,
+            e.clientY,
+            encodePointerType(e.pointerType)
+          );
         }}
-        onPointerUp={() => setThumbEraserHeld(false)}
-        onPointerCancel={() => setThumbEraserHeld(false)}
-        onPointerLeave={() => setThumbEraserHeld(false)}
+        onPointerUp={(e) => {
+          if (thumbPointerIdRef.current !== null && thumbPointerIdRef.current !== e.pointerId) return;
+          thumbPointerIdRef.current = null;
+          setThumbEraserHeld(false);
+          inputTraceRecorder.recordDecision(
+            ArbitrationDecision.THUMB_ERASER_UP,
+            e.pointerId,
+            e.clientX,
+            e.clientY,
+            encodePointerType(e.pointerType)
+          );
+        }}
+        onPointerCancel={(e) => {
+          if (thumbPointerIdRef.current !== null && thumbPointerIdRef.current !== e.pointerId) return;
+          thumbPointerIdRef.current = null;
+          setThumbEraserHeld(false);
+          inputTraceRecorder.recordDecision(
+            ArbitrationDecision.THUMB_ERASER_CANCEL,
+            e.pointerId,
+            e.clientX,
+            e.clientY,
+            encodePointerType(e.pointerType)
+          );
+        }}
       >
         <Eraser size={14} />
         {thumbEraserHeld ? 'Erasing' : 'Hold: Erase'}

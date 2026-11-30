@@ -16,9 +16,21 @@ import {
 } from '../src/engine/inkMath';
 import {
   PalmRejectionGuard,
+  attachMultiFingerUndoRedo,
   filterCoalescedReplayPoints,
+  getScopedFingerTouches,
+  hasStylusTouch,
   unpackPointerSamples,
 } from '../src/engine/inputRouter';
+import {
+  ArbitrationDecision,
+  InputEventKind,
+  InputFlagBits,
+  InputTypeCode,
+  RECORD_STRIDE,
+  decodeRecordAt,
+  encodePointerType,
+} from '../src/engine/inputRecorderProtocol';
 import {
   DEFAULT_SETTINGS,
   createId,
@@ -953,6 +965,152 @@ describe('V1.0 Production Storage, Spatial Index, Scroll Math & Unicode PDF Expo
     ];
     const descendants = getDescendantFolderIds('f1', folders);
     expect(descendants.sort()).toEqual(['f1', 'f2', 'f3']);
+  });
+
+  it('scopes finger touches to the canvas container and excludes stylus & UI chrome touches', () => {
+    const scroller = document.createElement('div');
+    const page = document.createElement('div');
+    const thumbBtn = document.createElement('button');
+    scroller.appendChild(page);
+    document.body.append(scroller, thumbBtn);
+
+    const makeTouch = (id: number, target: EventTarget, touchType?: string) =>
+      ({ identifier: id, target, clientX: 100, clientY: 100, touchType }) as unknown as Touch;
+
+    const list = [
+      makeTouch(1, thumbBtn, 'direct'),
+      makeTouch(2, page, 'stylus'),
+      makeTouch(3, page, 'direct'),
+    ] as unknown as TouchList;
+
+    expect(hasStylusTouch(list)).toBe(true);
+    const scoped = getScopedFingerTouches(list, scroller);
+    expect(scoped.length).toBe(1);
+    expect(scoped[0].identifier).toBe(3);
+
+    scroller.remove();
+    thumbBtn.remove();
+  });
+
+  it('prevents thumb-pill + 1-finger canvas tap from triggering 2-finger Undo and resets on touchcancel', () => {
+    const scroller = document.createElement('div');
+    const page = document.createElement('div');
+    const thumbBtn = document.createElement('button');
+    scroller.appendChild(page);
+    document.body.append(scroller, thumbBtn);
+
+    let undoCount = 0;
+    let redoCount = 0;
+    const detach = attachMultiFingerUndoRedo(scroller, {
+      onUndo: () => {
+        undoCount += 1;
+      },
+      onRedo: () => {
+        redoCount += 1;
+      },
+    });
+
+    const dispatchTouch = (type: string, touches: unknown[], changedTouches: unknown[]) => {
+      const ev = new Event(type, { bubbles: true }) as unknown as TouchEvent;
+      Object.defineProperty(ev, 'touches', { value: touches });
+      Object.defineProperty(ev, 'changedTouches', { value: changedTouches });
+      scroller.dispatchEvent(ev);
+    };
+
+    const tThumb = { identifier: 1, target: thumbBtn, clientX: 20, clientY: 500, touchType: 'direct' };
+    const tCanvas1 = { identifier: 2, target: page, clientX: 200, clientY: 200, touchType: 'direct' };
+    const tCanvas2 = { identifier: 3, target: page, clientX: 260, clientY: 200, touchType: 'direct' };
+
+    // Thumb on #btn-thumb-eraser + 1 finger on canvas -> must NOT trigger 2-finger Undo
+    dispatchTouch('touchstart', [tThumb, tCanvas1], [tCanvas1]);
+    dispatchTouch('touchend', [tThumb], [tCanvas1]);
+    expect(undoCount).toBe(0);
+
+    // 2 fingers inside scroller cancelled by OS -> must NOT trigger Undo
+    dispatchTouch('touchstart', [tCanvas1, tCanvas2], [tCanvas1, tCanvas2]);
+    dispatchTouch('touchcancel', [], [tCanvas1, tCanvas2]);
+    expect(undoCount).toBe(0);
+
+    // Genuine 2-finger tap inside scroller -> triggers Undo
+    dispatchTouch('touchstart', [tCanvas1, tCanvas2], [tCanvas1, tCanvas2]);
+    dispatchTouch('touchend', [], [tCanvas1, tCanvas2]);
+    expect(undoCount).toBe(1);
+    expect(redoCount).toBe(0);
+
+    detach();
+    scroller.remove();
+    thumbBtn.remove();
+  });
+
+  it('tracks PalmRejectionGuard active/cooldown/reset states cleanly', () => {
+    const guard = new PalmRejectionGuard(250);
+    expect(guard.isPenActive()).toBe(false);
+    expect(guard.isInCooldown()).toBe(false);
+    expect(guard.isSuppressedNow()).toBe(false);
+
+    guard.notePenDown();
+    expect(guard.isPenActive()).toBe(true);
+    expect(guard.isInCooldown()).toBe(false);
+    expect(guard.isSuppressedNow()).toBe(true);
+
+    guard.notePenUp();
+    expect(guard.isPenActive()).toBe(false);
+    expect(guard.isInCooldown()).toBe(true);
+    expect(guard.isSuppressedNow()).toBe(true);
+
+    guard.reset();
+    expect(guard.isPenActive()).toBe(false);
+    expect(guard.isInCooldown()).toBe(false);
+    expect(guard.isSuppressedNow()).toBe(false);
+  });
+
+  it('packs and decodes zero-copy Float64 input telemetry records losslessly', () => {
+    const buf = new Float64Array(RECORD_STRIDE * 2);
+    // Record 0: coalesced Apple Pencil move
+    buf[0] = 1234.567;
+    buf[1] = 1230.125;
+    buf[2] = InputEventKind.POINTER_MOVE;
+    buf[3] = 42;
+    buf[4] = encodePointerType('pen');
+    buf[5] = 312.75;
+    buf[6] = 488.25;
+    buf[7] = 0.6125;
+    buf[8] = 1.5;
+    buf[9] = 1.5;
+    buf[10] = 1.0472;
+    buf[11] = 0.5236;
+    buf[12] = 1;
+    buf[13] = 4;
+    buf[14] = InputFlagBits.IS_PRIMARY | InputFlagBits.IS_COALESCED | InputFlagBits.PEN_ACTIVE;
+    buf[15] = ArbitrationDecision.NONE;
+
+    // Record 1: arbitration decision
+    const o = RECORD_STRIDE;
+    buf[o] = 1235.0;
+    buf[o + 1] = 1235.0;
+    buf[o + 2] = InputEventKind.DECISION;
+    buf[o + 3] = 7;
+    buf[o + 4] = InputTypeCode.STYLUS_TOUCH;
+    buf[o + 5] = 312.75;
+    buf[o + 6] = 488.25;
+    buf[o + 14] = InputFlagBits.PEN_ACTIVE | InputFlagBits.THUMB_ERASER_HELD;
+    buf[o + 15] = ArbitrationDecision.PINCH_SUPPRESSED_STYLUS;
+
+    const r0 = decodeRecordAt(buf, 0);
+    expect(r0.kind).toBe('pointermove');
+    expect(r0.type).toBe('pen');
+    expect(r0.id).toBe(42);
+    expect(r0.x).toBe(312.75);
+    expect(r0.y).toBe(488.25);
+    expect(r0.p).toBe(0.6125);
+    expect(r0.n).toBe(4);
+    expect(r0.decision).toBeUndefined();
+
+    const r1 = decodeRecordAt(buf, 1);
+    expect(r1.kind).toBe('decision');
+    expect(r1.type).toBe('stylus');
+    expect(r1.decision).toBe('pinch-suppressed-stylus');
+    expect(r1.flags & InputFlagBits.THUMB_ERASER_HELD).toBeTruthy();
   });
 });
 
