@@ -319,6 +319,7 @@ export function FloatingToolbar({
     const pointerId = e.pointerId;
 
     if (editModeRef.current) {
+      suppressNextClickRef.current = false;
       try {
         target.setPointerCapture(pointerId);
       } catch {
@@ -397,6 +398,9 @@ export function FloatingToolbar({
     if (!dragging) return;
 
     suppressNextClickRef.current = true;
+    if (!curDrag.dragging) {
+      setOpenPopover(null);
+    }
     const outside = isPointOutsideToolbar(e.clientX, e.clientY);
     const canDelete = settingsRef.current.toolPresets.length > 1;
 
@@ -449,6 +453,11 @@ export function FloatingToolbar({
       return;
     }
     if (editMode) {
+      setOpenPopover((prev) =>
+        prev?.kind === 'preset' && prev.presetId === preset.id
+          ? null
+          : { kind: 'preset', presetId: preset.id }
+      );
       return;
     }
     const isCurrentlyActive = isInkActive && activePreset.id === preset.id;
@@ -530,7 +539,7 @@ export function FloatingToolbar({
                 data-width={preset.width}
                 title={
                   editMode
-                    ? 'Drag to reorder, or drag outside toolbar and hold to remove'
+                    ? 'Tap to configure, drag to reorder, or drag outside toolbar and hold to remove'
                     : `${preset.tool === 'pen' ? 'Pen' : 'Highlighter'} (${preset.width} pt) — Tap active tool to customize, long-press to edit toolbar`
                 }
                 aria-label={`${preset.tool === 'pen' ? 'Pen' : 'Highlighter'} preset ${preset.width} pt`}
@@ -579,7 +588,10 @@ export function FloatingToolbar({
             class="toolbar-done-btn"
             title="Finish editing toolbar"
             aria-label="Done editing toolbar"
-            onClick={() => setEditMode(false)}
+            onClick={() => {
+              setEditMode(false);
+              setOpenPopover(null);
+            }}
           >
             <Check size={13} />
             <span>Done</span>
