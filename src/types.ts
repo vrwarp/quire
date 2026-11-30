@@ -10,6 +10,13 @@ export type EraserMode = 'stroke' | 'partial';
 export type EraserSizePreset = 'small' | 'medium' | 'large';
 export type ShapeKind = 'freehand' | 'line' | 'arrow' | 'rectangle' | 'ellipse' | 'triangle';
 
+export interface ToolPreset {
+  id: string;
+  tool: 'pen' | 'highlighter';
+  color: string;
+  width: number;
+}
+
 export interface StrokePoint {
   x: number;
   y: number;
@@ -164,6 +171,7 @@ export interface AppSettings {
   nightCanvasMode: NightCanvasMode;
   toolbarDock: ToolbarDock;
   fingerDrawMode: boolean;
+  eraserMode: EraserMode;
   eraserSize: EraserSizePreset;
   eraserAutoReturn: boolean;
   predictionLookaheadMs: number;
@@ -172,6 +180,8 @@ export interface AppSettings {
   lastOpenedNoteId: string | null;
   penColorPresets: string[];
   highlighterColorPresets: string[];
+  toolPresets: ToolPreset[];
+  activePresetId: string;
   backup: LocalBackupConfig;
 }
 

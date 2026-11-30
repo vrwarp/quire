@@ -410,9 +410,13 @@ def run_suite_for_browser(browser_name: str, base_url: str, sample_pdf: Path, la
         )
         print(f"[PASS] Pinch-to-zoom ({fit_metrics['zoomLabel']} -> {after_pinch['zoomLabel']}) & magnetic Fit-Width snap verified")
 
-        # Verify Partial Eraser default, S/M/L size presets, Auto-Pen toggle, and clean cursor clear
+        # Verify Partial Eraser default, S/M/L size presets, Auto-Pen toggle (via Eraser popover), and clean cursor clear
         page.click("#tool-eraser")
-        assert page.locator("#btn-eraser-mode").text_content() == "Partial", "Expected Partial Eraser default"
+        page.click("#tool-eraser")
+        page.wait_for_selector("#eraser-config-popover", timeout=2000)
+        assert page.locator("#btn-eraser-mode-partial").get_attribute("aria-pressed") == "true", (
+            "Expected Partial Eraser default"
+        )
         page.click("#btn-eraser-size-large")
         assert page.locator("#btn-eraser-size-large").get_attribute("aria-pressed") == "true"
         page.click("#btn-eraser-auto-return")
@@ -428,6 +432,16 @@ def run_suite_for_browser(browser_name: str, base_url: str, sample_pdf: Path, la
             "Expected Auto-Pen to return to Pen tool after erasing"
         )
         print("[PASS] Partial Eraser default, S/M/L presets, live cursor, & Auto-Pen verified")
+
+        # Verify Preset Configuration Popover (live 1:1 stroke preview, discrete size steps, no slider)
+        assert page.locator(".width-slider").count() == 0, "Legacy tiny width slider should be removed"
+        page.click("#tool-pen")
+        page.wait_for_selector("#preset-config-popover", timeout=2000)
+        page.click('#preset-config-popover button[data-size-step="4.2"]')
+        assert page.locator("#tool-pen").get_attribute("data-width") == "4.2"
+        page.keyboard.press("Escape")
+        page.wait_for_function("() => !document.querySelector('#preset-config-popover')", timeout=2000)
+        print("[PASS] Preset configuration popover, live preview, & discrete size steps verified")
 
         # Verify Lasso select + tap-outside dismiss
         page.click("#tool-lasso")
@@ -564,10 +578,10 @@ def run_suite_for_browser(browser_name: str, base_url: str, sample_pdf: Path, la
         page.wait_for_selector("#telemetry-hz-pill", timeout=4000)
         night_paper = page.evaluate("""() => {
             const slot = document.querySelector('.page-slot[data-page-index="0"]');
-            const primarySwatch = document.querySelector('.swatch-row .color-swatch');
+            const primaryPreset = document.querySelector('#tool-pen');
             return {
                 cls: slot?.className || '',
-                resolvedSwatch: primarySwatch?.getAttribute('data-resolved-color'),
+                resolvedSwatch: primaryPreset?.getAttribute('data-resolved-color'),
             };
         }""")
         assert "paper-theme-dark" in night_paper["cls"], f"Expected Night Canvas dark paper override: {night_paper}"
@@ -581,12 +595,12 @@ def run_suite_for_browser(browser_name: str, base_url: str, sample_pdf: Path, la
         night_pdf = page.evaluate("""() => {
             const pdfCanvas = document.querySelector('.pdf-night-canvas .pdf-canvas-layer');
             const hlCanvas = document.querySelector('.pdf-night-canvas .highlighter-layer');
-            const primarySwatch = document.querySelector('.swatch-row .color-swatch');
+            const primaryPreset = document.querySelector('#tool-pen');
             return {
                 pdfFilter: pdfCanvas ? getComputedStyle(pdfCanvas).filter : '',
                 hlDisplay: hlCanvas ? getComputedStyle(hlCanvas).display : '',
                 hlBlend: hlCanvas ? getComputedStyle(hlCanvas).mixBlendMode : '',
-                resolvedSwatch: primarySwatch?.getAttribute('data-resolved-color'),
+                resolvedSwatch: primaryPreset?.getAttribute('data-resolved-color'),
             };
         }""")
         assert "invert(" in night_pdf["pdfFilter"], f"Expected CSS invert filter on PDF canvas: {night_pdf}"

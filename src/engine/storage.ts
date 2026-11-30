@@ -10,6 +10,14 @@ import type {
 } from '../types';
 import { generateOrderKey } from './inkMath';
 import { logDiagnostic } from './diagnostics';
+import {
+  CURATED_HIGHLIGHTER_COLORS,
+  CURATED_PEN_COLORS,
+  DEFAULT_TOOL_PRESETS,
+  cloneDefaultToolPresets,
+  resolveActivePreset,
+  sanitizeToolPresets,
+} from './toolPresets';
 import type { StorageRpcRequest, StorageRpcResponse } from '../workers/storage.worker';
 
 /**
@@ -33,14 +41,17 @@ export const DEFAULT_SETTINGS: AppSettings = {
   nightCanvasMode: 'off',
   toolbarDock: 'top',
   fingerDrawMode: false,
+  eraserMode: 'partial',
   eraserSize: 'medium',
   eraserAutoReturn: false,
   predictionLookaheadMs: 10,
   audioPreRollMs: 2000,
   showTelemetryHud: false,
   lastOpenedNoteId: null,
-  penColorPresets: ['#18181b', '#c85a32', '#1d4ed8', '#15803d', '#7c2d12', '#475569'],
-  highlighterColorPresets: ['#facc15', '#4ade80', '#60a5fa', '#fb7185', '#f59e0b', '#a78bfa'],
+  penColorPresets: [...CURATED_PEN_COLORS],
+  highlighterColorPresets: [...CURATED_HIGHLIGHTER_COLORS],
+  toolPresets: cloneDefaultToolPresets(),
+  activePresetId: DEFAULT_TOOL_PRESETS[0].id,
   backup: {
     lastBackupAt: null,
     reminderIntervalDays: 7,
@@ -135,8 +146,14 @@ export function noteToSummary(note: NoteDocument): NoteSummary {
   };
 }
 
-function normalizeLoadedSettings(stored: Record<string, unknown> | null | undefined): AppSettings {
-  if (!stored) return { ...DEFAULT_SETTINGS, backup: { ...DEFAULT_SETTINGS.backup } };
+export function normalizeLoadedSettings(stored: Record<string, unknown> | null | undefined): AppSettings {
+  if (!stored) {
+    return {
+      ...DEFAULT_SETTINGS,
+      toolPresets: cloneDefaultToolPresets(),
+      backup: { ...DEFAULT_SETTINGS.backup },
+    };
+  }
   const cleanStored = { ...stored };
   delete cleanStored.pro;
   delete cleanStored.sync;
@@ -155,12 +172,25 @@ function normalizeLoadedSettings(stored: Record<string, unknown> | null | undefi
       ? 'dark'
       : DEFAULT_SETTINGS.themeMode;
 
+  const toolPresets = sanitizeToolPresets(cleanStored.toolPresets);
+  const activePreset = resolveActivePreset(
+    toolPresets,
+    typeof cleanStored.activePresetId === 'string' ? cleanStored.activePresetId : null
+  );
+  const eraserMode =
+    cleanStored.eraserMode === 'stroke' || cleanStored.eraserMode === 'partial'
+      ? cleanStored.eraserMode
+      : DEFAULT_SETTINGS.eraserMode;
+
   const rawBackup = (stored.backup as Record<string, unknown> | undefined) ?? {};
   return {
     ...DEFAULT_SETTINGS,
     ...(cleanStored as Partial<AppSettings>),
     themeMode: migratedTheme,
     ...(schemaVer < 2 ? { fingerDrawMode: false } : {}),
+    eraserMode,
+    toolPresets,
+    activePresetId: activePreset.id,
     showTelemetryHud:
       typeof cleanStored.showTelemetryHud === 'boolean' ? cleanStored.showTelemetryHud : false,
     lastOpenedNoteId:
