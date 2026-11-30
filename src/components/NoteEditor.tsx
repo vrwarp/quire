@@ -192,6 +192,7 @@ export function NoteEditor({
   const lassoPolygonRef = useRef<Array<{ x: number; y: number }>>([]);
   const lassoDrawingRef = useRef(false);
   const lassoPointerIdRef = useRef<number | null>(null);
+  const lassoWindowCleanupRef = useRef<(() => void) | null>(null);
   const lassoBBoxRef = useRef<BBox | null>(null);
   const lassoDragRef = useRef<{
     active: boolean;
@@ -1171,6 +1172,67 @@ export function NoteEditor({
   const getEraserRadiusPt = () =>
     (ERASER_SIZE_PX[settingsRef.current.eraserSize ?? 'medium'] ?? 16) / zoomRef.current;
 
+  const commitLassoMarquee = (page: PageDescriptor, pageEl: HTMLDivElement, cancelled = false) => {
+    const cleanup = lassoWindowCleanupRef.current;
+    lassoWindowCleanupRef.current = null;
+    cleanup?.();
+    if (!lassoDrawingRef.current) return;
+    lassoDrawingRef.current = false;
+    lassoPointerIdRef.current = null;
+    const poly = lassoPolygonRef.current;
+    if (!cancelled && poly.length >= 3) {
+      const strokes = noteRef.current.strokesByPage[page.pageId] ?? [];
+      let minX = Infinity;
+      let minY = Infinity;
+      let maxX = -Infinity;
+      let maxY = -Infinity;
+      for (const p of poly) {
+        if (p.x < minX) minX = p.x;
+        if (p.y < minY) minY = p.y;
+        if (p.x > maxX) maxX = p.x;
+        if (p.y > maxY) maxY = p.y;
+      }
+      const candidates = getSpatialIndex(page.pageId, strokes).queryBBox({
+        minX,
+        minY,
+        maxX,
+        maxY,
+      });
+      const matched = candidates.filter((s) => strokeInLasso(s, poly));
+      if (matched.length > 0) {
+        const ids = matched.map((s) => s.id);
+        const allPts = matched.flatMap((s) => s.points);
+        const box = computeBBox(allPts, 0);
+        lassoBBoxRef.current = box;
+        lassoDragRef.current.anchorX = (box.minX + box.maxX) / 2;
+        lassoDragRef.current.anchorY = (box.minY + box.maxY) / 2;
+        lassoDragRef.current.scale = 1;
+        setLassoStrokeIds(ids);
+        const { offsetX, offsetY } = getPageOffsets(pageEl);
+        sendToWetWorker({
+          type: 'lasso-overlay',
+          offsetX,
+          offsetY,
+          zoom: zoomRef.current,
+          paperTheme: getEffectivePaperTheme(page),
+          polygon: [],
+          bbox: box,
+          liftedStrokes: matched,
+          dx: 0,
+          dy: 0,
+          scale: 1,
+          anchorX: lassoDragRef.current.anchorX,
+          anchorY: lassoDragRef.current.anchorY,
+        });
+        return;
+      }
+    }
+    lassoPolygonRef.current = [];
+    lassoBBoxRef.current = null;
+    wetSeqRef.current += 1;
+    sendToWetWorker({ type: 'clear' });
+  };
+
   /* ============================================================================
      Pointer Input Handling (240 Hz Coalesced + Predicted + Palm Rejection)
      ============================================================================ */
@@ -1313,7 +1375,11 @@ export function NoteEditor({
       return;
     }
 
-    pageEl.setPointerCapture?.(e.pointerId);
+    try {
+      pageEl.setPointerCapture?.(e.pointerId);
+    } catch {
+      // WebKit may throw or reject pointer capture on synthetic/transient pointers
+    }
 
     // Eraser tool (Analytical Precision Partial or Whole-Stroke + live 120 Hz cursor ring)
     if (effectiveTool === 'eraser') {
@@ -1408,11 +1474,56 @@ export function NoteEditor({
         // Tapped outside selection: dismiss cleanly (and allow starting a new marquee if dragged)
         clearLasso();
       }
+      lassoWindowCleanupRef.current?.();
+      lassoWindowCleanupRef.current = null;
       setLassoPageId(page.pageId);
       setLassoStrokeIds([]);
       lassoPolygonRef.current = [{ x: xPt, y: yPt }];
       lassoDrawingRef.current = true;
       lassoPointerIdRef.current = e.pointerId;
+
+      // WebKit fallback: if setPointerCapture is dropped/ignored on the page slot,
+      // window-level listeners guarantee lasso points & pointerup always complete cleanly.
+      const drawPointerId = e.pointerId;
+      const onWinMove = (we: PointerEvent) => {
+        if (!lassoDrawingRef.current || we.pointerId !== drawPointerId) return;
+        if (pageEl.contains(we.target as Node | null)) return;
+        const { offsetX: ox, offsetY: oy, pRect: pr } = getPageOffsets(pageEl);
+        const curZoom = zoomRef.current;
+        const pt = { x: (we.clientX - pr.left) / curZoom, y: (we.clientY - pr.top) / curZoom };
+        lassoPolygonRef.current.push(pt);
+        sendToWetWorker({
+          type: 'lasso-overlay',
+          offsetX: ox,
+          offsetY: oy,
+          zoom: curZoom,
+          paperTheme: getEffectivePaperTheme(page),
+          polygon: lassoPolygonRef.current,
+          bbox: null,
+          liftedStrokes: [],
+          dx: 0,
+          dy: 0,
+          scale: 1,
+          anchorX: 0,
+          anchorY: 0,
+        });
+      };
+      const onWinUp = (we: PointerEvent) => {
+        if (we.pointerId !== drawPointerId) return;
+        const cleanup = lassoWindowCleanupRef.current;
+        lassoWindowCleanupRef.current = null;
+        cleanup?.();
+        if (!lassoDrawingRef.current) return;
+        commitLassoMarquee(page, pageEl, we.type === 'pointercancel');
+      };
+      window.addEventListener('pointermove', onWinMove);
+      window.addEventListener('pointerup', onWinUp);
+      window.addEventListener('pointercancel', onWinUp);
+      lassoWindowCleanupRef.current = () => {
+        window.removeEventListener('pointermove', onWinMove);
+        window.removeEventListener('pointerup', onWinUp);
+        window.removeEventListener('pointercancel', onWinUp);
+      };
       return;
     }
 
@@ -1540,8 +1651,7 @@ export function NoteEditor({
       if (
         lassoDrawingRef.current &&
         lassoPointerIdRef.current === e.pointerId &&
-        lassoPolygonRef.current.length > 0 &&
-        lassoStrokeIds.length === 0
+        lassoPolygonRef.current.length > 0
       ) {
         lassoPolygonRef.current.push(pt);
         sendToWetWorker({
@@ -1768,65 +1878,7 @@ export function NoteEditor({
       }
 
       if (lassoPointerIdRef.current !== null && lassoPointerIdRef.current !== e.pointerId) return;
-      lassoDrawingRef.current = false;
-      lassoPointerIdRef.current = null;
-      const poly = lassoPolygonRef.current;
-      if (!cancelled && poly.length >= 3 && lassoStrokeIds.length === 0) {
-        const strokes = noteRef.current.strokesByPage[page.pageId] ?? [];
-        let minX = Infinity;
-        let minY = Infinity;
-        let maxX = -Infinity;
-        let maxY = -Infinity;
-        for (const p of poly) {
-          if (p.x < minX) minX = p.x;
-          if (p.y < minY) minY = p.y;
-          if (p.x > maxX) maxX = p.x;
-          if (p.y > maxY) maxY = p.y;
-        }
-        const candidates = getSpatialIndex(page.pageId, strokes).queryBBox({
-          minX,
-          minY,
-          maxX,
-          maxY,
-        });
-        const matched = candidates.filter((s) => strokeInLasso(s, poly));
-        if (matched.length > 0) {
-          const ids = matched.map((s) => s.id);
-          const allPts = matched.flatMap((s) => s.points);
-          const box = computeBBox(allPts, 0);
-          lassoBBoxRef.current = box;
-          lassoDragRef.current.anchorX = (box.minX + box.maxX) / 2;
-          lassoDragRef.current.anchorY = (box.minY + box.maxY) / 2;
-          lassoDragRef.current.scale = 1;
-          setLassoStrokeIds(ids);
-          const { offsetX, offsetY } = getPageOffsets(pageEl);
-          sendToWetWorker({
-            type: 'lasso-overlay',
-            offsetX,
-            offsetY,
-            zoom,
-            paperTheme: getEffectivePaperTheme(page),
-            polygon: [],
-            bbox: box,
-            liftedStrokes: matched,
-            dx: 0,
-            dy: 0,
-            scale: 1,
-            anchorX: lassoDragRef.current.anchorX,
-            anchorY: lassoDragRef.current.anchorY,
-          });
-        } else {
-          lassoPolygonRef.current = [];
-          lassoBBoxRef.current = null;
-          wetSeqRef.current += 1;
-          sendToWetWorker({ type: 'clear' });
-        }
-      } else if (lassoStrokeIds.length === 0 && poly.length > 0) {
-        lassoPolygonRef.current = [];
-        lassoBBoxRef.current = null;
-        wetSeqRef.current += 1;
-        sendToWetWorker({ type: 'clear' });
-      }
+      commitLassoMarquee(page, pageEl, cancelled);
       return;
     }
 
@@ -1949,6 +2001,10 @@ export function NoteEditor({
      Lasso Batch Actions (Recolor / Scale / Duplicate / Delete)
      ============================================================================ */
   const clearLasso = () => {
+    const cleanup = lassoWindowCleanupRef.current;
+    lassoWindowCleanupRef.current = null;
+    cleanup?.();
+    lassoDrawingRef.current = false;
     if (
       lassoStrokeIds.length === 0 &&
       lassoPolygonRef.current.length === 0 &&

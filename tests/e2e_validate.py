@@ -450,14 +450,15 @@ def run_suite_for_browser(browser_name: str, base_url: str, sample_pdf: Path, la
             const sc = document.getElementById('stage-scroller');
             if (sc) { sc.scrollTop = 0; sc.scrollLeft = 0; }
         }""")
-        page.wait_for_timeout(60)
+        page.wait_for_timeout(80)
         slot_box_lasso = page.locator('.page-slot[data-page-index="0"]').bounding_box()
         assert slot_box_lasso is not None
-        page.mouse.move(slot_box_lasso["x"] + 60, slot_box_lasso["y"] + 90)
+        page.mouse.move(slot_box_lasso["x"] + 60, slot_box_lasso["y"] + 105)
         page.mouse.down()
-        page.mouse.move(slot_box_lasso["x"] + 420, slot_box_lasso["y"] + 90, steps=5)
-        page.mouse.move(slot_box_lasso["x"] + 420, slot_box_lasso["y"] + 220, steps=5)
-        page.mouse.move(slot_box_lasso["x"] + 60, slot_box_lasso["y"] + 220, steps=5)
+        page.mouse.move(slot_box_lasso["x"] + 420, slot_box_lasso["y"] + 105, steps=6)
+        page.mouse.move(slot_box_lasso["x"] + 420, slot_box_lasso["y"] + 215, steps=6)
+        page.mouse.move(slot_box_lasso["x"] + 60, slot_box_lasso["y"] + 215, steps=6)
+        page.mouse.move(slot_box_lasso["x"] + 60, slot_box_lasso["y"] + 105, steps=6)
         page.mouse.up()
         page.wait_for_selector(".lasso-actions", timeout=4000)
         # Tap outside bounding box -> dismisses cleanly
