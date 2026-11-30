@@ -3,32 +3,24 @@ import {
   ChevronLeft,
   Download,
   Eraser,
-  Hand,
-  Highlighter,
   ImagePlus,
-  Lasso,
   Layers,
   Mic,
   MicOff,
   Moon,
   Pause,
-  PenTool,
   Play,
-  Redo2,
   RotateCcw,
   RotateCw,
   Square,
   Star,
   Tag,
-  Type,
-  Undo2,
   ZoomIn,
   ZoomOut,
 } from 'lucide-preact';
 import type {
   AppSettings,
   BBox,
-  EraserMode,
   EraserSizePreset,
   ImageItem,
   NoteDocument,
@@ -39,6 +31,7 @@ import type {
   TelemetrySnapshot,
   TextBoxItem,
   ToolKind,
+  ToolPreset,
   UndoCommand,
   VectorStroke,
 } from '../types';
@@ -67,6 +60,7 @@ import { createBlankPage, createId, quireStorage } from '../engine/storage';
 import { drawVectorStroke, resolveStrokeColor } from '../engine/canvasRenderer';
 import { pdfEngine } from '../engine/pdfEngine';
 import { resolveEffectivePaperTheme, shouldInvertPdfCanvas } from '../engine/theme';
+import { resolveActivePreset } from '../engine/toolPresets';
 import {
   PageSpatialIndex,
   computePageLayoutOffsets,
@@ -75,6 +69,7 @@ import {
 } from '../engine/spatialIndex';
 import { generateAndCacheThumbnail } from '../engine/thumbnails';
 import type { InkWorkerMessage } from '../workers/ink.worker';
+import { FloatingToolbar } from './FloatingToolbar';
 import { PageSlot } from './PageSlot';
 
 const EMPTY_STROKES: VectorStroke[] = [];
@@ -155,16 +150,11 @@ export function NoteEditor({
   const undoStackRef = useRef<UndoCommand[]>([]);
   const redoStackRef = useRef<UndoCommand[]>([]);
 
-  const [tool, setTool] = useState<ToolKind>('pen');
+  const activePreset = resolveActivePreset(settings.toolPresets, settings.activePresetId);
+  const [tool, setTool] = useState<ToolKind>(activePreset.tool);
   const [thumbEraserHeld, setThumbEraserHeld] = useState(false);
   const effectiveTool: ToolKind = thumbEraserHeld ? 'eraser' : tool;
-  const lastInkToolRef = useRef<'pen' | 'highlighter'>('pen');
-
-  const [eraserMode, setEraserMode] = useState<EraserMode>('partial');
-  const [penColor, setPenColor] = useState(settings.penColorPresets[0]);
-  const [hlColor, setHlColor] = useState(settings.highlighterColorPresets[0]);
-  const [penWidth, setPenWidth] = useState(2.8);
-  const [hlWidth, setHlWidth] = useState(18);
+  const [closePopoverSignal, setClosePopoverSignal] = useState(0);
   const [zoom, setZoom] = useState(1);
   const [fitWidthMode, setFitWidthMode] = useState(true);
   const [activePageIndex, setActivePageIndex] = useState(0);
@@ -1062,6 +1052,8 @@ export function NoteEditor({
       return;
     }
 
+    setClosePopoverSignal((n) => n + 1);
+
     const { offsetX, offsetY, pRect } = getPageOffsets(pageEl);
     const xPt = (e.clientX - pRect.left) / zoom;
     const yPt = (e.clientY - pRect.top) / zoom;
@@ -1088,6 +1080,10 @@ export function NoteEditor({
 
     // Text Box tool: drop a new typed text box at tap point (FR-INK-06)
     if (effectiveTool === 'text') {
+      const textPenPreset =
+        activePreset.tool === 'pen'
+          ? activePreset
+          : settings.toolPresets.find((p) => p.tool === 'pen');
       const newBox: TextBoxItem = {
         id: createId('txt'),
         pageId: page.pageId,
@@ -1098,7 +1094,7 @@ export function NoteEditor({
         plainText: '',
         fontFamily: 'sans',
         fontSize: 15,
-        color: penColor,
+        color: textPenPreset?.color ?? '#18181b',
         bold: false,
         italic: false,
         underline: false,
@@ -1226,9 +1222,9 @@ export function NoteEditor({
     }
 
     // Pen or Highlighter stroke start — ZERO filter lag on Apple Pencil!
-    const inkTool = effectiveTool === 'highlighter' ? 'highlighter' : 'pen';
-    const color = inkTool === 'highlighter' ? hlColor : penColor;
-    const width = inkTool === 'highlighter' ? hlWidth : penWidth;
+    const inkTool = activePreset.tool;
+    const color = activePreset.color;
+    const width = activePreset.width;
     const paperTheme: PaperTheme = getEffectivePaperTheme(page);
     const startPerf = e.timeStamp || performance.now();
 
@@ -1633,7 +1629,7 @@ export function NoteEditor({
       wetSeqRef.current += 1;
       sendToWetWorker({ type: 'clear' });
       if (settings.eraserAutoReturn && tool === 'eraser' && !thumbEraserHeld) {
-        setTool(lastInkToolRef.current);
+        setTool(activePreset.tool);
       }
       return;
     }
@@ -1690,7 +1686,7 @@ export function NoteEditor({
     const candidates = getSpatialIndex(pageId, strokes).queryPoint(xPt, yPt, radius);
     if (candidates.length === 0) return;
 
-    if (eraserMode === 'stroke') {
+    if (settingsRef.current.eraserMode === 'stroke') {
       const hitIds = new Set<string>();
       for (const s of candidates) {
         if (hitTestStroke(s, xPt, yPt, radius)) hitIds.add(s.id);
@@ -1974,9 +1970,24 @@ export function NoteEditor({
   const activeSession = note.audioSessions.find((s) => s.id === playbackSessionId) ?? note.audioSessions[0];
   const activePage = note.pages[activePageIndex] ?? note.pages[0];
   const activePagePaperTheme: PaperTheme = activePage ? getEffectivePaperTheme(activePage) : 'light';
-  const colorPresets =
-    effectiveTool === 'highlighter' ? settings.highlighterColorPresets : settings.penColorPresets;
-  const currentColor = effectiveTool === 'highlighter' ? hlColor : penColor;
+
+  const handleSelectPreset = (preset: ToolPreset, skipSettingsUpdate = false) => {
+    clearLasso();
+    setTool(preset.tool);
+    if (!skipSettingsUpdate && settingsRef.current.activePresetId !== preset.id) {
+      onUpdateSettings({
+        ...settingsRef.current,
+        activePresetId: preset.id,
+      });
+    }
+  };
+
+  const handleSelectUtilityTool = (nextTool: 'eraser' | 'lasso' | 'text' | 'pan') => {
+    if (nextTool !== 'lasso') {
+      clearLasso();
+    }
+    setTool(nextTool);
+  };
 
   return (
     <div class="editor-shell">
@@ -2191,221 +2202,19 @@ export function NoteEditor({
       </header>
 
       {/* Floating / Dockable Ink Toolbar (FR-INK-09) */}
-      <nav
-        class={`ink-toolbar dock-${settings.toolbarDock}`}
-        aria-label="Drawing Tools"
-      >
-        <button
-          id="tool-pen"
-          type="button"
-          class={`btn-icon ${effectiveTool === 'pen' ? 'active' : ''}`}
-          title="Pen (Hold 400ms to snap shape)"
-          aria-label="Pen Tool"
-          onClick={() => {
-            clearLasso();
-            lastInkToolRef.current = 'pen';
-            setTool('pen');
-          }}
-        >
-          <PenTool size={17} />
-        </button>
-        <button
-          id="tool-highlighter"
-          type="button"
-          class={`btn-icon ${effectiveTool === 'highlighter' ? 'active' : ''}`}
-          title="Single-Layer Background Highlighter"
-          aria-label="Highlighter Tool"
-          onClick={() => {
-            clearLasso();
-            lastInkToolRef.current = 'highlighter';
-            setTool('highlighter');
-          }}
-        >
-          <Highlighter size={17} />
-        </button>
-        <button
-          id="tool-eraser"
-          type="button"
-          class={`btn-icon ${effectiveTool === 'eraser' ? 'active' : ''}`}
-          title={`Eraser (${eraserMode === 'stroke' ? 'Whole Stroke' : 'Partial Precision'})`}
-          aria-label="Eraser Tool"
-          onClick={() => {
-            clearLasso();
-            if (tool === 'eraser') {
-              setEraserMode((m) => (m === 'stroke' ? 'partial' : 'stroke'));
-            } else {
-              setTool('eraser');
-            }
-          }}
-        >
-          <Eraser size={17} />
-        </button>
-        <button
-          id="tool-lasso"
-          type="button"
-          class={`btn-icon ${effectiveTool === 'lasso' ? 'active' : ''}`}
-          title="Lasso Select (Move, Resize, Recolor)"
-          aria-label="Lasso Tool"
-          onClick={() => setTool('lasso')}
-        >
-          <Lasso size={17} />
-        </button>
-        <button
-          id="tool-text"
-          type="button"
-          class={`btn-icon ${effectiveTool === 'text' ? 'active' : ''}`}
-          title="Typed Text Box"
-          aria-label="Text Tool"
-          onClick={() => {
-            clearLasso();
-            setTool('text');
-          }}
-        >
-          <Type size={17} />
-        </button>
-        <button
-          id="tool-pan"
-          type="button"
-          class={`btn-icon ${effectiveTool === 'pan' ? 'active' : ''}`}
-          title="Read / Pan / Tap-to-Jump Audio & PDF Links"
-          aria-label="Pan and Read Mode"
-          onClick={() => {
-            clearLasso();
-            setTool('pan');
-          }}
-        >
-          <Hand size={17} />
-        </button>
-
-        <span class="toolbar-divider" />
-
-        {effectiveTool === 'eraser' ? (
-          <div style={{ display: 'flex', alignItems: 'center', gap: '4px' }}>
-            <button
-              id="btn-eraser-mode"
-              type="button"
-              class="btn-secondary"
-              style={{ padding: '4px 8px', fontSize: '11.5px' }}
-              onClick={() => setEraserMode((m) => (m === 'stroke' ? 'partial' : 'stroke'))}
-            >
-              {eraserMode === 'stroke' ? 'Whole' : 'Partial'}
-            </button>
-            {(['small', 'medium', 'large'] as const).map((sz) => {
-              const active = (settings.eraserSize ?? 'medium') === sz;
-              return (
-                <button
-                  key={sz}
-                  id={`btn-eraser-size-${sz}`}
-                  type="button"
-                  class="btn-secondary"
-                  aria-pressed={active}
-                  title={`Eraser size: ${sz}`}
-                  style={{
-                    padding: '4px 7px',
-                    fontSize: '11px',
-                    fontWeight: 600,
-                    ...(active
-                      ? {
-                          background: 'var(--accent)',
-                          color: 'var(--accent-ink)',
-                          borderColor: 'var(--accent)',
-                        }
-                      : {}),
-                  }}
-                  onClick={() => onUpdateSettings({ ...settings, eraserSize: sz })}
-                >
-                  {sz[0].toUpperCase()}
-                </button>
-              );
-            })}
-            <button
-              id="btn-eraser-auto-return"
-              type="button"
-              class="btn-secondary"
-              aria-pressed={settings.eraserAutoReturn}
-              title="Automatically return to Pen after erasing"
-              style={{
-                padding: '4px 8px',
-                fontSize: '11px',
-                ...(settings.eraserAutoReturn
-                  ? {
-                      background: 'var(--accent)',
-                      color: 'var(--accent-ink)',
-                      borderColor: 'var(--accent)',
-                    }
-                  : {}),
-              }}
-              onClick={() =>
-                onUpdateSettings({ ...settings, eraserAutoReturn: !settings.eraserAutoReturn })
-              }
-            >
-              Auto-Pen
-            </button>
-          </div>
-        ) : (
-          <>
-            <div class="swatch-row">
-              {colorPresets.map((hex) => {
-                const displayHex =
-                  effectiveTool === 'highlighter'
-                    ? hex
-                    : resolveStrokeColor(hex, activePagePaperTheme, 'pen');
-                return (
-                  <button
-                    key={hex}
-                    type="button"
-                    class={`color-swatch ${currentColor === hex ? 'active' : ''}`}
-                    style={{ background: displayHex }}
-                    data-canonical-color={hex}
-                    data-resolved-color={displayHex}
-                    aria-label={`Color ${displayHex}`}
-                    onClick={() =>
-                      effectiveTool === 'highlighter' ? setHlColor(hex) : setPenColor(hex)
-                    }
-                  />
-                );
-              })}
-            </div>
-            <input
-              class="width-slider"
-              type="range"
-              aria-label="Stroke width"
-              min={effectiveTool === 'highlighter' ? 10 : 1}
-              max={effectiveTool === 'highlighter' ? 32 : 12}
-              step={0.5}
-              value={effectiveTool === 'highlighter' ? hlWidth : penWidth}
-              onInput={(e) => {
-                const v = parseFloat((e.target as HTMLInputElement).value);
-                if (effectiveTool === 'highlighter') setHlWidth(v);
-                else setPenWidth(v);
-              }}
-            />
-          </>
-        )}
-
-        <span class="toolbar-divider" />
-
-        <button
-          id="btn-undo"
-          type="button"
-          class="btn-icon"
-          title="Undo (Cmd+Z or 2-finger tap)"
-          aria-label="Undo"
-          onClick={() => performUndo()}
-        >
-          <Undo2 size={16} />
-        </button>
-        <button
-          id="btn-redo"
-          type="button"
-          class="btn-icon"
-          title="Redo (Cmd+Shift+Z or 3-finger tap)"
-          aria-label="Redo"
-          onClick={() => performRedo()}
-        >
-          <Redo2 size={16} />
-        </button>
-      </nav>
+      <FloatingToolbar
+        settings={settings}
+        effectiveTool={effectiveTool}
+        activePreset={activePreset}
+        activePagePaperTheme={activePagePaperTheme}
+        zoom={zoom}
+        closePopoverSignal={closePopoverSignal}
+        onSelectPreset={handleSelectPreset}
+        onSelectUtilityTool={handleSelectUtilityTool}
+        onUpdateSettings={onUpdateSettings}
+        onUndo={() => performUndo()}
+        onRedo={() => performRedo()}
+      />
 
       {/* Lasso Contextual Actions */}
       {lassoStrokeIds.length > 0 && (
