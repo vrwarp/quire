@@ -30,7 +30,7 @@ By combining **five specific WebKit & modern Web Platform primitives**, we can e
 | **Cross-Platform (V2 -> V1)** | Locked to iPadOS in V1; +6–12 mo for Mac/Win/Android/Web | **Day-1 support** across iPadOS, macOS, Windows, Android tablets, and Web |
 | **Zero-Friction Capture (CUJ 1)** | Requires App Store download (~80–200 MB) | **Instant URL launch (<1.5 s)** + 2-tap Home Screen PWA install |
 | **Monetization Margin (CUJ 7)** | 15%–30% Apple IAP fee + App Review gatekeeping | **~3% Stripe / Apple Pay on the Web** fee; instant deploys |
-| **Apple Pencil Double-Tap / Squeeze** | Native `UIPencilInteraction` API | **Not exposed to WebKit DOM** -> Mitigated via thumb quick-modifier & toolbar |
+| **Apple Pencil Double-Tap / Squeeze** | Native `UIPencilInteraction` API | **Not exposed to WebKit DOM** -> Mitigated via tap-to-latch thumb eraser pill & toolbar |
 | **iPadOS System Share Sheet** | Native Share Extension (`NSExtension`) | `share_target` unsupported on iPadOS -> Mitigated via Files picker, Split-View Drop & 1-tap Apple Shortcut |
 | **Screen-Locked Audio Recording** | `UIBackgroundModes: audio` continues when locked | **Screen Wake Lock API** (iPadOS 18.4+) keeps screen awake + OLED dim curtain; auto-pauses & segments if manually locked |
 
@@ -198,7 +198,7 @@ Overlapping highlighter strokes must **never** muddy dark text or darken on repe
   - *Whole-Stroke*: Capsule-vs-segment intersection marks `strokeId` tombstoned in Undo command + immediately redraws the affected page’s dry layer.
   - *Precision/Partial Erase*: Clips intersected cubic Bézier / polyline intervals analytically against the eraser circle, splitting 1 vector stroke into `0, 1, or 2` clean child vector strokes (preserving crisp vector PDF export—never resorting to ugly bitmap mask hacks!).
   - *Replacing Apple Pencil Double-Tap*: Because WebKit does not expose `UIPencilInteraction` double-tap/squeeze to DOM JS, Quire provides:
-    1. A dockable **Quick-Hold Thumb Pill** on the non-dominant screen edge (holding thumb on the pill temporarily switches Pencil to Eraser or Lasso and springs back to Pen on release—faster than double-tap!).
+    1. A **Thumb Eraser Pill** on the non-dominant screen edge. Tapping it latches the Pencil to Eraser; tapping it again returns to the previous tool. It latches rather than requiring a held thumb because iPadOS Safari delivers one touch type at a time: while a finger is on the glass the page receives no Pencil events, so hold-while-erasing cannot work there. On browsers that report finger and pen together, holding the pill while erasing still springs back on release. A press cancelled by the OS leaves the eraser on, picking any toolbar tool turns it off, and with *Auto-return to Pen* enabled it turns off after one erase stroke (`ThumbEraserLatch` in `src/engine/inputRouter.ts`).
     2. Optional **Scribble-Scratch Gesture** (rapid 3-oscillation zig-zag over existing ink auto-erases it).
     3. Standard `PointerEvent.button === 5` eraser barrel button support on Windows/Android styluses.
 - **Hold-to-Snap Shapes (`FR-INK-05`)**: When stylus velocity stays `< 4 pt/s` within a `3 pt` radius for **`400 ms`** prior to `pointerup`, a shape recognizer evaluates polyline closure, corner count (Douglas-Peucker + curvature peaks), and ellipse fit residual to snap into a crisp **Line, Arrow, Rectangle, Circle/Ellipse, or Triangle**, exposing draggable GPU-rendered vertex handles at 120 FPS until deselected.

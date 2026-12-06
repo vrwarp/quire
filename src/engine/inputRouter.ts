@@ -222,6 +222,84 @@ export class PalmRejectionGuard {
   }
 }
 
+export type ThumbEraserRelease = 'ignored' | 'latched' | 'momentary' | 'off';
+
+/**
+ * Spring-loaded latch behind the thumb eraser pill.
+ *
+ * iPadOS Safari delivers one touch type at a time: while a finger rests on the glass the page
+ * receives no Apple Pencil events at all (and vice versa), so "hold the pill with a thumb while
+ * the Pencil erases" can never work there. The pill therefore latches:
+ *
+ * - Pressing it while the eraser is off turns the eraser on immediately.
+ * - If an erase stroke starts while the pill is still pressed (browsers that do report finger
+ *   and pen together), releasing the pill turns the eraser off again -- the classic quick hold.
+ * - Otherwise the eraser stays on after the press ends, including when the OS cancels the thumb
+ *   touch as the Pencil approaches. The thumb can lift and the Pencil erases.
+ * - Pressing the pill while the eraser is on turns it off.
+ */
+export class ThumbEraserLatch {
+  private on = false;
+  private pressPointerId: number | null = null;
+  private pressTurnedOn = false;
+  private erasedDuringPress = false;
+
+  get isOn() {
+    return this.on;
+  }
+
+  get isPressed() {
+    return this.pressPointerId !== null;
+  }
+
+  /** Pill pointerdown. Returns false when another pointer already owns the pill. */
+  press(pointerId: number): boolean {
+    if (this.pressPointerId !== null) return false;
+    this.pressPointerId = pointerId;
+    this.erasedDuringPress = false;
+    this.pressTurnedOn = !this.on;
+    this.on = !this.on;
+    return true;
+  }
+
+  /** Pill pointerup or pointercancel. */
+  release(pointerId: number): ThumbEraserRelease {
+    if (this.pressPointerId !== pointerId) return 'ignored';
+    this.pressPointerId = null;
+    if (!this.pressTurnedOn) return 'off';
+    if (this.erasedDuringPress) {
+      this.on = false;
+      return 'momentary';
+    }
+    return 'latched';
+  }
+
+  /** An erase stroke began; marks the current press (if any) as a quick hold. */
+  noteEraseStroke() {
+    if (this.on && this.pressPointerId !== null) this.erasedDuringPress = true;
+  }
+
+  /**
+   * An erase stroke ended with "Auto-return to Pen" enabled. Drops the latch unless the pill
+   * is still pressed. Returns true when the eraser was turned off.
+   */
+  autoReturn(): boolean {
+    if (!this.on || this.pressPointerId !== null) return false;
+    this.on = false;
+    return true;
+  }
+
+  /** Force the eraser off (tool picked from the toolbar, window blur). Returns true if it was on. */
+  reset(): boolean {
+    const wasOn = this.on;
+    this.on = false;
+    this.pressPointerId = null;
+    this.pressTurnedOn = false;
+    this.erasedDuringPress = false;
+    return wasOn;
+  }
+}
+
 export function unpackPointerSamples(
   e: PointerEvent,
   toPageCoords: (clientX: number, clientY: number) => { x: number; y: number },

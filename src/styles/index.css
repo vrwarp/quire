@@ -1202,7 +1202,7 @@ select:focus-visible {
   border-color: var(--danger);
 }
 
-/* --- Quick-Hold Thumb Modifier Pill (WebKit Apple Pencil Double-Tap Replacement) --- */
+/* --- Thumb Eraser Pill: tap to latch (WebKit Apple Pencil Double-Tap Replacement) --- */
 .thumb-pill {
   position: absolute;
   bottom: calc(24px + var(--safe-bottom));
@@ -1211,7 +1211,8 @@ select:focus-visible {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 9px 14px;
+  min-height: 48px;
+  padding: 9px 16px;
   border-radius: var(--radius-pill);
   background: var(--surface-glass);
   backdrop-filter: blur(12px);
@@ -1222,6 +1223,14 @@ select:focus-visible {
   font-weight: 600;
   color: var(--text-secondary);
   touch-action: none;
+}
+
+/* Invisible hit slop: thumbs reaching in from the bezel land a little outside the pill. */
+.thumb-pill::before {
+  content: '';
+  position: absolute;
+  inset: -12px;
+  border-radius: inherit;
 }
 
 .thumb-pill.held {

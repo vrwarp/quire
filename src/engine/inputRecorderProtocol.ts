@@ -97,6 +97,8 @@ export const ArbitrationDecision = {
   THUMB_ERASER_DOWN: 16,
   THUMB_ERASER_UP: 17,
   THUMB_ERASER_CANCEL: 18,
+  THUMB_ERASER_LATCHED: 19,
+  THUMB_ERASER_OFF: 20,
 } as const;
 
 export type ArbitrationDecisionCode =
@@ -122,6 +124,8 @@ export const DECISION_NAMES: Record<number, string> = {
   [ArbitrationDecision.THUMB_ERASER_DOWN]: 'thumb-eraser-down',
   [ArbitrationDecision.THUMB_ERASER_UP]: 'thumb-eraser-up',
   [ArbitrationDecision.THUMB_ERASER_CANCEL]: 'thumb-eraser-cancel',
+  [ArbitrationDecision.THUMB_ERASER_LATCHED]: 'thumb-eraser-latched',
+  [ArbitrationDecision.THUMB_ERASER_OFF]: 'thumb-eraser-off',
 };
 
 export interface InputRecorderStats {
