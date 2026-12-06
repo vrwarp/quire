@@ -808,12 +808,13 @@ export function SettingsModal({
 
             <div class="field-group">
               <label>Two/Three-Finger Tap Timing (Undo / Redo)</label>
-              <div class="option-grid">
+              <div class="option-grid" style={{ gridTemplateColumns: 'repeat(4, 1fr)' }}>
                 {(
                   [
                     { id: 'short', label: 'Short' },
                     { id: 'medium', label: 'Medium' },
                     { id: 'long', label: 'Long' },
+                    { id: 'longest', label: 'Longest' },
                   ] as Array<{ id: TapGestureTiming; label: string }>
                 ).map((opt) => (
                   <button
@@ -822,6 +823,7 @@ export function SettingsModal({
                     type="button"
                     aria-pressed={settings.tapGestureTiming === opt.id}
                     class={`option-card ${settings.tapGestureTiming === opt.id ? 'selected' : ''}`}
+                    style={{ padding: '10px 4px' }}
                     onClick={() => onUpdateSettings({ ...settings, tapGestureTiming: opt.id })}
                   >
                     <span style={{ display: 'block' }}>{opt.label}</span>
@@ -832,8 +834,8 @@ export function SettingsModal({
                 ))}
               </div>
               <span style={{ fontSize: '11.5px', color: 'var(--text-muted)', lineHeight: 1.4 }}>
-                How long your fingers may stay down and still count as a tap. Pick Long if taps are
-                missed, Short if resting fingers undo by accident.
+                How long your fingers may stay down and still count as a tap. Go longer if taps are
+                missed, shorter if resting fingers undo by accident.
               </span>
             </div>
 

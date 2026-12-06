@@ -163,7 +163,7 @@ export interface LocalBackupConfig {
 }
 
 /** How long fingers may stay down and still count as a 2/3-finger tap (Undo / Redo). */
-export type TapGestureTiming = 'short' | 'medium' | 'long';
+export type TapGestureTiming = 'short' | 'medium' | 'long' | 'longest';
 
 export interface AppSettings {
   hasCompletedOnboarding: boolean;

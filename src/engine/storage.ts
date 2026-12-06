@@ -186,7 +186,8 @@ export function normalizeLoadedSettings(stored: Record<string, unknown> | null |
   const tapGestureTiming =
     cleanStored.tapGestureTiming === 'short' ||
     cleanStored.tapGestureTiming === 'medium' ||
-    cleanStored.tapGestureTiming === 'long'
+    cleanStored.tapGestureTiming === 'long' ||
+    cleanStored.tapGestureTiming === 'longest'
       ? cleanStored.tapGestureTiming
       : DEFAULT_SETTINGS.tapGestureTiming;
 

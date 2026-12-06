@@ -391,7 +391,8 @@ export function unpackPointerSamples(
 export const MULTI_FINGER_TAP_MAX_MS: Record<TapGestureTiming, number> = {
   short: 150,
   medium: 300,
-  long: 600,
+  long: 450,
+  longest: 600,
 };
 
 /**

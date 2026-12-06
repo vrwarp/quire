@@ -1236,8 +1236,8 @@ describe('V1.0 Production Storage, Spatial Index, Scroll Math & Unicode PDF Expo
     scroller.remove();
   });
 
-  it('honours the Short / Medium / Long two-finger tap timing setting', () => {
-    expect(MULTI_FINGER_TAP_MAX_MS).toEqual({ short: 150, medium: 300, long: 600 });
+  it('honours the Short / Medium / Long / Longest two-finger tap timing setting', () => {
+    expect(MULTI_FINGER_TAP_MAX_MS).toEqual({ short: 150, medium: 300, long: 450, longest: 600 });
 
     const scroller = document.createElement('div');
     const page = document.createElement('div');
@@ -1302,9 +1302,15 @@ describe('V1.0 Production Storage, Spatial Index, Scroll Math & Unicode PDF Expo
     timing = 'long';
     expect(tap(321)).toBe(true);
     expect(tap(405)).toBe(true);
+    expect(tap(449)).toBe(true);
+    expect(tap(450)).toBe(false);
+    expect(tap(509)).toBe(false);
+
+    timing = 'longest';
     expect(tap(509)).toBe(true);
+    expect(tap(599)).toBe(true);
     expect(tap(632)).toBe(false);
-    expect(undoCount).toBe(7);
+    expect(undoCount).toBe(9);
 
     // Three-finger Redo follows the same window
     expect(tap(509, [a, b, c])).toBe(true);
@@ -1323,6 +1329,7 @@ describe('V1.0 Production Storage, Spatial Index, Scroll Math & Unicode PDF Expo
     expect(normalizeLoadedSettings(null).tapGestureTiming).toBe('medium');
     expect(normalizeLoadedSettings({}).tapGestureTiming).toBe('medium');
     expect(normalizeLoadedSettings({ tapGestureTiming: 'long' }).tapGestureTiming).toBe('long');
+    expect(normalizeLoadedSettings({ tapGestureTiming: 'longest' }).tapGestureTiming).toBe('longest');
     expect(normalizeLoadedSettings({ tapGestureTiming: 'short' }).tapGestureTiming).toBe('short');
     expect(normalizeLoadedSettings({ tapGestureTiming: 900 }).tapGestureTiming).toBe('medium');
     expect(normalizeLoadedSettings({ tapGestureTiming: 'forever' }).tapGestureTiming).toBe('medium');
