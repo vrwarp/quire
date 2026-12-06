@@ -1,4 +1,4 @@
-import type { StrokePoint } from '../types';
+import type { StrokePoint, TapGestureTiming } from '../types';
 
 /**
  * 240 Hz Apple Pencil & Gesture Arbitrator.
@@ -384,6 +384,17 @@ export function unpackPointerSamples(
 }
 
 /**
+ * Longest a 2/3-finger tap may last, first finger down to last finger up, per the
+ * "Two/Three-Finger Tap Timing" setting. Longer is more forgiving of a slow tap and more
+ * likely to read two resting fingers as one.
+ */
+export const MULTI_FINGER_TAP_MAX_MS: Record<TapGestureTiming, number> = {
+  short: 150,
+  medium: 300,
+  long: 600,
+};
+
+/**
  * Multi-finger tap recognizer for 2-finger Undo and 3-finger Redo (CUJ 2),
  * scoped to `target` (excluding UI chrome touches) and guarded against Apple Pencil
  * contact, palm-rejection cooldown windows, palm-sized contacts, and OS touch cancellations.
@@ -391,10 +402,18 @@ export function unpackPointerSamples(
  * `shouldSuppress` is sampled on every touch event of the sequence. A two-finger tap and a
  * pinch begin with the very same touchstart, so it must NOT report a pinch that is merely
  * armed (two fingers resting): only one that has actually moved may veto the tap.
+ *
+ * `getMaxTapMs` is read when the last finger lifts, so a settings change applies to the next
+ * tap without re-attaching. It defaults to the medium window.
  */
 export function attachMultiFingerUndoRedo(
   target: HTMLElement,
-  handlers: { onUndo: () => void; onRedo: () => void; shouldSuppress?: () => boolean }
+  handlers: {
+    onUndo: () => void;
+    onRedo: () => void;
+    shouldSuppress?: () => boolean;
+    getMaxTapMs?: () => number;
+  }
 ): () => void {
   let maxTouches = 0;
   let startAt = 0;
@@ -474,7 +493,8 @@ export function attachMultiFingerUndoRedo(
     const remaining = getScopedFingerTouches(e.touches, target);
     if (remaining.length !== 0) return;
     const elapsed = performance.now() - startAt;
-    if (!invalidated && !movedTooFar && elapsed < 260 && !handlers.shouldSuppress?.()) {
+    const maxTapMs = handlers.getMaxTapMs?.() ?? MULTI_FINGER_TAP_MAX_MS.medium;
+    if (!invalidated && !movedTooFar && elapsed < maxTapMs && !handlers.shouldSuppress?.()) {
       if (maxTouches === 2) handlers.onUndo();
       else if (maxTouches === 3) handlers.onRedo();
     }

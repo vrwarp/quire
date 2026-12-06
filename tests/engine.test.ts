@@ -15,6 +15,7 @@ import {
   updateSnappedShape,
 } from '../src/engine/inkMath';
 import {
+  MULTI_FINGER_TAP_MAX_MS,
   PALM_CONTACT_MIN_PX,
   PINCH_ENGAGE_SLOP_PX,
   PalmRejectionGuard,
@@ -42,6 +43,7 @@ import {
   createId,
   createNewNote,
   getFolderDepth,
+  normalizeLoadedSettings,
   searchNotes,
 } from '../src/engine/storage';
 import { mergeNoteVersions } from '../src/engine/syncEngine';
@@ -1232,6 +1234,98 @@ describe('V1.0 Production Storage, Spatial Index, Scroll Math & Unicode PDF Expo
     scroller.removeEventListener('touchstart', armPinch);
     nowSpy.mockRestore();
     scroller.remove();
+  });
+
+  it('honours the Short / Medium / Long two-finger tap timing setting', () => {
+    expect(MULTI_FINGER_TAP_MAX_MS).toEqual({ short: 150, medium: 300, long: 600 });
+
+    const scroller = document.createElement('div');
+    const page = document.createElement('div');
+    scroller.append(page);
+    document.body.append(scroller);
+
+    let now = 1000;
+    const nowSpy = vi.spyOn(performance, 'now').mockImplementation(() => now);
+    let timing: keyof typeof MULTI_FINGER_TAP_MAX_MS = 'medium';
+    let undoCount = 0;
+    let redoCount = 0;
+    const detach = attachMultiFingerUndoRedo(scroller, {
+      onUndo: () => {
+        undoCount += 1;
+      },
+      onRedo: () => {
+        redoCount += 1;
+      },
+      getMaxTapMs: () => MULTI_FINGER_TAP_MAX_MS[timing],
+    });
+    const dispatchTouch = (type: string, touches: unknown[], changedTouches: unknown[]) => {
+      const ev = new Event(type, { bubbles: true }) as unknown as TouchEvent;
+      Object.defineProperty(ev, 'touches', { value: touches });
+      Object.defineProperty(ev, 'changedTouches', { value: changedTouches });
+      page.dispatchEvent(ev);
+    };
+    const finger = (identifier: number, clientX: number, clientY: number) => ({
+      identifier,
+      target: page,
+      clientX,
+      clientY,
+      radiusX: 31,
+      radiusY: 31,
+      touchType: 'direct',
+    });
+    const a = finger(1, 600, 700);
+    const b = finger(2, 720, 560);
+    const c = finger(3, 480, 820);
+    // Fires the tap and reports whether it undid (2 fingers) or redid (3 fingers)
+    const tap = (durationMs: number, fingers = [a, b]) => {
+      const before = undoCount + redoCount;
+      now += 500;
+      dispatchTouch('touchstart', fingers, fingers);
+      now += durationMs;
+      dispatchTouch('touchend', [], fingers);
+      return undoCount + redoCount - before === 1;
+    };
+
+    // Durations of the slow taps in the on-device trace: 321, 405, 509 and 632 ms
+    timing = 'short';
+    expect(tap(63)).toBe(true);
+    expect(tap(149)).toBe(true);
+    expect(tap(150)).toBe(false);
+    expect(tap(200)).toBe(false);
+
+    timing = 'medium';
+    expect(tap(200)).toBe(true);
+    expect(tap(299)).toBe(true);
+    expect(tap(321)).toBe(false);
+
+    // Read at lift time: the change applies to the very next tap without re-attaching
+    timing = 'long';
+    expect(tap(321)).toBe(true);
+    expect(tap(405)).toBe(true);
+    expect(tap(509)).toBe(true);
+    expect(tap(632)).toBe(false);
+    expect(undoCount).toBe(7);
+
+    // Three-finger Redo follows the same window
+    expect(tap(509, [a, b, c])).toBe(true);
+    expect(redoCount).toBe(1);
+    timing = 'short';
+    expect(tap(509, [a, b, c])).toBe(false);
+    expect(redoCount).toBe(1);
+
+    detach();
+    nowSpy.mockRestore();
+    scroller.remove();
+  });
+
+  it('defaults tap timing to Medium and discards unknown stored values', () => {
+    expect(DEFAULT_SETTINGS.tapGestureTiming).toBe('medium');
+    expect(normalizeLoadedSettings(null).tapGestureTiming).toBe('medium');
+    expect(normalizeLoadedSettings({}).tapGestureTiming).toBe('medium');
+    expect(normalizeLoadedSettings({ tapGestureTiming: 'long' }).tapGestureTiming).toBe('long');
+    expect(normalizeLoadedSettings({ tapGestureTiming: 'short' }).tapGestureTiming).toBe('short');
+    expect(normalizeLoadedSettings({ tapGestureTiming: 900 }).tapGestureTiming).toBe('medium');
+    expect(normalizeLoadedSettings({ tapGestureTiming: 'forever' }).tapGestureTiming).toBe('medium');
   });
 
   it('reports recent Apple Pencil contact over a longer look-back than the palm cooldown', () => {

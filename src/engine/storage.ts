@@ -44,6 +44,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
   eraserMode: 'partial',
   eraserSize: 'medium',
   eraserAutoReturn: false,
+  tapGestureTiming: 'medium',
   predictionLookaheadMs: 10,
   audioPreRollMs: 2000,
   showTelemetryHud: false,
@@ -182,6 +183,12 @@ export function normalizeLoadedSettings(stored: Record<string, unknown> | null |
     cleanStored.eraserMode === 'stroke' || cleanStored.eraserMode === 'partial'
       ? cleanStored.eraserMode
       : DEFAULT_SETTINGS.eraserMode;
+  const tapGestureTiming =
+    cleanStored.tapGestureTiming === 'short' ||
+    cleanStored.tapGestureTiming === 'medium' ||
+    cleanStored.tapGestureTiming === 'long'
+      ? cleanStored.tapGestureTiming
+      : DEFAULT_SETTINGS.tapGestureTiming;
 
   const rawBackup = (stored.backup as Record<string, unknown> | undefined) ?? {};
   return {
@@ -190,6 +197,7 @@ export function normalizeLoadedSettings(stored: Record<string, unknown> | null |
     themeMode: migratedTheme,
     ...(schemaVer < 2 ? { fingerDrawMode: false } : {}),
     eraserMode,
+    tapGestureTiming,
     toolPresets,
     activePresetId: activePreset.id,
     showTelemetryHud:

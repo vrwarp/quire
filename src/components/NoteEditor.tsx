@@ -51,6 +51,7 @@ import {
   type SnappedShapeDescriptor,
 } from '../engine/inkMath';
 import {
+  MULTI_FINGER_TAP_MAX_MS,
   PalmRejectionGuard,
   ThumbEraserLatch,
   attachMultiFingerUndoRedo,
@@ -959,6 +960,7 @@ export function NoteEditor({
       // has really travelled may veto the tap (an armed one ends as a no-op in commitPinch).
       shouldSuppress: () =>
         palmGuardRef.current.isSuppressedNow() || (pinch.active && pinch.engaged),
+      getMaxTapMs: () => MULTI_FINGER_TAP_MAX_MS[settingsRef.current.tapGestureTiming],
     });
 
     return () => {

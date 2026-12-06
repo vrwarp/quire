@@ -162,6 +162,9 @@ export interface LocalBackupConfig {
   autoBackupLocalFolder: boolean;
 }
 
+/** How long fingers may stay down and still count as a 2/3-finger tap (Undo / Redo). */
+export type TapGestureTiming = 'short' | 'medium' | 'long';
+
 export interface AppSettings {
   hasCompletedOnboarding: boolean;
   defaultTemplate: PaperTemplate;
@@ -174,6 +177,7 @@ export interface AppSettings {
   eraserMode: EraserMode;
   eraserSize: EraserSizePreset;
   eraserAutoReturn: boolean;
+  tapGestureTiming: TapGestureTiming;
   predictionLookaheadMs: number;
   audioPreRollMs: number;
   showTelemetryHud: boolean;

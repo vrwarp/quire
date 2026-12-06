@@ -25,6 +25,7 @@ import type {
   PaperTheme,
   ScrollDirection,
   StorageHealth,
+  TapGestureTiming,
   ThemeMode,
   ToolbarDock,
 } from '../types';
@@ -36,6 +37,7 @@ import {
   getDiagnostics,
 } from '../engine/diagnostics';
 import { inputTraceRecorder } from '../engine/inputRecorder';
+import { MULTI_FINGER_TAP_MAX_MS } from '../engine/inputRouter';
 import type { InputRecorderStats } from '../engine/inputRecorderProtocol';
 
 /* ============================================================================
@@ -802,6 +804,37 @@ export function SettingsModal({
                   </button>
                 ))}
               </div>
+            </div>
+
+            <div class="field-group">
+              <label>Two/Three-Finger Tap Timing (Undo / Redo)</label>
+              <div class="option-grid">
+                {(
+                  [
+                    { id: 'short', label: 'Short' },
+                    { id: 'medium', label: 'Medium' },
+                    { id: 'long', label: 'Long' },
+                  ] as Array<{ id: TapGestureTiming; label: string }>
+                ).map((opt) => (
+                  <button
+                    key={opt.id}
+                    id={`btn-tap-timing-${opt.id}`}
+                    type="button"
+                    aria-pressed={settings.tapGestureTiming === opt.id}
+                    class={`option-card ${settings.tapGestureTiming === opt.id ? 'selected' : ''}`}
+                    onClick={() => onUpdateSettings({ ...settings, tapGestureTiming: opt.id })}
+                  >
+                    <span style={{ display: 'block' }}>{opt.label}</span>
+                    <span style={{ display: 'block', fontSize: '11.5px', fontWeight: 400, opacity: 0.75 }}>
+                      {`${MULTI_FINGER_TAP_MAX_MS[opt.id]}\u00a0ms`}
+                    </span>
+                  </button>
+                ))}
+              </div>
+              <span style={{ fontSize: '11.5px', color: 'var(--text-muted)', lineHeight: 1.4 }}>
+                How long your fingers may stay down and still count as a tap. Pick Long if taps are
+                missed, Short if resting fingers undo by accident.
+              </span>
             </div>
 
             <label style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', fontSize: '13.5px' }}>
