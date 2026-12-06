@@ -166,6 +166,7 @@ export interface DecodedInputRecord {
 
 export type InputRecorderToWorkerMessage =
   | { type: 'chunk'; buffer: ArrayBuffer; count: number }
+  | { type: 'persist' }
   | { type: 'clear' }
   | { type: 'stats'; reqId: number }
   | { type: 'export'; reqId: number; compress: boolean; meta: InputTraceMeta };

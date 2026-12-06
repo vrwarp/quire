@@ -114,6 +114,10 @@ export class InputTraceRecorder {
     target.addEventListener('gesturestart', this.onGestureStart, opts);
     target.addEventListener('gesturechange', this.onGestureChange, opts);
     target.addEventListener('gestureend', this.onGestureEnd, opts);
+    // A reload, app switch or process kill would otherwise take the newest records (the ones
+    // leading up to whatever went wrong) with it: push them to durable storage on the way out.
+    window.addEventListener('pagehide', this.onPageHidden);
+    document.addEventListener('visibilitychange', this.onPageHidden);
   }
 
   detach(): void {
@@ -130,8 +134,10 @@ export class InputTraceRecorder {
       target.removeEventListener('gesturestart', this.onGestureStart, true);
       target.removeEventListener('gesturechange', this.onGestureChange, true);
       target.removeEventListener('gestureend', this.onGestureEnd, true);
+      window.removeEventListener('pagehide', this.onPageHidden);
+      document.removeEventListener('visibilitychange', this.onPageHidden);
     }
-    this.flush();
+    this.persist();
     window.clearTimeout(this.idleFlushTimer);
     this.target = null;
     this.getContextFlags = null;
@@ -183,6 +189,12 @@ export class InputTraceRecorder {
       count,
     };
     this.worker.postMessage(msg, [bufToSend.buffer]);
+  }
+
+  /** Flush the partial chunk AND have the worker write its staged block through to storage. */
+  persist(): void {
+    this.flush();
+    this.worker?.postMessage({ type: 'persist' } satisfies InputRecorderToWorkerMessage);
   }
 
   async getStats(): Promise<InputRecorderStats | null> {
@@ -237,9 +249,14 @@ export class InputTraceRecorder {
   private scheduleIdleFlush(): void {
     window.clearTimeout(this.idleFlushTimer);
     this.idleFlushTimer = window.setTimeout(() => {
-      this.flush();
+      this.persist();
     }, 750);
   }
+
+  private onPageHidden = (e: Event) => {
+    if (e.type === 'visibilitychange' && document.visibilityState !== 'hidden') return;
+    this.persist();
+  };
 
   private pushRaw(
     perfNow: number,

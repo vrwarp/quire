@@ -54,7 +54,10 @@ import {
   PalmRejectionGuard,
   attachMultiFingerUndoRedo,
   getScopedFingerTouches,
+  hasPinchExceededSlop,
   hasStylusTouch,
+  isPalmSizedContact,
+  isPalmSizedTouch,
   unpackPointerSamples,
 } from '../engine/inputRouter';
 import { inputTraceRecorder } from '../engine/inputRecorder';
@@ -85,6 +88,12 @@ const EMPTY_STROKES: VectorStroke[] = [];
 const EMPTY_TEXTBOXES: TextBoxItem[] = [];
 const EMPTY_IMAGES: ImageItem[] = [];
 const EMPTY_HIDDEN_IDS = new Set<string>();
+
+/**
+ * Double-tap zoom stays disarmed this long after the last Apple Pencil contact. The gaps
+ * between handwritten strokes run to several hundred ms, far past the 250 ms palm cooldown.
+ */
+const DOUBLE_TAP_PEN_QUIET_MS = 1000;
 const ERASER_SIZE_PX: Record<EraserSizePreset, number> = {
   small: 8,
   medium: 16,
@@ -152,6 +161,7 @@ export function NoteEditor({
   const wetSeqRef = useRef(0);
   const governorRef = useRef<ProMotionGovernor | null>(null);
   const palmGuardRef = useRef(new PalmRejectionGuard(250));
+  const lastPointerMoveRef = useRef({ pointerId: -1, timeStamp: -1, x: 0, y: 0 });
   const filterXRef = useRef(new OneEuroFilter(22.0, 0.35));
   const filterYRef = useRef(new OneEuroFilter(22.0, 0.35));
   const predictorRef = useRef(new StylusKinematicPredictor());
@@ -485,6 +495,9 @@ export function NoteEditor({
     // Uses GPU transform preview during the gesture and commits crisp vector zoom on gesture end.
     const pinch = {
       active: false,
+      // Touch pinches start merely "armed" and engage once the fingers travel past the slop,
+      // so a two-finger tap (Undo) neither nudges the zoom nor gets vetoed by the pinch.
+      engaged: false,
       source: 'none' as 'none' | 'touch' | 'gesture' | 'wheel',
       touchId0: -1,
       touchId1: -1,
@@ -517,6 +530,7 @@ export function NoteEditor({
       window.clearTimeout(pinch.wheelTimer);
       const trackRect = track.getBoundingClientRect();
       pinch.active = true;
+      pinch.engaged = source !== 'touch';
       pinchActiveRef.current = true;
       pinch.source = source;
       pinch.startZoom = zoomRef.current;
@@ -568,9 +582,29 @@ export function NoteEditor({
       governor.wake();
     };
 
+    const endPinchState = () => {
+      pinch.active = false;
+      pinch.engaged = false;
+      pinchActiveRef.current = false;
+      pinch.source = 'none';
+      pinch.touchId0 = -1;
+      pinch.touchId1 = -1;
+      window.clearTimeout(pinch.wheelTimer);
+      const track = pagesTrackRef.current;
+      if (track) {
+        track.style.transform = '';
+        track.style.willChange = '';
+      }
+    };
+
     const commitPinch = () => {
       if (!pinch.active) return;
-      const track = pagesTrackRef.current;
+      if (!pinch.engaged) {
+        // Two fingers landed and lifted without travelling (a tap): leave zoom, scroll and
+        // Fit Width mode exactly as they were.
+        endPinchState();
+        return;
+      }
       const fitZoom = getFitWidthForScroller();
       const snappedToFit = Math.abs(pinch.targetZoom - fitZoom) / fitZoom <= 0.06;
       const nextZoom = snappedToFit ? fitZoom : pinch.targetZoom;
@@ -587,17 +621,7 @@ export function NoteEditor({
       );
       const changed = Math.abs(nextZoom - pinch.startZoom) > 0.004;
 
-      pinch.active = false;
-      pinchActiveRef.current = false;
-      pinch.source = 'none';
-      pinch.touchId0 = -1;
-      pinch.touchId1 = -1;
-      window.clearTimeout(pinch.wheelTimer);
-
-      if (track) {
-        track.style.transform = '';
-        track.style.willChange = '';
-      }
+      endPinchState();
       setFitWidthMode(snappedToFit);
 
       if (changed) {
@@ -625,6 +649,21 @@ export function NoteEditor({
       const dist = Math.hypot(t1.clientX - t0.clientX, t1.clientY - t0.clientY);
       const midX = (t0.clientX + t1.clientX) / 2;
       const midY = (t0.clientY + t1.clientY) / 2;
+      if (!pinch.engaged) {
+        if (
+          !hasPinchExceededSlop(pinch.startDist, dist, pinch.startMidX, pinch.startMidY, midX, midY)
+        ) {
+          return;
+        }
+        // Re-anchor on the current finger positions so the preview starts from identity
+        // instead of jumping by the slop distance.
+        pinch.engaged = true;
+        pinch.startDist = Math.max(10, dist);
+        pinch.startMidX = midX;
+        pinch.startMidY = midY;
+        pinch.ax = midX - pinch.baseLeft;
+        pinch.ay = midY - pinch.baseTop;
+      }
       previewPinch(pinch.startZoom * (dist / pinch.startDist), midX, midY);
     };
 
@@ -676,6 +715,18 @@ export function NoteEditor({
       const scoped = getScopedFingerTouches(e.touches, scroller);
       if (scoped.length !== 2) return;
 
+      // A resting palm (alone, or paired with a stray finger) is not a pinch
+      if (isPalmSizedTouch(scoped[0]) || isPalmSizedTouch(scoped[1])) {
+        inputTraceRecorder.recordDecision(
+          ArbitrationDecision.PINCH_SUPPRESSED_PALM,
+          0,
+          0,
+          0,
+          InputTypeCode.TOUCH
+        );
+        return;
+      }
+
       // If a finger stroke started moments before the 2nd finger landed, cancel it cleanly
       if (activeStrokeRef.current && activeStrokeRef.current.pointerType !== 'pen') {
         window.clearTimeout(activeStrokeRef.current.dwellTimer);
@@ -709,7 +760,9 @@ export function NoteEditor({
     const onDoubleTapTouchStart = (e: TouchEvent) => {
       if (
         settingsRef.current.fingerDrawMode ||
-        palmGuardRef.current.isSuppressedNow() ||
+        // Mid-handwriting the side of the hand bounces on the glass between strokes, well
+        // after the short palm cooldown has lapsed; nobody double-taps to zoom that soon.
+        palmGuardRef.current.hadPenContactWithin(DOUBLE_TAP_PEN_QUIET_MS) ||
         hasStylusTouch(e.touches) ||
         hasStylusTouch(e.changedTouches)
       ) {
@@ -717,7 +770,7 @@ export function NoteEditor({
         return;
       }
       const scoped = getScopedFingerTouches(e.touches, scroller);
-      if (scoped.length !== 1) {
+      if (scoped.length !== 1 || isPalmSizedTouch(scoped[0])) {
         tapValid = false;
         return;
       }
@@ -741,7 +794,13 @@ export function NoteEditor({
       }
       tapValid = false;
       const t = e.changedTouches[0] as Touch & { touchType?: string };
-      if (t.touchType === 'stylus' || palmGuardRef.current.isSuppressedNow()) return;
+      if (
+        t.touchType === 'stylus' ||
+        isPalmSizedTouch(t) ||
+        palmGuardRef.current.isSuppressedNow()
+      ) {
+        return;
+      }
       const now = performance.now();
       const drift = Math.hypot(t.clientX - tapStartX, t.clientY - tapStartY);
       if (drift > 12 || now - tapStartAt > 240) return;
@@ -783,10 +842,20 @@ export function NoteEditor({
       tapValid = false;
     };
 
+    // Safari's proprietary gesture* events drive TRACKPAD pinches only. On a touchscreen WebKit
+    // can fire `gesturestart` before the second finger's own touchstart; letting it begin a
+    // pinch there pre-empts the per-finger touch recognizer (and with it the two-finger tap).
+    // Counted at window capture so fingers on UI chrome (thumb pill, toolbar) are seen too.
+    let touchContactCount = 0;
+    const onTouchContactChange = (e: TouchEvent) => {
+      touchContactCount = e.touches.length;
+    };
+
     type SafariGestureEvent = Event & { scale?: number; clientX?: number; clientY?: number };
     const onGestureStart = (ev: Event) => {
       const e = ev as SafariGestureEvent;
       e.preventDefault();
+      if (touchContactCount > 0) return;
       if (palmGuardRef.current.isSuppressedNow() || activeStrokeRef.current?.pointerType === 'pen') {
         inputTraceRecorder.recordDecision(
           ArbitrationDecision.GESTURE_SUPPRESSED,
@@ -843,6 +912,7 @@ export function NoteEditor({
 
     const onWindowBlurOrHidden = () => {
       palmGuardRef.current.reset();
+      touchContactCount = 0;
       thumbPointerIdRef.current = null;
       setThumbEraserHeld(false);
       if (pinch.active && pinch.source === 'touch') {
@@ -856,6 +926,10 @@ export function NoteEditor({
       }
     };
 
+    const contactOpts: AddEventListenerOptions = { capture: true, passive: true };
+    window.addEventListener('touchstart', onTouchContactChange, contactOpts);
+    window.addEventListener('touchend', onTouchContactChange, contactOpts);
+    window.addEventListener('touchcancel', onTouchContactChange, contactOpts);
     scroller.addEventListener('touchstart', onPinchTouchStart, { passive: true });
     scroller.addEventListener('touchstart', onDoubleTapTouchStart, { passive: true });
     scroller.addEventListener('touchend', onDoubleTapTouchEnd, { passive: true });
@@ -876,13 +950,19 @@ export function NoteEditor({
         inputTraceRecorder.recordDecision(ArbitrationDecision.REDO_3F, 0, 0, 0, InputTypeCode.TOUCH);
         performRedo(true);
       },
-      shouldSuppress: () => palmGuardRef.current.isSuppressedNow() || pinchActiveRef.current,
+      // Every two-finger tap also arms the pinch on the same touchstart, so only a pinch that
+      // has really travelled may veto the tap (an armed one ends as a no-op in commitPinch).
+      shouldSuppress: () =>
+        palmGuardRef.current.isSuppressedNow() || (pinch.active && pinch.engaged),
     });
 
     return () => {
       detachTempTouchPinch();
       pinchActiveRef.current = false;
       window.clearTimeout(pinch.wheelTimer);
+      window.removeEventListener('touchstart', onTouchContactChange, true);
+      window.removeEventListener('touchend', onTouchContactChange, true);
+      window.removeEventListener('touchcancel', onTouchContactChange, true);
       scroller.removeEventListener('touchstart', onPinchTouchStart);
       scroller.removeEventListener('touchstart', onDoubleTapTouchStart);
       scroller.removeEventListener('touchend', onDoubleTapTouchEnd);
@@ -1283,7 +1363,7 @@ export function NoteEditor({
         InputTypeCode.TOUCH
       );
       return;
-    } else if (e.pointerType === 'touch' && (e.width > 28 || e.height > 28)) {
+    } else if (e.pointerType === 'touch' && isPalmSizedContact(e.width, e.height)) {
       inputTraceRecorder.recordDecision(
         ArbitrationDecision.REJECTED_CONTACT_SIZE,
         e.pointerId,
@@ -1604,6 +1684,24 @@ export function NoteEditor({
 
   const handlePointerMove = (e: PointerEvent, page: PageDescriptor, pageEl: HTMLDivElement) => {
     if (e.pointerType === 'touch' && palmGuardRef.current.shouldRejectTouch(e)) return;
+
+    // Safari 27 dispatches every Apple Pencil pointermove a second time right after the matching
+    // touchmove, carrying the identical coalesced batch (45% of all pen moves in device traces).
+    // Drop the replay before paying for coalesced/predicted unpacking, eraser sweeps or lasso posts.
+    const lastMove = lastPointerMoveRef.current;
+    if (
+      e.timeStamp > 0 &&
+      lastMove.pointerId === e.pointerId &&
+      lastMove.timeStamp === e.timeStamp &&
+      lastMove.x === e.clientX &&
+      lastMove.y === e.clientY
+    ) {
+      return;
+    }
+    lastMove.pointerId = e.pointerId;
+    lastMove.timeStamp = e.timeStamp;
+    lastMove.x = e.clientX;
+    lastMove.y = e.clientY;
 
     // Active Lasso marquee, move, or corner resize
     if (effectiveTool === 'lasso') {

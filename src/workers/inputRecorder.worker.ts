@@ -32,6 +32,8 @@ const BLOCK_RECORDS = 4096;
 const RECORD_BYTES = RECORD_STRIDE * 8; // 128 bytes
 const BLOCK_BYTES = BLOCK_RECORDS * RECORD_BYTES; // 524,288 bytes (512 KB)
 const OPFS_TRACE_FILENAME = 'quire-input-trace.bin';
+// Upper bound on how much staged input a page reload / WebContent process kill can lose
+const OPFS_PERSIST_INTERVAL_MS = 2000;
 
 interface SyncAccessHandleLike {
   getSize(): number;
@@ -56,6 +58,7 @@ let backend: 'opfs' | 'memory-compressed' = 'memory-compressed';
 let opfsHandle: SyncAccessHandleLike | null = null;
 let opfsRecords = 0;
 let opfsReadyPromise: Promise<void> | null = null;
+let lastOpfsPersistAt = 0;
 
 // Compressed memory fallback state
 const compressedSegments: CompressedSegment[] = [];
@@ -167,6 +170,26 @@ function flushStagingToStorage(): void {
   }
 }
 
+/**
+ * Writes the partially filled staging block through to OPFS. Without this the newest (up to)
+ * 4,096 records exist only in worker RAM and vanish when the page reloads or is killed, which
+ * truncates a trace right before the moment worth diagnosing. OPFS appends at arbitrary record
+ * offsets, so short writes cost nothing; the gzip fallback keeps whole blocks (it dies with the
+ * page regardless, and tiny segments would only hurt its compression ratio).
+ */
+function persistStagingToOpfs(sync: boolean): void {
+  if (!opfsHandle) return;
+  lastOpfsPersistAt = performance.now();
+  flushStagingToStorage();
+  if (sync && opfsHandle) {
+    try {
+      opfsHandle.flush();
+    } catch {
+      // ignore
+    }
+  }
+}
+
 function ingestChunk(buffer: ArrayBuffer, count: number): void {
   if (count <= 0) {
     postBack({ type: 'recycle', buffer }, [buffer]);
@@ -197,6 +220,10 @@ function ingestChunk(buffer: ArrayBuffer, count: number): void {
     if (stagingCount >= BLOCK_RECORDS) {
       flushStagingToStorage();
     }
+  }
+
+  if (stagingCount > 0 && performance.now() - lastOpfsPersistAt >= OPFS_PERSIST_INTERVAL_MS) {
+    persistStagingToOpfs(false);
   }
 
   // Always recycle the 64 KB transfer buffer immediately back to the main thread!
@@ -318,6 +345,9 @@ self.onmessage = async (ev: MessageEvent<InputRecorderToWorkerMessage>) => {
 
   if (msg.type === 'chunk') {
     ingestChunk(msg.buffer, msg.count);
+  } else if (msg.type === 'persist') {
+    if (opfsReadyPromise) await opfsReadyPromise;
+    persistStagingToOpfs(true);
   } else if (msg.type === 'clear') {
     if (opfsReadyPromise) await opfsReadyPromise;
     stagingCount = 0;

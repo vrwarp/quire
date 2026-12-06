@@ -126,6 +126,51 @@ export function getScopedFingerTouches(list: TouchList, container: HTMLElement):
   return out;
 }
 
+/**
+ * Contact diameter (CSS px) at or above which a direct touch is treated as a palm or side of
+ * the hand rather than a fingertip. Calibrated from on-device input traces (iPad, Safari 27):
+ * UIKit quantizes the contact ellipse in ~20.86 px steps, fingertips report 41.7–83.4 px and
+ * resting palms / knuckles 104.3–250.3 px, so the cut sits midway between the two populations.
+ */
+export const PALM_CONTACT_MIN_PX = 94;
+
+export function isPalmSizedContact(width: number, height: number): boolean {
+  return Math.max(width || 0, height || 0) >= PALM_CONTACT_MIN_PX;
+}
+
+/** `Touch` flavour of `isPalmSizedContact` (radii are half-extents; absent radii count as a finger). */
+export function isPalmSizedTouch(t: Touch): boolean {
+  return isPalmSizedContact((t.radiusX || 0) * 2, (t.radiusY || 0) * 2);
+}
+
+/**
+ * Span change or centroid travel (CSS px) two fingers must exceed before the contact is treated
+ * as a pinch/pan. Below it the pair is only "armed": nothing is zoomed, and a two-finger tap
+ * (Undo) stays recognizable.
+ */
+export const PINCH_ENGAGE_SLOP_PX = 8;
+
+export function hasPinchExceededSlop(
+  startDist: number,
+  dist: number,
+  startMidX: number,
+  startMidY: number,
+  midX: number,
+  midY: number
+): boolean {
+  return (
+    Math.abs(dist - startDist) >= PINCH_ENGAGE_SLOP_PX ||
+    Math.hypot(midX - startMidX, midY - startMidY) >= PINCH_ENGAGE_SLOP_PX
+  );
+}
+
+function hasPalmSizedTouch(touches: ArrayLike<Touch>): boolean {
+  for (let i = 0; i < touches.length; i++) {
+    if (isPalmSizedTouch(touches[i])) return true;
+  }
+  return false;
+}
+
 export class PalmRejectionGuard {
   private penActive = false;
   private lastPenUpAt = -Infinity;
@@ -165,6 +210,15 @@ export class PalmRejectionGuard {
   isSuppressedNow(): boolean {
     if (this.penActive) return true;
     return performance.now() - this.lastPenUpAt < this.guardWindowMs;
+  }
+
+  /**
+   * True while the pen is down or was lifted less than `windowMs` ago. Lets tap recognizers
+   * that are never wanted mid-handwriting (double-tap zoom) look back further than the short
+   * `guardWindowMs` cooldown, which only covers the wrist settling right after pen-up.
+   */
+  hadPenContactWithin(windowMs: number): boolean {
+    return this.penActive || performance.now() - this.lastPenUpAt < windowMs;
   }
 }
 
@@ -254,7 +308,11 @@ export function unpackPointerSamples(
 /**
  * Multi-finger tap recognizer for 2-finger Undo and 3-finger Redo (CUJ 2),
  * scoped to `target` (excluding UI chrome touches) and guarded against Apple Pencil
- * contact, palm-rejection cooldown windows, and OS touch cancellations.
+ * contact, palm-rejection cooldown windows, palm-sized contacts, and OS touch cancellations.
+ *
+ * `shouldSuppress` is sampled on every touch event of the sequence. A two-finger tap and a
+ * pinch begin with the very same touchstart, so it must NOT report a pinch that is merely
+ * armed (two fingers resting): only one that has actually moved may veto the tap.
  */
 export function attachMultiFingerUndoRedo(
   target: HTMLElement,
@@ -275,7 +333,12 @@ export function attachMultiFingerUndoRedo(
 
   const onTouchStart = (e: TouchEvent) => {
     const scoped = getScopedFingerTouches(e.touches, target);
-    if (handlers.shouldSuppress?.() || hasStylusTouch(e.touches) || hasStylusTouch(e.changedTouches)) {
+    if (
+      handlers.shouldSuppress?.() ||
+      hasStylusTouch(e.touches) ||
+      hasStylusTouch(e.changedTouches) ||
+      hasPalmSizedTouch(scoped)
+    ) {
       invalidated = true;
       return;
     }
@@ -303,18 +366,33 @@ export function attachMultiFingerUndoRedo(
     }
   };
 
-  const onTouchMove = (e: TouchEvent) => {
+  // A contact can land fingertip-sized and flatten into a palm, and a finger can lift from a
+  // new spot without an intervening touchmove, so both checks run on every move AND on lift.
+  // `shouldSuppress` is re-sampled here as well: fingers usually lift in separate touchend
+  // events and a pinch commits on the FIRST of them, so by the last one it no longer shows.
+  const trackChangedTouches = (e: TouchEvent) => {
     if (invalidated || maxTouches === 0) return;
+    if (handlers.shouldSuppress?.()) {
+      invalidated = true;
+      return;
+    }
     for (let i = 0; i < e.changedTouches.length; i++) {
       const t = e.changedTouches[i];
       const origin = startPositions.get(t.identifier);
-      if (origin && Math.hypot(t.clientX - origin.x, t.clientY - origin.y) > 14) {
+      if (!origin) continue;
+      if (Math.hypot(t.clientX - origin.x, t.clientY - origin.y) > 14) {
         movedTooFar = true;
+      }
+      if (isPalmSizedTouch(t)) {
+        invalidated = true;
       }
     }
   };
 
+  const onTouchMove = trackChangedTouches;
+
   const onTouchEnd = (e: TouchEvent) => {
+    trackChangedTouches(e);
     const remaining = getScopedFingerTouches(e.touches, target);
     if (remaining.length !== 0) return;
     const elapsed = performance.now() - startAt;
