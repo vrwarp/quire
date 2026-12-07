@@ -427,8 +427,8 @@ export function PageSlot({
     const el = slotRef.current;
     if (!el) return;
     const onTouchStart = (e: TouchEvent) => {
-      // Always suppress iPadOS Scribble/scroll when a stylus lands, even if a palm or
-      // `#btn-thumb-eraser` thumb touch is already active on screen (`e.touches.length >= 2`).
+      // Always suppress iPadOS Scribble/scroll when a stylus lands, even if a palm or another
+      // finger is already on screen (`e.touches.length >= 2`).
       for (let i = 0; i < e.changedTouches.length; i++) {
         const touch = e.changedTouches[i] as Touch & { touchType?: string };
         if (touch.touchType === 'stylus') {

@@ -336,7 +336,7 @@ def run_suite_for_browser(browser_name: str, base_url: str, sample_pdf: Path, la
             )
             page.wait_for_timeout(60)
             clean_lined_shot = page.locator('.page-slot[data-page-index="1"]').screenshot(
-                style=".editor-header, .ink-toolbar, .thumb-pill, .audio-bar { visibility: hidden !important; }"
+                style=".editor-header, .ink-toolbar, .audio-bar { visibility: hidden !important; }"
             )
             raw_lines = measure_lined_page_png(clean_lined_shot)
             # Keep exact top lines (1st, 2nd, 3rd) on 'start' and exact bottom lines (3rd, 2nd, 1st) on 'end'

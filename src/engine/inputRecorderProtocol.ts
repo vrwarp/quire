@@ -74,6 +74,7 @@ export const InputFlagBits = {
   PINCH_ACTIVE: 1 << 5,
   FINGER_DRAW_MODE: 1 << 6,
   DEFAULT_PREVENTED: 1 << 7,
+  /** Legacy: the thumb eraser pill was removed. Kept so older traces still decode. */
   THUMB_ERASER_HELD: 1 << 8,
 } as const;
 
@@ -94,11 +95,11 @@ export const ArbitrationDecision = {
   REDO_3F: 13,
   SCRIBBLE_PREVENTED: 14,
   TOUCH_STROKE_CANCELLED: 15,
+  // 16-18 are legacy (thumb eraser pill, removed): no longer recorded, kept so older traces
+  // still decode. Do not reuse these codes.
   THUMB_ERASER_DOWN: 16,
   THUMB_ERASER_UP: 17,
   THUMB_ERASER_CANCEL: 18,
-  THUMB_ERASER_LATCHED: 19,
-  THUMB_ERASER_OFF: 20,
 } as const;
 
 export type ArbitrationDecisionCode =
@@ -124,8 +125,6 @@ export const DECISION_NAMES: Record<number, string> = {
   [ArbitrationDecision.THUMB_ERASER_DOWN]: 'thumb-eraser-down',
   [ArbitrationDecision.THUMB_ERASER_UP]: 'thumb-eraser-up',
   [ArbitrationDecision.THUMB_ERASER_CANCEL]: 'thumb-eraser-cancel',
-  [ArbitrationDecision.THUMB_ERASER_LATCHED]: 'thumb-eraser-latched',
-  [ArbitrationDecision.THUMB_ERASER_OFF]: 'thumb-eraser-off',
 };
 
 export interface InputRecorderStats {

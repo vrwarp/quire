@@ -19,7 +19,6 @@ import {
   PALM_CONTACT_MIN_PX,
   PINCH_ENGAGE_SLOP_PX,
   PalmRejectionGuard,
-  ThumbEraserLatch,
   attachMultiFingerUndoRedo,
   filterCoalescedReplayPoints,
   getScopedFingerTouches,
@@ -1000,7 +999,7 @@ describe('V1.0 Production Storage, Spatial Index, Scroll Math & Unicode PDF Expo
     thumbBtn.remove();
   });
 
-  it('prevents thumb-pill + 1-finger canvas tap from triggering 2-finger Undo and resets on touchcancel', () => {
+  it('prevents a UI-chrome touch + 1-finger canvas tap from triggering 2-finger Undo and resets on touchcancel', () => {
     const scroller = document.createElement('div');
     const page = document.createElement('div');
     const thumbBtn = document.createElement('button');
@@ -1029,7 +1028,7 @@ describe('V1.0 Production Storage, Spatial Index, Scroll Math & Unicode PDF Expo
     const tCanvas1 = { identifier: 2, target: page, clientX: 200, clientY: 200, touchType: 'direct' };
     const tCanvas2 = { identifier: 3, target: page, clientX: 260, clientY: 200, touchType: 'direct' };
 
-    // Thumb on #btn-thumb-eraser + 1 finger on canvas -> must NOT trigger 2-finger Undo
+    // Thumb on a UI-chrome button + 1 finger on canvas -> must NOT trigger 2-finger Undo
     dispatchTouch('touchstart', [tThumb, tCanvas1], [tCanvas1]);
     dispatchTouch('touchend', [tThumb], [tCanvas1]);
     expect(undoCount).toBe(0);
@@ -1353,76 +1352,6 @@ describe('V1.0 Production Storage, Spatial Index, Scroll Math & Unicode PDF Expo
     now += 400;
     expect(guard.hadPenContactWithin(1000)).toBe(false);
     nowSpy.mockRestore();
-  });
-
-  it('latches the thumb eraser when Safari delivers no Pencil input during the press', () => {
-    const latch = new ThumbEraserLatch();
-    expect(latch.isOn).toBe(false);
-
-    // iPad Safari: thumb presses the pill; no Pencil event can arrive until it lifts
-    expect(latch.press(11)).toBe(true);
-    expect(latch.isOn).toBe(true);
-    expect(latch.isPressed).toBe(true);
-    expect(latch.release(11)).toBe('latched');
-    expect(latch.isOn).toBe(true);
-    expect(latch.isPressed).toBe(false);
-
-    // Thumb is up: Pencil erase strokes neither drop the latch nor count as a quick hold
-    latch.noteEraseStroke();
-    latch.noteEraseStroke();
-    expect(latch.isOn).toBe(true);
-
-    // Second press turns the eraser off straight away; its release changes nothing
-    expect(latch.press(12)).toBe(true);
-    expect(latch.isOn).toBe(false);
-    expect(latch.release(12)).toBe('off');
-    expect(latch.isOn).toBe(false);
-  });
-
-  it('keeps the thumb eraser on when the OS cancels the thumb touch (trace: cancel after 325 ms)', () => {
-    const latch = new ThumbEraserLatch();
-    latch.press(21);
-    // pointercancel takes the same path as pointerup
-    expect(latch.release(21)).toBe('latched');
-    expect(latch.isOn).toBe(true);
-  });
-
-  it('still springs back after a quick hold where finger and pen are reported together', () => {
-    const latch = new ThumbEraserLatch();
-    latch.press(31);
-    latch.noteEraseStroke(); // pen erases while the thumb is still down
-    expect(latch.isOn).toBe(true);
-    expect(latch.release(31)).toBe('momentary');
-    expect(latch.isOn).toBe(false);
-
-    // The next press starts clean: an earlier hold must not turn a tap into a momentary press
-    latch.press(32);
-    expect(latch.release(32)).toBe('latched');
-    expect(latch.isOn).toBe(true);
-  });
-
-  it('ignores stray pointers, honours auto-return only once the thumb is up, and resets', () => {
-    const latch = new ThumbEraserLatch();
-    latch.press(41);
-    expect(latch.press(42)).toBe(false); // second finger on the pill is ignored
-    expect(latch.release(42)).toBe('ignored');
-    expect(latch.isOn).toBe(true);
-
-    // "Auto-return to Pen" must not fire mid-hold
-    expect(latch.autoReturn()).toBe(false);
-    expect(latch.isOn).toBe(true);
-    expect(latch.release(41)).toBe('latched');
-    expect(latch.autoReturn()).toBe(true);
-    expect(latch.isOn).toBe(false);
-    expect(latch.autoReturn()).toBe(false);
-
-    // Toolbar tool pick / window blur mid-press: forced off, and the late release is ignored
-    latch.press(43);
-    expect(latch.reset()).toBe(true);
-    expect(latch.isOn).toBe(false);
-    expect(latch.isPressed).toBe(false);
-    expect(latch.release(43)).toBe('ignored');
-    expect(latch.reset()).toBe(false);
   });
 
   it('tracks PalmRejectionGuard active/cooldown/reset states cleanly', () => {

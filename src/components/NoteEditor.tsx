@@ -2,7 +2,6 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import {
   ChevronLeft,
   Download,
-  Eraser,
   ImagePlus,
   Layers,
   Mic,
@@ -53,7 +52,6 @@ import {
 import {
   MULTI_FINGER_TAP_MAX_MS,
   PalmRejectionGuard,
-  ThumbEraserLatch,
   attachMultiFingerUndoRedo,
   getScopedFingerTouches,
   hasPinchExceededSlop,
@@ -155,7 +153,6 @@ export function NoteEditor({
   const hzLatencySpanRef = useRef<HTMLSpanElement>(null);
   const pendingScrollRestoreRef = useRef<{ left: number; top: number } | null>(null);
   const pinchActiveRef = useRef(false);
-  const thumbLatchRef = useRef(new ThumbEraserLatch());
 
   const workerRef = useRef<Worker | null>(null);
   const fallbackWetCtxRef = useRef<CanvasRenderingContext2D | null>(null);
@@ -176,15 +173,6 @@ export function NoteEditor({
 
   const activePreset = resolveActivePreset(settings.toolPresets, settings.activePresetId);
   const [tool, setTool] = useState<ToolKind>(activePreset.tool);
-  // Thumb eraser pill: on while latched or held (see `ThumbEraserLatch`).
-  const [thumbEraserOn, setThumbEraserOn] = useState(false);
-  const thumbEraserOnRef = useRef(false);
-  thumbEraserOnRef.current = thumbEraserOn;
-  const effectiveTool: ToolKind = thumbEraserOn ? 'eraser' : tool;
-  const turnThumbEraserOff = () => {
-    setThumbEraserOn(false);
-    inputTraceRecorder.recordDecision(ArbitrationDecision.THUMB_ERASER_OFF);
-  };
   const [closePopoverSignal, setClosePopoverSignal] = useState(0);
   const [zoom, setZoom] = useState(1);
   const [fitWidthMode, setFitWidthMode] = useState(true);
@@ -718,7 +706,7 @@ export function NoteEditor({
         return;
       }
 
-      // Only count non-stylus touches inside `scroller` (excludes UI chrome like `#btn-thumb-eraser`)
+      // Only count non-stylus touches inside `scroller` (excludes UI chrome such as the toolbar)
       const scoped = getScopedFingerTouches(e.touches, scroller);
       if (scoped.length !== 2) return;
 
@@ -852,7 +840,7 @@ export function NoteEditor({
     // Safari's proprietary gesture* events drive TRACKPAD pinches only. On a touchscreen WebKit
     // can fire `gesturestart` before the second finger's own touchstart; letting it begin a
     // pinch there pre-empts the per-finger touch recognizer (and with it the two-finger tap).
-    // Counted at window capture so fingers on UI chrome (thumb pill, toolbar) are seen too.
+    // Counted at window capture so fingers on UI chrome (toolbar, header) are seen too.
     let touchContactCount = 0;
     const onTouchContactChange = (e: TouchEvent) => {
       touchContactCount = e.touches.length;
@@ -920,7 +908,6 @@ export function NoteEditor({
     const onWindowBlurOrHidden = () => {
       palmGuardRef.current.reset();
       touchContactCount = 0;
-      if (thumbLatchRef.current.reset()) turnThumbEraserOff();
       if (pinch.active && pinch.source === 'touch') {
         detachTempTouchPinch();
         commitPinch();
@@ -1005,7 +992,6 @@ export function NoteEditor({
       if (palmGuardRef.current.isInCooldown()) flags |= InputFlagBits.IN_COOLDOWN;
       if (pinchActiveRef.current) flags |= InputFlagBits.PINCH_ACTIVE;
       if (settingsRef.current.fingerDrawMode) flags |= InputFlagBits.FINGER_DRAW_MODE;
-      if (thumbEraserOnRef.current) flags |= InputFlagBits.THUMB_ERASER_HELD;
       return flags;
     });
     return () => {
@@ -1382,7 +1368,7 @@ export function NoteEditor({
     }
 
     // If finger-draw is off and user touches with finger, let native UIScrollView pan!
-    if (e.pointerType === 'touch' && !settings.fingerDrawMode && effectiveTool !== 'pan') {
+    if (e.pointerType === 'touch' && !settings.fingerDrawMode && tool !== 'pan') {
       inputTraceRecorder.recordDecision(
         ArbitrationDecision.REJECTED_FINGER_DRAW_OFF,
         e.pointerId,
@@ -1400,7 +1386,7 @@ export function NoteEditor({
     const yPt = (e.clientY - pRect.top) / zoom;
 
     // Audio Playback Tap-Stroke-to-Jump (FR-AUD-02) via O(1) spatial index
-    if (effectiveTool === 'pan' && playbackSessionId) {
+    if (tool === 'pan' && playbackSessionId) {
       const strokes = noteRef.current.strokesByPage[page.pageId] ?? [];
       const radius = 12 / zoom;
       const candidates = getSpatialIndex(page.pageId, strokes).queryPoint(xPt, yPt, radius);
@@ -1413,14 +1399,14 @@ export function NoteEditor({
       }
     }
 
-    if (effectiveTool === 'pan') {
+    if (tool === 'pan') {
       setSelectedTextBoxId(null);
       setSelectedImageId(null);
       return;
     }
 
     // Text Box tool: drop a new typed text box at tap point (FR-INK-06)
-    if (effectiveTool === 'text') {
+    if (tool === 'text') {
       const textPenPreset =
         activePreset.tool === 'pen'
           ? activePreset
@@ -1469,8 +1455,7 @@ export function NoteEditor({
     }
 
     // Eraser tool (Analytical Precision Partial or Whole-Stroke + live 120 Hz cursor ring)
-    if (effectiveTool === 'eraser') {
-      thumbLatchRef.current.noteEraseStroke();
+    if (tool === 'eraser') {
       const radiusPt = getEraserRadiusPt();
       applyEraserAt(page.pageId, xPt, yPt);
       sendToWetWorker({
@@ -1507,7 +1492,7 @@ export function NoteEditor({
     }
 
     // Lasso tool: hit-test corner resize handles, inside bbox move, or tap-outside dismiss
-    if (effectiveTool === 'lasso') {
+    if (tool === 'lasso') {
       if (lassoPageId === page.pageId && lassoStrokeIds.length > 0 && lassoBBoxRef.current) {
         const box = lassoBBoxRef.current;
         const pad = 6 / Math.max(0.5, zoom);
@@ -1712,7 +1697,7 @@ export function NoteEditor({
     lastMove.y = e.clientY;
 
     // Active Lasso marquee, move, or corner resize
-    if (effectiveTool === 'lasso') {
+    if (tool === 'lasso') {
       const { offsetX, offsetY, pRect } = getPageOffsets(pageEl);
       const pt = { x: (e.clientX - pRect.left) / zoom, y: (e.clientY - pRect.top) / zoom };
       const paperTheme: PaperTheme = getEffectivePaperTheme(page);
@@ -1927,7 +1912,7 @@ export function NoteEditor({
     }
 
     // Finish Lasso selection or commit Lasso move/resize
-    if (effectiveTool === 'lasso') {
+    if (tool === 'lasso') {
       if (lassoDragRef.current.active) {
         if (lassoDragRef.current.pointerId !== e.pointerId) return;
         const { dx, dy, scale, anchorX, anchorY } = lassoDragRef.current;
@@ -1996,13 +1981,8 @@ export function NoteEditor({
       activeStrokeRef.current = null;
       wetSeqRef.current += 1;
       sendToWetWorker({ type: 'clear' });
-      if (settings.eraserAutoReturn) {
-        if (thumbLatchRef.current.isOn) {
-          // Latched thumb eraser springs back after one erase stroke (not while the pill is held).
-          if (thumbLatchRef.current.autoReturn()) turnThumbEraserOff();
-        } else if (tool === 'eraser') {
-          setTool(activePreset.tool);
-        }
+      if (settings.eraserAutoReturn && tool === 'eraser') {
+        setTool(activePreset.tool);
       }
       return;
     }
@@ -2363,43 +2343,8 @@ export function NoteEditor({
   const activePage = note.pages[activePageIndex] ?? note.pages[0];
   const activePagePaperTheme: PaperTheme = activePage ? getEffectivePaperTheme(activePage) : 'light';
 
-  // Picking a tool from the toolbar always wins over a latched thumb eraser.
-  const releaseThumbEraser = () => {
-    if (thumbLatchRef.current.reset()) turnThumbEraserOff();
-  };
-
-  const endThumbEraserPress = (
-    e: PointerEvent,
-    decision: typeof ArbitrationDecision.THUMB_ERASER_UP | typeof ArbitrationDecision.THUMB_ERASER_CANCEL
-  ) => {
-    const latch = thumbLatchRef.current;
-    const outcome = latch.release(e.pointerId);
-    if (outcome === 'ignored') return;
-    setThumbEraserOn(latch.isOn);
-    const type = encodePointerType(e.pointerType);
-    inputTraceRecorder.recordDecision(decision, e.pointerId, e.clientX, e.clientY, type);
-    if (outcome === 'latched') {
-      inputTraceRecorder.recordDecision(
-        ArbitrationDecision.THUMB_ERASER_LATCHED,
-        e.pointerId,
-        e.clientX,
-        e.clientY,
-        type
-      );
-    } else if (outcome === 'momentary') {
-      inputTraceRecorder.recordDecision(
-        ArbitrationDecision.THUMB_ERASER_OFF,
-        e.pointerId,
-        e.clientX,
-        e.clientY,
-        type
-      );
-    }
-  };
-
   const handleSelectPreset = (preset: ToolPreset, skipSettingsUpdate = false) => {
     clearLasso();
-    releaseThumbEraser();
     setTool(preset.tool);
     if (!skipSettingsUpdate && settingsRef.current.activePresetId !== preset.id) {
       onUpdateSettings({
@@ -2413,7 +2358,6 @@ export function NoteEditor({
     if (nextTool !== 'lasso') {
       clearLasso();
     }
-    releaseThumbEraser();
     setTool(nextTool);
   };
 
@@ -2642,7 +2586,7 @@ export function NoteEditor({
       {/* Floating / Dockable Ink Toolbar (FR-INK-09) */}
       <FloatingToolbar
         settings={settings}
-        effectiveTool={effectiveTool}
+        effectiveTool={tool}
         activePreset={activePreset}
         activePagePaperTheme={activePagePaperTheme}
         zoom={zoom}
@@ -2726,7 +2670,7 @@ export function NoteEditor({
                   isVisible={isVisible}
                   effectivePaperTheme={effectivePaperTheme}
                   invertPdf={invertPdf}
-                  activeTool={effectiveTool}
+                  activeTool={tool}
                   fingerDrawMode={settings.fingerDrawMode}
                   strokes={note.strokesByPage[page.pageId] ?? EMPTY_STROKES}
                   textBoxes={note.textBoxesByPage[page.pageId] ?? EMPTY_TEXTBOXES}
@@ -2809,47 +2753,6 @@ export function NoteEditor({
           </div>
         </div>
       </div>
-
-      {/* Thumb Eraser Pill: tap to latch the eraser, tap again to return (Apple Pencil double-tap
-          replacement). Safari never reports a finger and the Pencil at the same time, so the pill
-          cannot depend on being held while the Pencil erases; see `ThumbEraserLatch`. */}
-      <button
-        id="btn-thumb-eraser"
-        type="button"
-        class={`thumb-pill ${thumbEraserOn ? 'held' : ''}`}
-        aria-pressed={thumbEraserOn}
-        title={
-          thumbEraserOn
-            ? 'Erasing. Tap to go back to your tool'
-            : 'Tap to erase, tap again to go back to your tool'
-        }
-        onPointerDown={(e) => {
-          e.preventDefault();
-          e.stopPropagation();
-          // A resting palm must not flip the tool.
-          if (e.pointerType === 'touch' && isPalmSizedContact(e.width, e.height)) return;
-          const latch = thumbLatchRef.current;
-          if (!latch.press(e.pointerId)) return;
-          try {
-            (e.currentTarget as HTMLElement).setPointerCapture?.(e.pointerId);
-          } catch {
-            // WebKit may reject pointer capture on transient pointers
-          }
-          setThumbEraserOn(latch.isOn);
-          inputTraceRecorder.recordDecision(
-            latch.isOn ? ArbitrationDecision.THUMB_ERASER_DOWN : ArbitrationDecision.THUMB_ERASER_OFF,
-            e.pointerId,
-            e.clientX,
-            e.clientY,
-            encodePointerType(e.pointerType)
-          );
-        }}
-        onPointerUp={(e) => endThumbEraserPress(e, ArbitrationDecision.THUMB_ERASER_UP)}
-        onPointerCancel={(e) => endThumbEraserPress(e, ArbitrationDecision.THUMB_ERASER_CANCEL)}
-      >
-        <Eraser size={14} />
-        {thumbEraserOn ? 'Erasing · tap to stop' : 'Erase'}
-      </button>
 
       {/* Audio Recording & Synced Playback Bar (FR-AUD-01..04) */}
       {(audioBarOpen || isRecordingThisNote) && (
