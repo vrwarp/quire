@@ -961,9 +961,9 @@ select:focus-visible {
   background: #181a1f;
 }
 
+/* Rendered at its intrinsic 220x58 so 1 SVG unit is exactly 1 CSS px (true-size preview). */
 .stroke-preview-svg {
-  width: 100%;
-  height: 100%;
+  flex: none;
   display: block;
 }
 
@@ -1000,6 +1000,21 @@ select:focus-visible {
   color: var(--text-muted);
 }
 
+.popover-section-label-row {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.popover-section-hint {
+  font-size: 9.5px;
+  font-weight: 500;
+  font-family: var(--font-mono);
+  text-transform: none;
+  letter-spacing: 0;
+}
+
 .size-steps-row,
 .eraser-size-row {
   display: grid;
@@ -1032,7 +1047,7 @@ select:focus-visible {
 }
 
 .size-step-visual {
-  height: 20px;
+  height: 26px;
   display: flex;
   align-items: center;
   justify-content: center;

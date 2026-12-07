@@ -1,4 +1,5 @@
-import type { ToolPreset } from '../types';
+import type { ToolPreset, VectorStroke } from '../types';
+import { strokeHalfWidth } from './inkMath';
 
 export const PEN_SIZE_STEPS = [1, 1.8, 2.8, 4.2, 6.5, 10] as const;
 export const HIGHLIGHTER_SIZE_STEPS = [10, 14, 18, 24, 32] as const;
@@ -168,6 +169,39 @@ export function computeThicknessIndicatorPx(
   return Number((2.5 + t * 5.5).toFixed(1));
 }
 
+/** Rendered pen thickness as a fraction of the preset width, at a given pressure. */
+export function penWidthFactor(pressure: number): number {
+  return 2 * strokeHalfWidth(1, pressure, false);
+}
+
+/** Used until there are pen strokes to measure: the renderer's own fallback pressure (0.5). */
+export const DEFAULT_PEN_WIDTH_FACTOR = penWidthFactor(0.5);
+
+/**
+ * Mean rendered thickness of the most recent pen strokes, as a fraction of their preset width.
+ * Apple Pencil handwriting is light (pressure around 0.1-0.25), which draws roughly half the
+ * nominal width, so the size previews use what this writer's ink really looks like instead of
+ * an assumed pressure. Returns null when there are no pen strokes to measure.
+ */
+export function estimatePenWidthFactor(
+  strokes: readonly VectorStroke[],
+  maxStrokes = 24
+): number | null {
+  let sum = 0;
+  let count = 0;
+  let used = 0;
+  for (let i = strokes.length - 1; i >= 0 && used < maxStrokes; i--) {
+    const stroke = strokes[i];
+    if (stroke.tool !== 'pen' || stroke.points.length === 0) continue;
+    used += 1;
+    for (let j = 0; j < stroke.points.length; j++) {
+      sum += penWidthFactor(stroke.points[j].pressure);
+      count += 1;
+    }
+  }
+  return count > 0 ? sum / count : null;
+}
+
 /**
  * Computes the 1:1 zoom-matched stroke thickness in CSS pixels for the live preview
  * inside the preset popover, clamping gracefully at extreme zoom levels.
@@ -176,12 +210,13 @@ export function computeLivePreviewMetrics(
   tool: 'pen' | 'highlighter',
   width: number,
   zoom: number,
-  maxPreviewPx = 40
+  maxPreviewPx = 40,
+  penFactor = DEFAULT_PEN_WIDTH_FACTOR
 ): { displayPx: number; rawPx: number; clamped: boolean } {
   const safeZoom = Number.isFinite(zoom) && zoom > 0 ? zoom : 1;
-  // Pen ribbon strokes visually render close to ~0.95x base width at nominal pressure;
-  // highlighter renders at exact lineWidth = width.
-  const nominalFactor = tool === 'pen' ? 0.95 : 1.0;
+  // Pen ribbons are pressure-modulated (see `strokeHalfWidth`); the highlighter renders at
+  // exactly lineWidth = width.
+  const nominalFactor = tool === 'pen' ? penFactor : 1.0;
   const rawPx = Math.max(0.75, width * nominalFactor * safeZoom);
   const clamped = rawPx > maxPreviewPx;
   const displayPx = Number(Math.min(rawPx, maxPreviewPx).toFixed(2));
@@ -189,5 +224,28 @@ export function computeLivePreviewMetrics(
     displayPx,
     rawPx: Number(rawPx.toFixed(2)),
     clamped,
+  };
+}
+
+/**
+ * On-screen thickness (CSS px) of every size step at the current zoom, for the dots in the
+ * size picker. They are drawn at actual size when the largest fits in `maxDotPx`; otherwise
+ * all are shrunk by one common factor so they still compare correctly (`actualSize` false).
+ */
+export function computeSizeStepDots(
+  tool: 'pen' | 'highlighter',
+  zoom: number,
+  maxDotPx = 26,
+  penFactor = DEFAULT_PEN_WIDTH_FACTOR
+): { px: number[]; actualSize: boolean } {
+  const safeZoom = Number.isFinite(zoom) && zoom > 0 ? zoom : 1;
+  const factor = (tool === 'pen' ? penFactor : 1.0) * safeZoom;
+  const steps = getSizeStepsForTool(tool);
+  const largest = steps[steps.length - 1] * factor;
+  const fit = largest > maxDotPx ? maxDotPx / largest : 1;
+  return {
+    // 1 px floor so the thinnest step never disappears
+    px: steps.map((step) => Number(Math.max(1, step * factor * fit).toFixed(2))),
+    actualSize: fit === 1,
   };
 }

@@ -72,7 +72,11 @@ import { createBlankPage, createId, quireStorage } from '../engine/storage';
 import { drawVectorStroke, resolveStrokeColor } from '../engine/canvasRenderer';
 import { pdfEngine } from '../engine/pdfEngine';
 import { resolveEffectivePaperTheme, shouldInvertPdfCanvas } from '../engine/theme';
-import { resolveActivePreset } from '../engine/toolPresets';
+import {
+  DEFAULT_PEN_WIDTH_FACTOR,
+  estimatePenWidthFactor,
+  resolveActivePreset,
+} from '../engine/toolPresets';
 import {
   PageSpatialIndex,
   computePageLayoutOffsets,
@@ -94,6 +98,10 @@ const EMPTY_HIDDEN_IDS = new Set<string>();
  * between handwritten strokes run to several hundred ms, far past the 250 ms palm cooldown.
  */
 const DOUBLE_TAP_PEN_QUIET_MS = 1000;
+
+// Last measured pen thickness factor (see `estimatePenWidthFactor`), kept across notes so a
+// blank note previews with the writer's usual pressure instead of the generic default.
+let lastPenWidthFactor: number | null = null;
 const ERASER_SIZE_PX: Record<EraserSizePreset, number> = {
   small: 8,
   medium: 16,
@@ -562,8 +570,11 @@ export function NoteEditor({
     const previewPinch = (nextZoomRaw: number, curMidX: number, curMidY: number) => {
       const track = pagesTrackRef.current;
       if (!track || !pinch.active) return;
-      let nextZoom = clampZoom(nextZoomRaw);
       const fitZoom = getFitWidthForScroller();
+      // Never zoom out past Fit Width. If the view already sits below it (mixed page sizes,
+      // rotation), it may stay there but go no further.
+      const minZoom = Math.min(fitZoom, pinch.startZoom);
+      let nextZoom = Math.max(minZoom, clampZoom(nextZoomRaw));
       if (Math.abs(nextZoom - fitZoom) / fitZoom <= 0.06) {
         nextZoom = fitZoom;
       }
@@ -2343,6 +2354,21 @@ export function NoteEditor({
   const activePage = note.pages[activePageIndex] ?? note.pages[0];
   const activePagePaperTheme: PaperTheme = activePage ? getEffectivePaperTheme(activePage) : 'light';
 
+  const canZoomOut = !fitWidthMode && zoom > computeFitWidthZoom() * 1.01;
+
+  // Size previews use the thickness this note's pen ink really renders at (pressure-dependent),
+  // falling back to the last note measured this session.
+  const getPenWidthFactor = () => {
+    const current = noteRef.current;
+    const page = current.pages[activePageIndexRef.current] ?? current.pages[0];
+    let factor = page ? estimatePenWidthFactor(current.strokesByPage[page.pageId] ?? []) : null;
+    for (let i = 0; factor === null && i < current.pages.length; i++) {
+      factor = estimatePenWidthFactor(current.strokesByPage[current.pages[i].pageId] ?? []);
+    }
+    if (factor !== null) lastPenWidthFactor = factor;
+    return lastPenWidthFactor ?? DEFAULT_PEN_WIDTH_FACTOR;
+  };
+
   const handleSelectPreset = (preset: ToolPreset, skipSettingsUpdate = false) => {
     clearLasso();
     setTool(preset.tool);
@@ -2520,11 +2546,22 @@ export function NoteEditor({
             id="btn-zoom-out"
             type="button"
             class="btn-icon"
-            title="Zoom Out"
+            title={canZoomOut ? 'Zoom Out' : 'Zoom Out (already at Fit Width)'}
             aria-label="Zoom Out"
+            disabled={!canZoomOut}
             onClick={() => {
+              // Zooming out stops at Fit Width
+              const fit = computeFitWidthZoom();
+              const target = Number((zoom - 0.25).toFixed(2));
+              if (target <= fit * 1.01) {
+                if (zoom > fit) {
+                  setFitWidthMode(true);
+                  setZoom(fit);
+                }
+                return;
+              }
               setFitWidthMode(false);
-              setZoom((z) => Math.max(0.5, Number((z - 0.25).toFixed(2))));
+              setZoom(target);
             }}
           >
             <ZoomOut size={16} />
@@ -2590,6 +2627,7 @@ export function NoteEditor({
         activePreset={activePreset}
         activePagePaperTheme={activePagePaperTheme}
         zoom={zoom}
+        getPenWidthFactor={getPenWidthFactor}
         closePopoverSignal={closePopoverSignal}
         onSelectPreset={handleSelectPreset}
         onSelectUtilityTool={handleSelectUtilityTool}
