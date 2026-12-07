@@ -55,19 +55,6 @@ export type InkWorkerMessage =
       zoom: number;
     }
   | {
-      type: 'wet-replace';
-      seq: number;
-      tool: 'pen' | 'highlighter';
-      color: string;
-      width: number;
-      paperTheme: PaperTheme;
-      offsetX: number;
-      offsetY: number;
-      zoom: number;
-      points: StrokePoint[];
-      snapBadge?: string;
-    }
-  | {
       type: 'eraser-cursor';
       offsetX: number;
       offsetY: number;
@@ -213,8 +200,7 @@ function renderWetFrame(
   offsetX: number,
   offsetY: number,
   zoom: number,
-  predicted: StrokePoint[],
-  snapBadge?: string
+  predicted: StrokePoint[]
 ) {
   if (!ctx || !canvas || wetPoints.length === 0) return;
   const t0 = performance.now();
@@ -240,19 +226,7 @@ function renderWetFrame(
     wetPaperTheme
   );
 
-  if (snapBadge) {
-    const tip = wetPoints[wetPoints.length - 1];
-    ctx.fillStyle = 'rgba(200, 90, 50, 0.92)';
-    ctx.beginPath();
-    ctx.roundRect(tip.x + 10, tip.y - 24, 108, 22, 6);
-    ctx.fill();
-    ctx.fillStyle = '#ffffff';
-    ctx.font = '600 11px -apple-system, BlinkMacSystemFont, sans-serif';
-    ctx.fillText(snapBadge, tip.x + 18, tip.y - 9);
-    fullSurfaceDirty = true;
-  } else {
-    lastDirtyRect = computeDirtyRect(predicted, offsetX, offsetY, zoom);
-  }
+  lastDirtyRect = computeDirtyRect(predicted, offsetX, offsetY, zoom);
 
   ctx.restore();
   recordPresent(t0);
@@ -318,24 +292,6 @@ self.onmessage = (event: MessageEvent<InkWorkerMessage>) => {
   if (msg.type === 'wet-trim') {
     if (msg.seq !== activeSeq || wetPoints.length === 0) return;
     renderWetFrame(msg.offsetX, msg.offsetY, msg.zoom, []);
-    return;
-  }
-
-  if (msg.type === 'wet-replace') {
-    if (msg.seq !== activeSeq) return;
-    wetTool = msg.tool;
-    wetColor = msg.color;
-    wetWidth = msg.width;
-    wetPaperTheme = msg.paperTheme;
-    wetPoints = msg.points.slice();
-    wetMinX = Infinity;
-    wetMinY = Infinity;
-    wetMaxX = -Infinity;
-    wetMaxY = -Infinity;
-    for (let i = 0; i < wetPoints.length; i++) {
-      expandWetBounds(wetPoints[i]);
-    }
-    renderWetFrame(msg.offsetX, msg.offsetY, msg.zoom, [], msg.snapBadge);
     return;
   }
 
