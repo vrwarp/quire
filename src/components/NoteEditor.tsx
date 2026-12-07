@@ -114,6 +114,7 @@ export function NoteEditor({
   note,
   settings,
   resolvedTheme,
+  sidebarCollapsed,
   recordingState,
   recordingNoteId,
   recordingSessionId,
@@ -931,6 +932,29 @@ export function NoteEditor({
   useLayoutEffect(() => {
     setZoom(computeFitWidthZoom());
   }, [computeFitWidthZoom]);
+
+  // Re-sync Fit Width after the 220ms sidebar CSS width transition completes (WebKit can
+  // coalesce/drop the final ResizeObserver callback if the main thread is busy during mount)
+  useEffect(() => {
+    if (!fitWidthModeRef.current) return;
+    const syncFit = () => {
+      if (fitWidthModeRef.current) {
+        setZoom(computeFitWidthZoom());
+      }
+    };
+    const rafId = window.requestAnimationFrame(syncFit);
+    const timerId = window.setTimeout(syncFit, 260);
+    const sidebarEl = document.querySelector<HTMLElement>('.sidebar');
+    const onTransitionEnd = (ev: TransitionEvent) => {
+      if (ev.propertyName === 'width') syncFit();
+    };
+    sidebarEl?.addEventListener('transitionend', onTransitionEnd);
+    return () => {
+      window.cancelAnimationFrame(rafId);
+      window.clearTimeout(timerId);
+      sidebarEl?.removeEventListener('transitionend', onTransitionEnd);
+    };
+  }, [sidebarCollapsed, computeFitWidthZoom]);
 
   // Restore scroll anchor synchronously after a pinch-to-zoom or double-tap zoom commit updates page layout
   useLayoutEffect(() => {
