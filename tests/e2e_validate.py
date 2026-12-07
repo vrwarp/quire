@@ -179,6 +179,11 @@ def run_suite_for_browser(browser_name: str, base_url: str, sample_pdf: Path, la
         print("[PASS] Hash History routing (#/note/:id) active & Telemetry HUD hidden by default")
 
         # --- CUJ 2: Ink, Highlighter, Typed Text, Per-Page Templates & ProMotion Governor ---
+        # Wait for initial Fit Width ResizeObserver/effect to settle (zoom 1.0 -> ~1.83) before reading box
+        page.wait_for_function(
+            "() => parseFloat(getComputedStyle(document.querySelector('.page-slot')).getPropertyValue('--page-zoom')) > 1.2",
+            timeout=4000,
+        )
         slot = page.locator(".page-slot").first
         box = slot.bounding_box()
         assert box is not None
