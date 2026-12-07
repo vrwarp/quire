@@ -185,8 +185,9 @@ def run_suite_for_browser(browser_name: str, base_url: str, sample_pdf: Path, la
                 const sc = document.querySelector('#stage-scroller');
                 const slot = document.querySelector('.page-slot');
                 if (!sc || !slot) return false;
+                const scRect = sc.getBoundingClientRect();
                 const r = slot.getBoundingClientRect();
-                return sc.clientWidth >= window.innerWidth - 2 && Math.abs(r.left - 36) < 4;
+                return scRect.left < 2 && Math.abs(r.left - 36) < 4;
             }""",
             timeout=4000,
         )
