@@ -179,6 +179,37 @@ def run_suite_for_browser(browser_name: str, base_url: str, sample_pdf: Path, la
         print("[PASS] Hash History routing (#/note/:id) active & Telemetry HUD hidden by default")
 
         # --- CUJ 2: Ink, Highlighter, Typed Text, Per-Page Templates & ProMotion Governor ---
+        # Wait for sidebar collapse transition & Fit Width layout to fully settle before measuring box
+        try:
+            page.wait_for_function(
+                """() => {
+                    const sc = document.querySelector('#stage-scroller');
+                    const slot = document.querySelector('.page-slot');
+                    if (!sc || !slot) return false;
+                    const scRect = sc.getBoundingClientRect();
+                    const r = slot.getBoundingClientRect();
+                    return scRect.left < 2 && Math.abs(r.left - 36) < 6;
+                }""",
+                polling=100,
+                timeout=6000,
+            )
+        except Exception:
+            diag = page.evaluate("""() => {
+                const sc = document.querySelector('#stage-scroller');
+                const slot = document.querySelector('.page-slot');
+                const sb = document.querySelector('.sidebar');
+                return {
+                    innerWidth: window.innerWidth,
+                    scRect: sc ? sc.getBoundingClientRect().toJSON() : null,
+                    scClientW: sc ? sc.clientWidth : null,
+                    scScrollL: sc ? sc.scrollLeft : null,
+                    slotRect: slot ? slot.getBoundingClientRect().toJSON() : null,
+                    zoom: slot ? getComputedStyle(slot).getPropertyValue('--page-zoom') : null,
+                    sbClass: sb ? sb.className : null,
+                    sbRect: sb ? sb.getBoundingClientRect().toJSON() : null,
+                };
+            }""")
+            raise AssertionError(f"[{browser_name}] Fit Width layout did not settle: {diag}")
         slot = page.locator(".page-slot").first
         box = slot.bounding_box()
         assert box is not None
