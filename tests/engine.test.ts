@@ -6,13 +6,10 @@ import {
   StylusKinematicPredictor,
   buildStrokeOutline,
   computeBBox,
-  createSnappedShapeDescriptor,
   densifyStrokePoints,
   hitTestStroke,
   partialEraseStroke,
-  recognizeShape,
   strokeInLasso,
-  updateSnappedShape,
 } from '../src/engine/inkMath';
 import {
   PalmRejectionGuard,
@@ -81,68 +78,6 @@ describe('Quire Ink Math & Recognition Engine (FR-INK-01..05)', () => {
     const { left, right } = buildStrokeOutline(pts, 4, false);
     expect(left.length).toBeGreaterThanOrEqual(pts.length);
     expect(left.length).toBe(right.length);
-  });
-
-  it('snaps rough straight lines, rectangles, and circles (Hold-to-Snap FR-INK-05)', () => {
-    // Straight line with small hand wobble
-    const linePts = Array.from({ length: 12 }, (_, i) =>
-      makePt(20 + i * 15, 50 + (i % 2 === 0 ? 1.5 : -1.5), i * 10)
-    );
-    const lineRes = recognizeShape(linePts);
-    expect(lineRes?.kind).toBe('line');
-
-    // Closed rectangle
-    const rectPts = [
-      makePt(10, 10, 0),
-      makePt(60, 11, 10),
-      makePt(110, 10, 20),
-      makePt(111, 60, 30),
-      makePt(110, 110, 40),
-      makePt(60, 109, 50),
-      makePt(10, 110, 60),
-      makePt(9, 60, 70),
-      makePt(11, 12, 80),
-    ];
-    const rectRes = recognizeShape(rectPts);
-    expect(rectRes?.kind).toBe('rectangle');
-
-    // Closed circle
-    const circlePts = Array.from({ length: 36 }, (_, i) => {
-      const a = (i / 35) * Math.PI * 2;
-      return makePt(200 + Math.cos(a) * 50, 200 + Math.sin(a) * 50, i * 10);
-    });
-    const circleRes = recognizeShape(circlePts);
-    expect(circleRes?.kind).toBe('ellipse');
-  });
-
-  it('dynamically stretches and scales snapped shapes when dragging after Hold-to-Snap', () => {
-    const linePts = Array.from({ length: 10 }, (_, i) => makePt(20 + i * 10, 40, i * 10));
-    const lineRes = recognizeShape(linePts)!;
-    expect(lineRes.kind).toBe('line');
-    const lineDesc = createSnappedShapeDescriptor('line', lineRes.snappedPoints, linePts[linePts.length - 1]);
-    const stretched = updateSnappedShape(lineDesc, 260, 100);
-    expect(stretched[0].x).toBeCloseTo(20, 1);
-    expect(stretched[0].y).toBeCloseTo(40, 1);
-    expect(stretched[stretched.length - 1].x).toBeCloseTo(260, 1);
-    expect(stretched[stretched.length - 1].y).toBeCloseTo(100, 1);
-
-    const circlePts = Array.from({ length: 36 }, (_, i) => {
-      const a = (i / 35) * Math.PI * 2;
-      return makePt(200 + Math.cos(a) * 40, 200 + Math.sin(a) * 40, i * 10);
-    });
-    const circleRes = recognizeShape(circlePts)!;
-    const circleDesc = createSnappedShapeDescriptor(
-      'ellipse',
-      circleRes.snappedPoints,
-      circlePts[circlePts.length - 1]
-    );
-    // Dragging twice as far from the anchor doubles the circle diameter
-    const targetX = circleDesc.anchor.x + (circleDesc.snapTip.x - circleDesc.anchor.x) * 2;
-    const targetY = circleDesc.anchor.y + (circleDesc.snapTip.y - circleDesc.anchor.y) * 2;
-    const resized = updateSnappedShape(circleDesc, targetX, targetY);
-    const origBox = computeBBox(circleRes.snappedPoints, 0);
-    const newBox = computeBBox(resized, 0);
-    expect((newBox.maxX - newBox.minX) / (origBox.maxX - origBox.minX)).toBeCloseTo(2, 1);
   });
 
   it('splits a vector stroke cleanly into 2 child strokes with analytical partial eraser (FR-INK-03)', () => {

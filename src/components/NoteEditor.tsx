@@ -41,14 +41,10 @@ import {
   OneEuroFilter,
   StylusKinematicPredictor,
   computeBBox,
-  createSnappedShapeDescriptor,
   generateOrderKey,
   hitTestStroke,
   partialEraseStroke,
-  recognizeShape,
   strokeInLasso,
-  updateSnappedShape,
-  type SnappedShapeDescriptor,
 } from '../engine/inkMath';
 import {
   PalmRejectionGuard,
@@ -286,9 +282,6 @@ export function NoteEditor({
     lastRawTimeStamp: number;
     audioSessionId?: string;
     startAudioMs?: number;
-    dwellTimer: number;
-    snappedKind?: string;
-    snappedShape?: SnappedShapeDescriptor;
   } | null>(null);
 
   const noteRef = useRef(note);
@@ -339,8 +332,7 @@ export function NoteEditor({
     } else if (
       msg.type === 'wet-start' ||
       msg.type === 'wet-append' ||
-      msg.type === 'wet-trim' ||
-      msg.type === 'wet-replace'
+      msg.type === 'wet-trim'
     ) {
       const cur = activeStrokeRef.current;
       if (!cur || msg.seq !== cur.seq) return;
@@ -678,7 +670,6 @@ export function NoteEditor({
 
       // If a finger stroke started moments before the 2nd finger landed, cancel it cleanly
       if (activeStrokeRef.current && activeStrokeRef.current.pointerType !== 'pen') {
-        window.clearTimeout(activeStrokeRef.current.dwellTimer);
         activeStrokeRef.current = null;
         wetSeqRef.current += 1;
         sendToWetWorker({ type: 'clear' });
@@ -1254,7 +1245,6 @@ export function NoteEditor({
       palmGuardRef.current.notePenDown();
       // If a resting palm touched down moments before the Apple Pencil nib, preempt it immediately!
       if (activeStrokeRef.current && activeStrokeRef.current.pointerType !== 'pen') {
-        window.clearTimeout(activeStrokeRef.current.dwellTimer);
         activeStrokeRef.current = null;
         wetSeqRef.current += 1;
         sendToWetWorker({ type: 'clear' });
@@ -1413,7 +1403,6 @@ export function NoteEditor({
         startPerf: nowPerf,
         lastBatchPerf: nowPerf,
         lastRawTimeStamp: e.timeStamp || 0,
-        dwellTimer: 0,
       };
       return;
     }
@@ -1584,7 +1573,6 @@ export function NoteEditor({
       lastRawTimeStamp: e.timeStamp || 0,
       audioSessionId,
       startAudioMs,
-      dwellTimer: 0,
     };
 
     // Dispatch wet-start immediately (<0.1ms) so initial pen-down dot renders on the very next 120 Hz scanout!
@@ -1699,26 +1687,6 @@ export function NoteEditor({
       return;
     }
 
-    // Post-snap dynamic shape adjustment: stretch/rotate/scale snapped shape live before pen lift!
-    if (active.snappedShape) {
-      const pt = toPageCoords(e.clientX, e.clientY);
-      active.points = updateSnappedShape(active.snappedShape, pt.x, pt.y);
-      sendToWetWorker({
-        type: 'wet-replace',
-        seq: active.seq,
-        tool: active.tool,
-        color: active.color,
-        width: active.width,
-        paperTheme: active.paperTheme,
-        offsetX: active.offsetX,
-        offsetY: active.offsetY,
-        zoom,
-        points: active.points,
-        snapBadge: `Snapped: ${active.snappedShape.kind}`,
-      });
-      return;
-    }
-
     // Unpack 240 Hz coalesced + UIKit predicted samples with overlap/backtrack deduplication
     const {
       coalesced,
@@ -1737,7 +1705,6 @@ export function NoteEditor({
 
     const isPen = active.pointerType === 'pen';
     const newPoints: StrokePoint[] = [];
-    let movedDist = 0;
 
     for (const item of coalesced) {
       const raw = item.point;
@@ -1747,7 +1714,6 @@ export function NoteEditor({
       const prev = active.points[active.points.length - 1];
       const d = Math.hypot(fx - prev.x, fy - prev.y);
       if (d >= 0.35) {
-        movedDist += d;
         const accepted: StrokePoint = { ...raw, x: fx, y: fy };
         active.points.push(accepted);
         newPoints.push(accepted);
@@ -1775,39 +1741,6 @@ export function NoteEditor({
       newPoints,
       predicted: predictedTip,
     });
-
-    // Reset 400ms Hold-to-Snap shape dwell timer whenever stylus moves
-    if (movedDist > 2.2) {
-      window.clearTimeout(active.dwellTimer);
-      active.dwellTimer = window.setTimeout(() => {
-        const cur = activeStrokeRef.current;
-        if (!cur || cur.points.length < 5 || cur.snappedShape) return;
-        const recognized = recognizeShape(cur.points);
-        if (recognized && recognized.kind !== 'freehand') {
-          const rawTip = cur.points[cur.points.length - 1];
-          cur.snappedShape = createSnappedShapeDescriptor(
-            recognized.kind,
-            recognized.snappedPoints,
-            rawTip
-          );
-          cur.points = recognized.snappedPoints;
-          cur.snappedKind = recognized.kind;
-          sendToWetWorker({
-            type: 'wet-replace',
-            seq: cur.seq,
-            tool: cur.tool,
-            color: cur.color,
-            width: cur.width,
-            paperTheme: cur.paperTheme,
-            offsetX: cur.offsetX,
-            offsetY: cur.offsetY,
-            zoom,
-            points: cur.points,
-            snapBadge: `Snapped: ${recognized.kind}`,
-          });
-        }
-      }, 400);
-    }
   };
 
   const handlePointerUp = (
@@ -1884,7 +1817,6 @@ export function NoteEditor({
 
     const active = activeStrokeRef.current;
     if (!active || active.pointerId !== e.pointerId) return;
-    window.clearTimeout(active.dwellTimer);
 
     if (active.color === 'eraser') {
       activeStrokeRef.current = null;
@@ -1911,7 +1843,7 @@ export function NoteEditor({
       return;
     }
 
-    // Trim transient lookahead tip / snap badge on the Wet surface while keeping the exact stroke
+    // Trim transient lookahead tip on the Wet surface while keeping the exact stroke
     // visible until WebKit's next Page::updateRendering() -> CommitLayerTree presents the Dry layer!
     const finishedSeq = active.seq;
     sendToWetWorker({
@@ -1938,7 +1870,7 @@ export function NoteEditor({
       width: active.width,
       points: active.points,
       bbox: computeBBox(active.points, active.width),
-      shapeKind: (active.snappedKind as VectorStroke['shapeKind']) ?? 'freehand',
+      shapeKind: 'freehand',
       audioSessionId: active.audioSessionId,
       startAudioMs: active.startAudioMs,
       endAudioMs,
