@@ -179,9 +179,15 @@ def run_suite_for_browser(browser_name: str, base_url: str, sample_pdf: Path, la
         print("[PASS] Hash History routing (#/note/:id) active & Telemetry HUD hidden by default")
 
         # --- CUJ 2: Ink, Highlighter, Typed Text, Per-Page Templates & ProMotion Governor ---
-        # Wait for initial Fit Width ResizeObserver/effect to settle (zoom 1.0 -> ~1.83) before reading box
+        # Wait for sidebar collapse transition & Fit Width layout to fully settle before measuring box
         page.wait_for_function(
-            "() => parseFloat(getComputedStyle(document.querySelector('.page-slot')).getPropertyValue('--page-zoom')) > 1.2",
+            """() => {
+                const sc = document.querySelector('#stage-scroller');
+                const slot = document.querySelector('.page-slot');
+                if (!sc || !slot) return false;
+                const r = slot.getBoundingClientRect();
+                return sc.clientWidth >= window.innerWidth - 2 && Math.abs(r.left - 36) < 4;
+            }""",
             timeout=4000,
         )
         slot = page.locator(".page-slot").first
