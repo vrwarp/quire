@@ -12,6 +12,10 @@ import {
   resolveActivePreset,
   sanitizeToolPresets,
   snapWidthToStep,
+  DEFAULT_PEN_WIDTH_FACTOR,
+  computeSizeStepDots,
+  estimatePenWidthFactor,
+  penWidthFactor,
 } from '../src/engine/toolPresets';
 import { normalizeLoadedSettings } from '../src/engine/storage';
 
@@ -102,6 +106,62 @@ describe('toolPresets engine', () => {
     const previewExtreme = computeLivePreviewMetrics('highlighter', 32, 3, 40);
     expect(previewExtreme.displayPx).toBe(40);
     expect(previewExtreme.clamped).toBe(true);
+  });
+
+  it('previews pen thickness from the pressure the ink was really drawn with', () => {
+    // Same model as the renderer: a full-pressure stroke is the nominal width
+    expect(penWidthFactor(1)).toBeCloseTo(1, 5);
+    expect(DEFAULT_PEN_WIDTH_FACTOR).toBeCloseTo(0.724, 2);
+    // Light Apple Pencil handwriting (median pressure 0.157 in the on-device trace) draws
+    // about half the nominal width
+    expect(penWidthFactor(0.157)).toBeCloseTo(0.508, 2);
+
+    const stroke = (tool: 'pen' | 'highlighter', pressure: number, n = 10) => ({
+      id: `s-${tool}-${pressure}-${n}`,
+      pageId: 'p1',
+      tool,
+      color: '#18181b',
+      width: 1.8,
+      points: Array.from({ length: n }, (_, i) => ({ x: i, y: 0, pressure, t: i })),
+      bbox: { minX: 0, minY: 0, maxX: n, maxY: 0 },
+    });
+    expect(estimatePenWidthFactor([])).toBeNull();
+    // Highlighter strokes carry no information about pen pressure
+    expect(estimatePenWidthFactor([stroke('highlighter', 0.9)] as never)).toBeNull();
+    expect(estimatePenWidthFactor([stroke('pen', 0.157)] as never)).toBeCloseTo(0.508, 2);
+    // Only the most recent strokes count: older heavy strokes drop out of the window
+    const history = [stroke('pen', 1), stroke('pen', 1), stroke('pen', 0.157), stroke('pen', 0.157)];
+    expect(estimatePenWidthFactor(history as never, 2)).toBeCloseTo(0.508, 2);
+    expect(estimatePenWidthFactor(history as never, 4)).toBeGreaterThan(0.7);
+
+    // 1.8 pt pen at 200% zoom: 1.83 px for that light hand, not the nominal 3.6 px
+    const light = computeLivePreviewMetrics('pen', 1.8, 2, 40, penWidthFactor(0.157));
+    expect(light.displayPx).toBeCloseTo(1.83, 1);
+    const fallback = computeLivePreviewMetrics('pen', 1.8, 2);
+    expect(fallback.displayPx).toBeCloseTo(1.8 * 2 * DEFAULT_PEN_WIDTH_FACTOR, 1);
+  });
+
+  it('sizes the stroke-size dots to the current zoom, shrinking them together when too big', () => {
+    // Pen at 200% with the default factor: every dot is the real on-screen thickness
+    const at200 = computeSizeStepDots('pen', 2);
+    expect(at200.actualSize).toBe(true);
+    expect(at200.px).toHaveLength(6);
+    expect(at200.px[1]).toBeCloseTo(1.8 * 2 * DEFAULT_PEN_WIDTH_FACTOR, 1);
+    expect(at200.px[5]).toBeCloseTo(10 * 2 * DEFAULT_PEN_WIDTH_FACTOR, 1);
+
+    // Zooming in makes the dots grow in step with the page
+    const at100 = computeSizeStepDots('pen', 1);
+    expect(at200.px[3]).toBeCloseTo(at100.px[3] * 2, 1);
+
+    // Thinnest step never vanishes
+    expect(computeSizeStepDots('pen', 0.5, 26, 0.5).px[0]).toBe(1);
+
+    // Highlighter at 200%: 32 pt would be 64 px, so all shrink by one factor and say so
+    const hl = computeSizeStepDots('highlighter', 2);
+    expect(hl.actualSize).toBe(false);
+    expect(hl.px[hl.px.length - 1]).toBe(26);
+    expect(hl.px[0] / hl.px[4]).toBeCloseTo(10 / 32, 2);
+    for (let i = 1; i < hl.px.length; i++) expect(hl.px[i]).toBeGreaterThan(hl.px[i - 1]);
   });
 
   it('persists and migrates toolPresets, activePresetId, and eraserMode in normalizeLoadedSettings', () => {

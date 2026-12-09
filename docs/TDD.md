@@ -30,7 +30,7 @@ By combining **five specific WebKit & modern Web Platform primitives**, we can e
 | **Cross-Platform (V2 -> V1)** | Locked to iPadOS in V1; +6–12 mo for Mac/Win/Android/Web | **Day-1 support** across iPadOS, macOS, Windows, Android tablets, and Web |
 | **Zero-Friction Capture (CUJ 1)** | Requires App Store download (~80–200 MB) | **Instant URL launch (<1.5 s)** + 2-tap Home Screen PWA install |
 | **Monetization Margin (CUJ 7)** | 15%–30% Apple IAP fee + App Review gatekeeping | **~3% Stripe / Apple Pay on the Web** fee; instant deploys |
-| **Apple Pencil Double-Tap / Squeeze** | Native `UIPencilInteraction` API | **Not exposed to WebKit DOM** -> Mitigated via thumb quick-modifier & toolbar |
+| **Apple Pencil Double-Tap / Squeeze** | Native `UIPencilInteraction` API | **Not exposed to WebKit DOM** -> Mitigated via toolbar eraser with optional Auto-return to Pen |
 | **iPadOS System Share Sheet** | Native Share Extension (`NSExtension`) | `share_target` unsupported on iPadOS -> Mitigated via Files picker, Split-View Drop & 1-tap Apple Shortcut |
 | **Screen-Locked Audio Recording** | `UIBackgroundModes: audio` continues when locked | **Screen Wake Lock API** (iPadOS 18.4+) keeps screen awake + OLED dim curtain; auto-pauses & segments if manually locked |
 
@@ -198,13 +198,13 @@ Overlapping highlighter strokes must **never** muddy dark text or darken on repe
   - *Whole-Stroke*: Capsule-vs-segment intersection marks `strokeId` tombstoned in Undo command + immediately redraws the affected page’s dry layer.
   - *Precision/Partial Erase*: Clips intersected cubic Bézier / polyline intervals analytically against the eraser circle, splitting 1 vector stroke into `0, 1, or 2` clean child vector strokes (preserving crisp vector PDF export—never resorting to ugly bitmap mask hacks!).
   - *Replacing Apple Pencil Double-Tap*: Because WebKit does not expose `UIPencilInteraction` double-tap/squeeze to DOM JS, Quire provides:
-    1. A dockable **Quick-Hold Thumb Pill** on the non-dominant screen edge (holding thumb on the pill temporarily switches Pencil to Eraser or Lasso and springs back to Pen on release—faster than double-tap!).
+    1. The toolbar **Eraser** with optional *Auto-return to Pen* (one erase stroke, then back to the active pen preset). An earlier hold-to-erase thumb pill was removed: iPadOS Safari delivers one touch type at a time, so the page receives no Pencil events while a finger is on the glass and a held modifier cannot work there.
     2. Optional **Scribble-Scratch Gesture** (rapid 3-oscillation zig-zag over existing ink auto-erases it).
     3. Standard `PointerEvent.button === 5` eraser barrel button support on Windows/Android styluses.
 - **Hold-to-Snap Shapes (`FR-INK-05`)**: When stylus velocity stays `< 4 pt/s` within a `3 pt` radius for **`400 ms`** prior to `pointerup`, a shape recognizer evaluates polyline closure, corner count (Douglas-Peucker + curvature peaks), and ellipse fit residual to snap into a crisp **Line, Arrow, Rectangle, Circle/Ellipse, or Triangle**, exposing draggable GPU-rendered vertex handles at 120 FPS until deselected.
 - **Lasso Tool (`FR-INK-04`)**: Freeform lasso polygon queries the page R-tree + DOM text box rects. Selected strokes are temporarily hidden from the Dry Page Layer and **lifted into the 120 Hz Wet `OffscreenCanvas`**, allowing 120 FPS drag, pinch-scale, two-finger rotate, one-tap recolor, duplicate, or delete.
 - **Typed Text Boxes (`FR-INK-06`)**: Scoped DOM islands (`position: absolute` in page point coordinates, CSS-scaled with zoom) supporting font family, size, color, bold/italic/underline, and lists. Serialized as compact structured blocks so SQLite FTS5 indexes every word immediately (`FR-ORG-04`).
-- **Undo / Redo (`CUJ 2`)**: Command-pattern ring buffer (`>= 100` steps per session, exceeding the 50-step PRD floor) triggered via toolbar buttons, keyboard shortcuts (`Cmd+Z` / `Cmd+Shift+Z`), and custom **2-finger tap (Undo) / 3-finger tap (Redo)** touch recognizers (`<220 ms` contact, `<12 pt` movement, plus `beforeinput` `historyUndo` interception so iPadOS’s system undo bar doesn’t conflict).
+- **Undo / Redo (`CUJ 2`)**: Command-pattern ring buffer (`>= 100` steps per session, exceeding the 50-step PRD floor) triggered via toolbar buttons, keyboard shortcuts (`Cmd+Z` / `Cmd+Shift+Z`), and custom **2-finger tap (Undo) / 3-finger tap (Redo)** touch recognizers (contact shorter than the user's *Two/Three-Finger Tap Timing* setting: Short `150 ms`, Medium `300 ms` (default), Long `450 ms`, or Longest `600 ms`; `<14 px` movement per finger, plus `beforeinput` `historyUndo` interception so iPadOS’s system undo bar doesn’t conflict).
 
 ---
 

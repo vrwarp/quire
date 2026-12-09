@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { PDFDocument } from 'pdf-lib';
 import { unzipSync, strFromU8 } from 'fflate';
 import {
@@ -12,11 +12,17 @@ import {
   strokeInLasso,
 } from '../src/engine/inkMath';
 import {
+  MULTI_FINGER_TAP_MAX_MS,
+  PALM_CONTACT_MIN_PX,
+  PINCH_ENGAGE_SLOP_PX,
   PalmRejectionGuard,
   attachMultiFingerUndoRedo,
   filterCoalescedReplayPoints,
   getScopedFingerTouches,
+  hasPinchExceededSlop,
   hasStylusTouch,
+  isPalmSizedContact,
+  isPalmSizedTouch,
   unpackPointerSamples,
 } from '../src/engine/inputRouter';
 import {
@@ -33,6 +39,7 @@ import {
   createId,
   createNewNote,
   getFolderDepth,
+  normalizeLoadedSettings,
   searchNotes,
 } from '../src/engine/storage';
 import { mergeNoteVersions } from '../src/engine/syncEngine';
@@ -927,7 +934,7 @@ describe('V1.0 Production Storage, Spatial Index, Scroll Math & Unicode PDF Expo
     thumbBtn.remove();
   });
 
-  it('prevents thumb-pill + 1-finger canvas tap from triggering 2-finger Undo and resets on touchcancel', () => {
+  it('prevents a UI-chrome touch + 1-finger canvas tap from triggering 2-finger Undo and resets on touchcancel', () => {
     const scroller = document.createElement('div');
     const page = document.createElement('div');
     const thumbBtn = document.createElement('button');
@@ -956,7 +963,7 @@ describe('V1.0 Production Storage, Spatial Index, Scroll Math & Unicode PDF Expo
     const tCanvas1 = { identifier: 2, target: page, clientX: 200, clientY: 200, touchType: 'direct' };
     const tCanvas2 = { identifier: 3, target: page, clientX: 260, clientY: 200, touchType: 'direct' };
 
-    // Thumb on #btn-thumb-eraser + 1 finger on canvas -> must NOT trigger 2-finger Undo
+    // Thumb on a UI-chrome button + 1 finger on canvas -> must NOT trigger 2-finger Undo
     dispatchTouch('touchstart', [tThumb, tCanvas1], [tCanvas1]);
     dispatchTouch('touchend', [tThumb], [tCanvas1]);
     expect(undoCount).toBe(0);
@@ -975,6 +982,311 @@ describe('V1.0 Production Storage, Spatial Index, Scroll Math & Unicode PDF Expo
     detach();
     scroller.remove();
     thumbBtn.remove();
+  });
+
+  // Contact sizes, event order and timings below are lifted from an on-device input trace
+  // (iPad, Safari 27.2): UIKit reports the contact ellipse in ~20.86 px steps.
+  it('separates fingertip contacts from palms using device-measured contact sizes', () => {
+    for (const fingertip of [41.71, 62.57, 83.42]) {
+      expect(isPalmSizedContact(fingertip, fingertip)).toBe(false);
+    }
+    for (const palm of [104.28, 125.14, 145.99, 166.85, 208.56, 250.27]) {
+      expect(isPalmSizedContact(palm, palm)).toBe(true);
+    }
+    expect(PALM_CONTACT_MIN_PX).toBeGreaterThan(83.42);
+    expect(PALM_CONTACT_MIN_PX).toBeLessThan(104.28);
+    // An elongated side-of-hand contact is a palm on either axis
+    expect(isPalmSizedContact(41.71, 145.99)).toBe(true);
+    // Touch radii are half-extents; platforms that report none must not lose finger input
+    expect(isPalmSizedTouch({ radiusX: 31.285, radiusY: 31.285 } as Touch)).toBe(false);
+    expect(isPalmSizedTouch({ radiusX: 52.14, radiusY: 52.14 } as Touch)).toBe(true);
+    expect(isPalmSizedTouch({} as Touch)).toBe(false);
+  });
+
+  it('keeps a two-finger contact armed (not pinching) until the fingers travel past the slop', () => {
+    const slop = PINCH_ENGAGE_SLOP_PX;
+    expect(hasPinchExceededSlop(180, 180, 400, 400, 400, 400)).toBe(false);
+    // Fingertip roll during a tap: a few px of span change and centroid drift
+    expect(hasPinchExceededSlop(180, 180 + slop - 1, 400, 400, 403, 404)).toBe(false);
+    expect(hasPinchExceededSlop(180, 180 + slop, 400, 400, 400, 400)).toBe(true);
+    expect(hasPinchExceededSlop(180, 180 - slop, 400, 400, 400, 400)).toBe(true);
+    // Two-finger pan: span constant, centroid travels
+    expect(hasPinchExceededSlop(180, 180, 400, 400, 400, 400 + slop)).toBe(true);
+  });
+
+  it('recognizes 2-finger Undo / 3-finger Redo taps that also arm the pinch, and rejects palms', () => {
+    const scroller = document.createElement('div');
+    const page = document.createElement('div');
+    scroller.appendChild(page);
+    document.body.append(scroller);
+
+    let now = 1000;
+    const nowSpy = vi.spyOn(performance, 'now').mockImplementation(() => now);
+
+    // Mirrors NoteEditor: the pinch arms on the same touchstart as the tap and may only veto
+    // the tap once engaged (fingers travelled past the slop).
+    const pinch = { active: false, engaged: false };
+    let undoCount = 0;
+    let redoCount = 0;
+    const armPinch = (e: Event) => {
+      const touches = (e as TouchEvent).touches;
+      if (touches.length === 2) {
+        pinch.active = true;
+        pinch.engaged = false;
+      }
+    };
+    scroller.addEventListener('touchstart', armPinch);
+    const detach = attachMultiFingerUndoRedo(scroller, {
+      onUndo: () => {
+        undoCount += 1;
+      },
+      onRedo: () => {
+        redoCount += 1;
+      },
+      shouldSuppress: () => pinch.active && pinch.engaged,
+    });
+
+    const dispatchTouch = (type: string, touches: unknown[], changedTouches: unknown[]) => {
+      const ev = new Event(type, { bubbles: true }) as unknown as TouchEvent;
+      Object.defineProperty(ev, 'touches', { value: touches });
+      Object.defineProperty(ev, 'changedTouches', { value: changedTouches });
+      page.dispatchEvent(ev);
+    };
+    const finger = (identifier: number, clientX: number, clientY: number, diameter = 62.57) => ({
+      identifier,
+      target: page,
+      clientX,
+      clientY,
+      radiusX: diameter / 2,
+      radiusY: diameter / 2,
+      touchType: 'direct',
+    });
+    const endAll = () => {
+      pinch.active = false;
+      pinch.engaged = false;
+    };
+
+    // 1. Fingers land 16 ms apart and lift together 47 ms later (trace line 111364)
+    const a = finger(57, 687.3, 688.0);
+    const b = finger(56, 792.0, 513.3);
+    dispatchTouch('touchstart', [a], [a]);
+    now += 16;
+    dispatchTouch('touchstart', [a, b], [b]);
+    expect(pinch.active).toBe(true);
+    now += 47;
+    dispatchTouch('touchend', [b], [a]);
+    dispatchTouch('touchend', [], [b]);
+    endAll();
+    expect(undoCount).toBe(1);
+
+    // 2. Both fingers land in one touchstart and lift after 63 ms (trace line 111342)
+    now += 200;
+    const c = finger(61, 1022.0, 688.7);
+    const d = finger(60, 888.0, 829.3);
+    dispatchTouch('touchstart', [c, d], [c, d]);
+    now += 63;
+    dispatchTouch('touchend', [], [c, d]);
+    endAll();
+    expect(undoCount).toBe(2);
+
+    // 3. Three staggered fingers (trace line 111207) -> Redo, never Undo
+    now += 200;
+    const f1 = finger(73, 1073, 894);
+    const f2 = finger(72, 837, 1033);
+    const f3 = finger(71, 742, 1156);
+    dispatchTouch('touchstart', [f1], [f1]);
+    now += 16;
+    dispatchTouch('touchstart', [f1, f2], [f2]);
+    now += 8;
+    dispatchTouch('touchstart', [f1, f2, f3], [f3]);
+    now += 106;
+    dispatchTouch('touchend', [f1, f3], [f2]);
+    now += 25;
+    dispatchTouch('touchend', [], [f1, f3]);
+    endAll();
+    expect(undoCount).toBe(2);
+    expect(redoCount).toBe(1);
+
+    // 4. A quick small pinch inside the tap window must not also Undo. Fingers lift in
+    //    separate touchend events and the pinch commits (ends) on the first of them.
+    now += 200;
+    dispatchTouch('touchstart', [a, b], [a, b]);
+    now += 40;
+    pinch.engaged = true;
+    dispatchTouch('touchmove', [a, b], [a, b]);
+    now += 40;
+    dispatchTouch('touchend', [b], [a]);
+    endAll();
+    now += 8;
+    dispatchTouch('touchend', [], [b]);
+    expect(undoCount).toBe(2);
+
+    //    ...also when it engages on the last move, so only the first touchend can observe it
+    now += 200;
+    dispatchTouch('touchstart', [a, b], [a, b]);
+    now += 40;
+    dispatchTouch('touchmove', [a, b], [a, b]);
+    pinch.engaged = true;
+    now += 40;
+    dispatchTouch('touchend', [b], [a]);
+    endAll();
+    now += 8;
+    dispatchTouch('touchend', [], [b]);
+    expect(undoCount).toBe(2);
+
+    // 5. Side of the hand bouncing as two palm-sized contacts (104 px / 125 px) is not a tap
+    now += 200;
+    const palmA = finger(65, 895.3, 1432.0, 104.28);
+    const palmB = finger(64, 874.7, 1455.3, 125.14);
+    dispatchTouch('touchstart', [palmA, palmB], [palmA, palmB]);
+    now += 50;
+    dispatchTouch('touchend', [], [palmA, palmB]);
+    endAll();
+    expect(undoCount).toBe(2);
+
+    // 6. A fingertip-sized landing that flattens into a palm before lifting is not a tap either
+    now += 200;
+    const grows = finger(81, 500, 500, 62.57);
+    const other = finger(80, 620, 520, 62.57);
+    dispatchTouch('touchstart', [grows, other], [grows, other]);
+    now += 60;
+    const grown = { ...grows, radiusX: 73, radiusY: 73 };
+    dispatchTouch('touchend', [], [grown, other]);
+    endAll();
+    expect(undoCount).toBe(2);
+
+    // 7. Two fingers resting for longer than a tap do nothing
+    now += 200;
+    dispatchTouch('touchstart', [a, b], [a, b]);
+    now += 509;
+    dispatchTouch('touchend', [], [a, b]);
+    endAll();
+    expect(undoCount).toBe(2);
+    expect(redoCount).toBe(1);
+
+    detach();
+    scroller.removeEventListener('touchstart', armPinch);
+    nowSpy.mockRestore();
+    scroller.remove();
+  });
+
+  it('honours the Short / Medium / Long / Longest two-finger tap timing setting', () => {
+    expect(MULTI_FINGER_TAP_MAX_MS).toEqual({ short: 150, medium: 300, long: 450, longest: 600 });
+
+    const scroller = document.createElement('div');
+    const page = document.createElement('div');
+    scroller.append(page);
+    document.body.append(scroller);
+
+    let now = 1000;
+    const nowSpy = vi.spyOn(performance, 'now').mockImplementation(() => now);
+    let timing: keyof typeof MULTI_FINGER_TAP_MAX_MS = 'medium';
+    let undoCount = 0;
+    let redoCount = 0;
+    const detach = attachMultiFingerUndoRedo(scroller, {
+      onUndo: () => {
+        undoCount += 1;
+      },
+      onRedo: () => {
+        redoCount += 1;
+      },
+      getMaxTapMs: () => MULTI_FINGER_TAP_MAX_MS[timing],
+    });
+    const dispatchTouch = (type: string, touches: unknown[], changedTouches: unknown[]) => {
+      const ev = new Event(type, { bubbles: true }) as unknown as TouchEvent;
+      Object.defineProperty(ev, 'touches', { value: touches });
+      Object.defineProperty(ev, 'changedTouches', { value: changedTouches });
+      page.dispatchEvent(ev);
+    };
+    const finger = (identifier: number, clientX: number, clientY: number) => ({
+      identifier,
+      target: page,
+      clientX,
+      clientY,
+      radiusX: 31,
+      radiusY: 31,
+      touchType: 'direct',
+    });
+    const a = finger(1, 600, 700);
+    const b = finger(2, 720, 560);
+    const c = finger(3, 480, 820);
+    // Fires the tap and reports whether it undid (2 fingers) or redid (3 fingers)
+    const tap = (durationMs: number, fingers = [a, b]) => {
+      const before = undoCount + redoCount;
+      now += 500;
+      dispatchTouch('touchstart', fingers, fingers);
+      now += durationMs;
+      dispatchTouch('touchend', [], fingers);
+      return undoCount + redoCount - before === 1;
+    };
+
+    // Durations of the slow taps in the on-device trace: 321, 405, 509 and 632 ms
+    timing = 'short';
+    expect(tap(63)).toBe(true);
+    expect(tap(149)).toBe(true);
+    expect(tap(150)).toBe(false);
+    expect(tap(200)).toBe(false);
+
+    timing = 'medium';
+    expect(tap(200)).toBe(true);
+    expect(tap(299)).toBe(true);
+    expect(tap(321)).toBe(false);
+
+    // Read at lift time: the change applies to the very next tap without re-attaching
+    timing = 'long';
+    expect(tap(321)).toBe(true);
+    expect(tap(405)).toBe(true);
+    expect(tap(449)).toBe(true);
+    expect(tap(450)).toBe(false);
+    expect(tap(509)).toBe(false);
+
+    timing = 'longest';
+    expect(tap(509)).toBe(true);
+    expect(tap(599)).toBe(true);
+    expect(tap(632)).toBe(false);
+    expect(undoCount).toBe(9);
+
+    // Three-finger Redo follows the same window
+    expect(tap(509, [a, b, c])).toBe(true);
+    expect(redoCount).toBe(1);
+    timing = 'short';
+    expect(tap(509, [a, b, c])).toBe(false);
+    expect(redoCount).toBe(1);
+
+    detach();
+    nowSpy.mockRestore();
+    scroller.remove();
+  });
+
+  it('defaults tap timing to Medium and discards unknown stored values', () => {
+    expect(DEFAULT_SETTINGS.tapGestureTiming).toBe('medium');
+    expect(normalizeLoadedSettings(null).tapGestureTiming).toBe('medium');
+    expect(normalizeLoadedSettings({}).tapGestureTiming).toBe('medium');
+    expect(normalizeLoadedSettings({ tapGestureTiming: 'long' }).tapGestureTiming).toBe('long');
+    expect(normalizeLoadedSettings({ tapGestureTiming: 'longest' }).tapGestureTiming).toBe('longest');
+    expect(normalizeLoadedSettings({ tapGestureTiming: 'short' }).tapGestureTiming).toBe('short');
+    expect(normalizeLoadedSettings({ tapGestureTiming: 900 }).tapGestureTiming).toBe('medium');
+    expect(normalizeLoadedSettings({ tapGestureTiming: 'forever' }).tapGestureTiming).toBe('medium');
+  });
+
+  it('reports recent Apple Pencil contact over a longer look-back than the palm cooldown', () => {
+    let now = 5000;
+    const nowSpy = vi.spyOn(performance, 'now').mockImplementation(() => now);
+    const guard = new PalmRejectionGuard(250);
+    expect(guard.hadPenContactWithin(1000)).toBe(false);
+
+    guard.notePenDown();
+    expect(guard.hadPenContactWithin(1000)).toBe(true);
+    guard.notePenUp();
+
+    // 602 ms after pen-up: the 250 ms cooldown has lapsed but handwriting is still under way
+    now += 602;
+    expect(guard.isSuppressedNow()).toBe(false);
+    expect(guard.hadPenContactWithin(1000)).toBe(true);
+
+    now += 400;
+    expect(guard.hadPenContactWithin(1000)).toBe(false);
+    nowSpy.mockRestore();
   });
 
   it('tracks PalmRejectionGuard active/cooldown/reset states cleanly', () => {

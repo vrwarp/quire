@@ -367,7 +367,7 @@ def run_suite_for_browser(browser_name: str, base_url: str, sample_pdf: Path, la
             )
             page.wait_for_timeout(60)
             clean_lined_shot = page.locator('.page-slot[data-page-index="1"]').screenshot(
-                style=".editor-header, .ink-toolbar, .thumb-pill, .audio-bar { visibility: hidden !important; }"
+                style=".editor-header, .ink-toolbar, .audio-bar { visibility: hidden !important; }"
             )
             raw_lines = measure_lined_page_png(clean_lined_shot)
             # Keep exact top lines (1st, 2nd, 3rd) on 'start' and exact bottom lines (3rd, 2nd, 1st) on 'end'
@@ -470,6 +470,21 @@ def run_suite_for_browser(browser_name: str, base_url: str, sample_pdf: Path, la
         page.wait_for_selector("#preset-config-popover", timeout=2000)
         page.click('#preset-config-popover button[data-size-step="4.2"]')
         assert page.locator("#tool-pen").get_attribute("data-width") == "4.2"
+        # The preview curve must really be drawn at the computed thickness. (Preact writes camelCase
+        # SVG props verbatim, which the browser ignores, leaving a 1 px line at every size and zoom.)
+        preview_px = page.evaluate("""() => {
+            const box = document.querySelector('#preset-config-popover .stroke-preview-box');
+            const path = box.querySelector('svg path');
+            return {
+                drawn: parseFloat(getComputedStyle(path).strokeWidth),
+                expected: parseFloat(box.dataset.previewPx),
+                svgW: box.querySelector('svg').getBoundingClientRect().width,
+            };
+        }""")
+        assert abs(preview_px["drawn"] - preview_px["expected"]) < 0.05, (
+            f"Preview curve is not drawn at the computed thickness: {preview_px}"
+        )
+        assert abs(preview_px["svgW"] - 220) < 0.5, f"Preview SVG must render unscaled (220 px wide): {preview_px}"
         page.keyboard.press("Escape")
         page.wait_for_function("() => !document.querySelector('#preset-config-popover')", timeout=2000)
         print("[PASS] Preset configuration popover, live preview, & discrete size steps verified")

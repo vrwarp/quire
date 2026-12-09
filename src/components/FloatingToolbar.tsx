@@ -23,13 +23,15 @@ import type {
 import { resolveStrokeColor } from '../engine/canvasRenderer';
 import { createId } from '../engine/storage';
 import {
-  MAX_TOOL_PRESETS,
   computeLivePreviewMetrics,
+  computeSizeStepDots,
   computeThicknessIndicatorPx,
   convertPresetTool,
   createNewPreset,
+  DEFAULT_PEN_WIDTH_FACTOR,
   getCuratedColorsForTool,
   getSizeStepsForTool,
+  MAX_TOOL_PRESETS,
   reorderPresets,
 } from '../engine/toolPresets';
 
@@ -39,6 +41,8 @@ interface FloatingToolbarProps {
   activePreset: ToolPreset;
   activePagePaperTheme: PaperTheme;
   zoom: number;
+  /** Typical rendered pen thickness as a fraction of preset width (from the note's own ink). */
+  getPenWidthFactor?: () => number;
   closePopoverSignal: number;
   onSelectPreset: (preset: ToolPreset, skipSettingsUpdate?: boolean) => void;
   onSelectUtilityTool: (tool: 'eraser' | 'lasso' | 'text' | 'pan') => void;
@@ -81,6 +85,7 @@ export function FloatingToolbar({
   activePreset,
   activePagePaperTheme,
   zoom,
+  getPenWidthFactor,
   closePopoverSignal,
   onSelectPreset,
   onSelectUtilityTool,
@@ -697,8 +702,16 @@ export function FloatingToolbar({
               popoverPreset.tool === 'highlighter'
                 ? popoverPreset.color
                 : resolveStrokeColor(popoverPreset.color, activePagePaperTheme, 'pen');
-            const preview = computeLivePreviewMetrics(popoverPreset.tool, popoverPreset.width, zoom);
+            const penFactor = getPenWidthFactor?.() ?? DEFAULT_PEN_WIDTH_FACTOR;
+            const preview = computeLivePreviewMetrics(
+              popoverPreset.tool,
+              popoverPreset.width,
+              zoom,
+              40,
+              penFactor
+            );
             const sizeSteps = getSizeStepsForTool(popoverPreset.tool);
+            const stepDots = computeSizeStepDots(popoverPreset.tool, zoom, 26, penFactor);
             const curatedColors = getCuratedColorsForTool(popoverPreset.tool);
             const isCustomColor = !curatedColors.some(
               (c) => c.toLowerCase() === popoverPreset.color.toLowerCase()
@@ -749,13 +762,15 @@ export function FloatingToolbar({
                     class="stroke-preview-svg"
                     aria-hidden="true"
                   >
+                    {/* SVG presentation attributes must be kebab-case: Preact writes camelCase
+                        names verbatim and the browser then ignores them (1 px default stroke). */}
                     <path
                       d="M 22 33 C 68 15, 132 48, 198 25"
                       fill="none"
                       stroke={displayHex}
-                      strokeWidth={preview.displayPx}
-                      strokeLinecap={popoverPreset.tool === 'highlighter' ? 'butt' : 'round'}
-                      strokeOpacity={
+                      stroke-width={preview.displayPx}
+                      stroke-linecap={popoverPreset.tool === 'highlighter' ? 'butt' : 'round'}
+                      stroke-opacity={
                         popoverPreset.tool === 'highlighter'
                           ? activePagePaperTheme === 'dark'
                             ? 0.34
@@ -773,11 +788,18 @@ export function FloatingToolbar({
 
                 {/* Discrete Size Steps (no slider) */}
                 <div class="popover-section">
-                  <div class="popover-section-label">Stroke Size</div>
+                  <div class="popover-section-label popover-section-label-row">
+                    <span>Stroke Size</span>
+                    <span class="popover-section-hint" data-testid="size-dots-scale">
+                      {stepDots.actualSize
+                        ? `actual size at ${Math.round(zoom * 100)}%`
+                        : 'scaled to fit'}
+                    </span>
+                  </div>
                   <div class="size-steps-row" role="group" aria-label="Stroke Size Presets">
-                    {sizeSteps.map((step) => {
+                    {sizeSteps.map((step, stepIdx) => {
                       const active = popoverPreset.width === step;
-                      const dotSize = computeThicknessIndicatorPx(popoverPreset.tool, step) * 2.1;
+                      const dotSize = stepDots.px[stepIdx];
                       return (
                         <button
                           key={step}
@@ -795,11 +817,8 @@ export function FloatingToolbar({
                               class={`size-step-dot ${popoverPreset.tool}`}
                               style={{
                                 background: displayHex,
-                                width:
-                                  popoverPreset.tool === 'highlighter'
-                                    ? '18px'
-                                    : `${Math.min(18, Math.max(3, dotSize))}px`,
-                                height: `${Math.min(18, Math.max(3, dotSize))}px`,
+                                width: popoverPreset.tool === 'highlighter' ? '18px' : `${dotSize}px`,
+                                height: `${dotSize}px`,
                                 opacity: popoverPreset.tool === 'highlighter' ? 0.65 : 1,
                               }}
                             />
