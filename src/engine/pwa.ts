@@ -7,17 +7,67 @@ export interface PwaUpdateController {
   applyUpdate: () => void;
 }
 
+export type PwaUpdateCheckResult = 'update-ready' | 'up-to-date' | 'offline' | 'unsupported';
+
+export interface RegisterPwaOptions {
+  /** Override `import.meta.env.PROD` gate (used in tests). */
+  forceProd?: boolean;
+  /** Interval between periodic background update checks (default: 30 min). */
+  updateIntervalMs?: number;
+  /** Minimum interval between automatic update checks (default: 60 s). */
+  minCheckIntervalMs?: number;
+  /** Optional reload handler override (used in tests). */
+  reload?: () => void;
+}
+
+const DEFAULT_UPDATE_INTERVAL_MS = 30 * 60 * 1000;
+const DEFAULT_MIN_CHECK_INTERVAL_MS = 60 * 1000;
+
+let activeRegistration: ServiceWorkerRegistration | null = null;
+let activeNotifyWaiting: ((waiting: ServiceWorker) => void) | null = null;
+
 /**
  * Registers the Workbox Service Worker with a safe update prompt lifecycle (never forces
- * reload mid-session/mid-recording) and warms Tier-2 offline assets (`pdfium.wasm` +
- * Unicode export font) during browser idle time.
+ * reload mid-session/mid-recording), checks for updates immediately and whenever a
+ * suspended PWA resumes (`visibilitychange`, `pageshow`, `online`, or periodically),
+ * and warms Tier-2 offline assets (`pdfium.wasm` + Unicode export font) during idle time.
  */
 export function registerQuireServiceWorker(
-  onUpdateReady: (controller: PwaUpdateController) => void
-): void {
-  if (typeof navigator === 'undefined' || !('serviceWorker' in navigator) || !import.meta.env.PROD) {
-    return;
+  onUpdateReady: (controller: PwaUpdateController) => void,
+  options: RegisterPwaOptions = {}
+): () => void {
+  const isProd = options.forceProd ?? import.meta.env.PROD;
+  if (typeof navigator === 'undefined' || !('serviceWorker' in navigator) || !isProd) {
+    return () => {};
   }
+
+  const updateIntervalMs = options.updateIntervalMs ?? DEFAULT_UPDATE_INTERVAL_MS;
+  const minCheckIntervalMs = options.minCheckIntervalMs ?? DEFAULT_MIN_CHECK_INTERVAL_MS;
+  const reload = options.reload ?? (() => window.location.reload());
+
+  let disposed = false;
+  let registered: ServiceWorkerRegistration | null = null;
+  let lastNotifiedWorker: ServiceWorker | null = null;
+  let lastAutoCheckAt = 0;
+  let intervalId = 0;
+
+  const notifyWaiting = (waiting: ServiceWorker) => {
+    if (disposed || lastNotifiedWorker === waiting) return;
+    lastNotifiedWorker = waiting;
+    let applied = false;
+    onUpdateReady({
+      applyUpdate: () => {
+        if (applied) return;
+        applied = true;
+        navigator.serviceWorker.addEventListener('controllerchange', () => reload(), {
+          once: true,
+        });
+        waiting.postMessage({ type: 'SKIP_WAITING' });
+      },
+    });
+  };
+
+  activeNotifyWaiting = notifyWaiting;
 
   const warmTier2 = (reg: ServiceWorkerRegistration) => {
     const sw = reg.active ?? navigator.serviceWorker.controller;
@@ -28,49 +78,194 @@ export function registerQuireServiceWorker(
     sw.postMessage({ type: 'WARM_TIER2', urls: [pdfiumUrl, fontUrl] });
   };
 
-  window.addEventListener('load', () => {
+  const trackInstalling = (installing: ServiceWorker) => {
+    const onStateChange = () => {
+      if (installing.state === 'installed' && navigator.serviceWorker.controller) {
+        notifyWaiting(installing);
+      }
+    };
+    if (installing.state === 'installed' && navigator.serviceWorker.controller) {
+      notifyWaiting(installing);
+      return;
+    }
+    installing.addEventListener('statechange', onStateChange);
+  };
+
+  const runAutoUpdateCheck = () => {
+    if (disposed || !activeRegistration) return;
+    if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+    const now = Date.now();
+    if (now - lastAutoCheckAt < minCheckIntervalMs) return;
+    lastAutoCheckAt = now;
+    void activeRegistration
+      .update()
+      .then(() => {
+        if (!disposed && activeRegistration?.waiting) {
+          notifyWaiting(activeRegistration.waiting);
+        }
+      })
+      .catch((err) => {
+        logDiagnostic('warn', 'pwa', 'Service worker update check failed', err);
+      });
+  };
+
+  const onVisibilityChange = () => {
+    if (document.visibilityState === 'visible') {
+      runAutoUpdateCheck();
+    }
+  };
+  const onPageShow = () => runAutoUpdateCheck();
+  const onOnline = () => runAutoUpdateCheck();
+
+  const registerNow = () => {
+    if (disposed) return;
     const swUrl = `${import.meta.env.BASE_URL}sw.js`;
     void navigator.serviceWorker
-      .register(swUrl)
+      .register(swUrl, { updateViaCache: 'none' })
       .then((reg) => {
-        const notifyWaiting = (waiting: ServiceWorker) => {
-          onUpdateReady({
-            applyUpdate: () => {
-              waiting.postMessage({ type: 'SKIP_WAITING' });
-              navigator.serviceWorker.addEventListener(
-                'controllerchange',
-                () => window.location.reload(),
-                { once: true }
-              );
-            },
-          });
-        };
+        if (disposed) return;
+        registered = reg;
+        activeRegistration = reg;
+        lastAutoCheckAt = Date.now();
 
         if (reg.waiting) {
           notifyWaiting(reg.waiting);
         }
+        if (reg.installing) {
+          trackInstalling(reg.installing);
+        }
 
         reg.addEventListener('updatefound', () => {
-          const installing = reg.installing;
-          if (!installing) return;
-          installing.addEventListener('statechange', () => {
-            if (installing.state === 'installed' && navigator.serviceWorker.controller) {
-              notifyWaiting(installing);
-            }
-          });
+          if (disposed) return;
+          if (reg.installing) {
+            trackInstalling(reg.installing);
+          }
         });
+
+        // Explicitly check for a newer SW once registered (handles iPadOS standalone PWA launches)
+        void reg
+          .update()
+          .then(() => {
+            if (!disposed && reg.waiting) {
+              notifyWaiting(reg.waiting);
+            }
+          })
+          .catch((err) => {
+            logDiagnostic('warn', 'pwa', 'Initial service worker update check failed', err);
+          });
+
+        document.addEventListener('visibilitychange', onVisibilityChange);
+        window.addEventListener('pageshow', onPageShow);
+        window.addEventListener('online', onOnline);
+        if (updateIntervalMs > 0) {
+          intervalId = window.setInterval(runAutoUpdateCheck, updateIntervalMs);
+        }
 
         // Schedule Tier-2 offline warm-up during idle time after initial <1.5s paint
         const scheduleIdle =
           typeof requestIdleCallback === 'function'
             ? requestIdleCallback
             : (cb: () => void) => window.setTimeout(cb, 2500);
-        scheduleIdle(() => warmTier2(reg));
+        scheduleIdle(() => {
+          if (!disposed) warmTier2(reg);
+        });
       })
       .catch((err) => {
         logDiagnostic('warn', 'pwa', 'Service worker registration skipped', err);
       });
-  });
+  };
+
+  // Run immediately if the document has already loaded (common when served from SW cache
+  // before Preact's post-paint useEffect executes).
+  if (typeof document !== 'undefined' && document.readyState === 'complete') {
+    registerNow();
+  } else {
+    window.addEventListener('load', registerNow, { once: true });
+  }
+
+  return () => {
+    disposed = true;
+    window.removeEventListener('load', registerNow);
+    document.removeEventListener('visibilitychange', onVisibilityChange);
+    window.removeEventListener('pageshow', onPageShow);
+    window.removeEventListener('online', onOnline);
+    if (intervalId) {
+      window.clearInterval(intervalId);
+      intervalId = 0;
+    }
+    if (activeNotifyWaiting === notifyWaiting) {
+      activeNotifyWaiting = null;
+    }
+    if (registered && activeRegistration === registered) {
+      activeRegistration = null;
+    }
+  };
+}
+
+/**
+ * Manually triggers a Service Worker update check (e.g. from Settings on iPadOS).
+ */
+export async function checkForPwaUpdate(): Promise<PwaUpdateCheckResult> {
+  if (typeof navigator === 'undefined' || !('serviceWorker' in navigator)) {
+    return 'unsupported';
+  }
+  if (navigator.onLine === false) {
+    return 'offline';
+  }
+
+  const reg = activeRegistration ?? (await navigator.serviceWorker.getRegistration()) ?? null;
+  if (!reg) {
+    return 'unsupported';
+  }
+  activeRegistration = reg;
+
+  if (reg.waiting) {
+    activeNotifyWaiting?.(reg.waiting);
+    return 'update-ready';
+  }
+
+  try {
+    await reg.update();
+  } catch (err) {
+    logDiagnostic('warn', 'pwa', 'Manual service worker update check failed', err);
+    return !navigator.onLine ? 'offline' : 'up-to-date';
+  }
+
+  if (reg.waiting) {
+    activeNotifyWaiting?.(reg.waiting);
+    return 'update-ready';
+  }
+
+  const installing = reg.installing;
+  if (installing) {
+    const installed = await new Promise<boolean>((resolve) => {
+      const done = (ok: boolean) => {
+        window.clearTimeout(timer);
+        installing.removeEventListener('statechange', onState);
+        resolve(ok);
+      };
+      const onState = () => {
+        if (installing.state === 'installed') {
+          done(Boolean(navigator.serviceWorker.controller));
+        } else if (installing.state === 'redundant' || installing.state === 'activated') {
+          done(false);
+        }
+      };
+      const timer = window.setTimeout(() => done(false), 15000);
+      if (installing.state === 'installed') {
+        done(Boolean(navigator.serviceWorker.controller));
+        return;
+      }
+      installing.addEventListener('statechange', onState);
+    });
+    if (installed) {
+      activeNotifyWaiting?.(installing);
+      return 'update-ready';
+    }
+  }
+
+  return 'up-to-date';
 }
 
 /**

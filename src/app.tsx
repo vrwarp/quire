@@ -47,6 +47,7 @@ import { WindowLockCoordinator } from './engine/windowLock';
 import { getCachedThumbUrl, loadThumbUrl } from './engine/thumbnails';
 import {
   attachOsFileHandlers,
+  checkForPwaUpdate,
   registerQuireServiceWorker,
   type PwaUpdateController,
 } from './engine/pwa';
@@ -287,7 +288,7 @@ export function App() {
 
   // Register Workbox Service Worker with safe update prompt
   useEffect(() => {
-    registerQuireServiceWorker((controller) => {
+    return registerQuireServiceWorker((controller) => {
       setPwaUpdate(controller);
     });
   }, []);
@@ -987,6 +988,29 @@ export function App() {
     [noteSummaries, recordingNoteId]
   );
 
+  const handleApplyPwaUpdate = useCallback(() => {
+    if (!pwaUpdate) return;
+    if (recordingState !== 'idle') {
+      showToast('Stop audio recording before updating Quire.');
+      return;
+    }
+    flushPendingSaves();
+    pwaUpdate.applyUpdate();
+  }, [pwaUpdate, recordingState, showToast, flushPendingSaves]);
+
+  const handleCheckForUpdates = useCallback(async () => {
+    const result = await checkForPwaUpdate();
+    if (result === 'update-ready') {
+      showToast('A new version of Quire is ready. Tap Update Now.');
+    } else if (result === 'up-to-date') {
+      showToast('Quire is up to date.');
+    } else if (result === 'offline') {
+      showToast('Offline — connect to the internet to check for updates.');
+    } else {
+      showToast('Automatic updates are unavailable in this browser session.');
+    }
+  }, [showToast]);
+
   if (!hydrated) {
     return (
       <div class="app-shell" style={{ alignItems: 'center', justifyContent: 'center' }}>
@@ -1051,15 +1075,10 @@ export function App() {
         {storageHealth?.privateModeWarning && (
           <div
             role="status"
+            class="main-status-banner"
             style={{
-              padding: '7px 14px',
               background: 'rgba(200, 90, 50, 0.14)',
-              borderBottom: '1px solid var(--border-subtle)',
               fontSize: '12px',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              gap: '8px',
             }}
           >
             <span>
@@ -1080,15 +1099,10 @@ export function App() {
         {pwaUpdate && (
           <div
             role="status"
+            class="main-status-banner"
             style={{
-              padding: '7px 14px',
               background: 'var(--surface-2)',
-              borderBottom: '1px solid var(--border-subtle)',
               fontSize: '12.5px',
-              display: 'flex',
-              alignItems: 'center',
-              justifyContent: 'space-between',
-              gap: '8px',
             }}
           >
             <span>A new version of Quire is ready offline.</span>
@@ -1097,14 +1111,7 @@ export function App() {
               type="button"
               class="btn-primary"
               style={{ padding: '4px 10px', fontSize: '12px' }}
-              onClick={() => {
-                if (recordingState !== 'idle') {
-                  showToast('Stop audio recording before updating Quire.');
-                  return;
-                }
-                flushPendingSaves();
-                pwaUpdate.applyUpdate();
-              }}
+              onClick={handleApplyPwaUpdate}
             >
               Update Now
             </button>
@@ -1491,6 +1498,9 @@ export function App() {
         <SettingsModal
           settings={settings}
           storageHealth={storageHealth}
+          pwaUpdateAvailable={Boolean(pwaUpdate)}
+          onCheckForUpdates={handleCheckForUpdates}
+          onApplyPwaUpdate={handleApplyPwaUpdate}
           onUpdateSettings={updateSettings}
           onExportFullBackup={handleExportFullBackup}
           onImportFullBackup={handleImportFile}

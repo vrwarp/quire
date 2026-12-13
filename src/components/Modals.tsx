@@ -11,6 +11,7 @@ import {
   Image as ImageIcon,
   Layers,
   Lock,
+  RefreshCw,
   Share2,
   ShieldCheck,
   Trash2,
@@ -647,6 +648,9 @@ function formatBytes(bytes: number): string {
 export function SettingsModal({
   settings,
   storageHealth,
+  pwaUpdateAvailable,
+  onCheckForUpdates,
+  onApplyPwaUpdate,
   onUpdateSettings,
   onExportFullBackup,
   onImportFullBackup,
@@ -655,6 +659,9 @@ export function SettingsModal({
 }: {
   settings: AppSettings;
   storageHealth: StorageHealth | null;
+  pwaUpdateAvailable: boolean;
+  onCheckForUpdates: () => Promise<void>;
+  onApplyPwaUpdate: () => void;
   onUpdateSettings: (next: AppSettings) => void;
   onExportFullBackup: (preferShare: boolean) => Promise<void>;
   onImportFullBackup: (file: File) => Promise<void>;
@@ -662,6 +669,7 @@ export function SettingsModal({
   onClose: () => void;
 }) {
   const [busy, setBusy] = useState(false);
+  const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [traceBusy, setTraceBusy] = useState(false);
   const [traceStats, setTraceStats] = useState<InputRecorderStats | null>(null);
   const [showDiag, setShowDiag] = useState(false);
@@ -1141,6 +1149,34 @@ export function SettingsModal({
                   Clear Trace
                 </button>
               </div>
+            </div>
+
+            <div style={{ display: 'flex', gap: '6px', alignItems: 'center' }}>
+              {pwaUpdateAvailable ? (
+                <button
+                  id="btn-settings-apply-update"
+                  type="button"
+                  class="btn-primary"
+                  style={{ fontSize: '12px', padding: '5px 10px', flex: 1 }}
+                  onClick={onApplyPwaUpdate}
+                >
+                  <RefreshCw size={13} /> Update Quire Now
+                </button>
+              ) : (
+                <button
+                  id="btn-settings-check-update"
+                  type="button"
+                  class="btn-secondary"
+                  style={{ fontSize: '12px', padding: '5px 10px', flex: 1 }}
+                  disabled={checkingUpdate}
+                  onClick={() => {
+                    setCheckingUpdate(true);
+                    void onCheckForUpdates().finally(() => setCheckingUpdate(false));
+                  }}
+                >
+                  <RefreshCw size={13} /> {checkingUpdate ? 'Checking for Updates…' : 'Check for Updates'}
+                </button>
+              )}
             </div>
 
             <div style={{ display: 'flex', gap: '6px', alignItems: 'center' }}>
