@@ -51,6 +51,9 @@ import {
   attachMultiFingerUndoRedo,
   getScopedFingerTouches,
   hasPinchExceededSlop,
+  hasPinchZoomIntent,
+  pinchZoomSlop,
+  pinchZoomSpan,
   hasStylusTouch,
   isPalmSizedContact,
   isPalmSizedTouch,
@@ -492,8 +495,19 @@ export function NoteEditor({
     const pinch = {
       active: false,
       // Touch pinches start merely "armed" and engage once the fingers travel past the slop,
-      // so a two-finger tap (Undo) neither nudges the zoom nor gets vetoed by the pinch.
+      // so a two-finger tap (Undo) neither nudges the view nor gets vetoed by the pinch.
       engaged: false,
+      // An engaged touch pinch only SCROLLS until the fingers clearly spread or close
+      // (hasPinchZoomIntent); a two-finger scroll must never creep the zoom.
+      zooming: false,
+      // Span change spent proving zoom intent, eased back in by pinchZoomSpan until caught up.
+      zoomDeadZone: 0,
+      zoomCaughtUp: false,
+      // Where the two fingers landed: with startDist, the reference for the zoom-intent test.
+      landMidX: 0,
+      landMidY: 0,
+      maxScrollLeft: 0,
+      maxScrollTop: 0,
       source: 'none' as 'none' | 'touch' | 'gesture' | 'wheel',
       touchId0: -1,
       touchId1: -1,
@@ -527,15 +541,22 @@ export function NoteEditor({
       const trackRect = track.getBoundingClientRect();
       pinch.active = true;
       pinch.engaged = source !== 'touch';
+      pinch.zooming = source !== 'touch';
+      pinch.zoomDeadZone = 0;
+      pinch.zoomCaughtUp = source !== 'touch';
       pinchActiveRef.current = true;
       pinch.source = source;
       pinch.startZoom = zoomRef.current;
       pinch.targetZoom = zoomRef.current;
       pinch.startDist = Math.max(10, startDist);
+      pinch.landMidX = midX;
+      pinch.landMidY = midY;
       pinch.startMidX = midX;
       pinch.startMidY = midY;
       pinch.curMidX = midX;
       pinch.curMidY = midY;
+      pinch.maxScrollLeft = Math.max(0, scroller.scrollWidth - scroller.clientWidth);
+      pinch.maxScrollTop = Math.max(0, scroller.scrollHeight - scroller.clientHeight);
       pinch.baseLeft = trackRect.left;
       pinch.baseTop = trackRect.top;
       pinch.ax = midX - trackRect.left;
@@ -581,9 +602,36 @@ export function NoteEditor({
       governor.wake();
     };
 
+    // Two-finger scroll: the page follows the fingers at the current zoom, held to the
+    // scrollable range so it lands exactly where it was dragged (no sideways slide at Fit Width).
+    const pinchPanOffsets = (curMidX: number, curMidY: number) => {
+      const left = Math.min(
+        pinch.maxScrollLeft,
+        Math.max(0, pinch.startScrollLeft - (curMidX - pinch.startMidX))
+      );
+      const top = Math.min(
+        pinch.maxScrollTop,
+        Math.max(0, pinch.startScrollTop - (curMidY - pinch.startMidY))
+      );
+      return { left, top };
+    };
+
+    const previewPinchPan = (curMidX: number, curMidY: number) => {
+      const track = pagesTrackRef.current;
+      if (!track || !pinch.active) return;
+      const { left, top } = pinchPanOffsets(curMidX, curMidY);
+      const tx = pinch.startScrollLeft - left;
+      const ty = pinch.startScrollTop - top;
+      track.style.transform = `translate3d(${tx}px, ${ty}px, 0)`;
+      pinch.curMidX = curMidX;
+      pinch.curMidY = curMidY;
+      governor.wake();
+    };
+
     const endPinchState = () => {
       pinch.active = false;
       pinch.engaged = false;
+      pinch.zooming = false;
       pinchActiveRef.current = false;
       pinch.source = 'none';
       pinch.touchId0 = -1;
@@ -602,6 +650,14 @@ export function NoteEditor({
         // Two fingers landed and lifted without travelling (a tap): leave zoom, scroll and
         // Fit Width mode exactly as they were.
         endPinchState();
+        return;
+      }
+      if (!pinch.zooming) {
+        // Two-finger scroll: move the view, leave zoom and Fit Width mode alone.
+        const { left, top } = pinchPanOffsets(pinch.curMidX, pinch.curMidY);
+        endPinchState();
+        scroller.scrollLeft = left;
+        scroller.scrollTop = top;
         return;
       }
       const fitZoom = getFitWidthForScroller();
@@ -657,13 +713,45 @@ export function NoteEditor({
         // Re-anchor on the current finger positions so the preview starts from identity
         // instead of jumping by the slop distance.
         pinch.engaged = true;
-        pinch.startDist = Math.max(10, dist);
         pinch.startMidX = midX;
         pinch.startMidY = midY;
         pinch.ax = midX - pinch.baseLeft;
         pinch.ay = midY - pinch.baseTop;
       }
-      previewPinch(pinch.startZoom * (dist / pinch.startDist), midX, midY);
+      if (!pinch.zooming) {
+        if (
+          !hasPinchZoomIntent(pinch.startDist, dist, pinch.landMidX, pinch.landMidY, midX, midY)
+        ) {
+          previewPinchPan(midX, midY);
+          return;
+        }
+        // Zoom starts from identity (pinchZoomSpan eases the slop back in), anchored on the
+        // content now under the fingers: the scroll so far (which may sit clamped at an edge)
+        // becomes the new starting point. `baseLeft/Top` stay put because the track itself has
+        // not moved, only its preview transform.
+        const { left, top } = pinchPanOffsets(midX, midY);
+        pinch.zooming = true;
+        pinch.zoomDeadZone = pinchZoomSlop(pinch.landMidX, pinch.landMidY, midX, midY);
+        pinch.ax = midX - (pinch.baseLeft + pinch.startScrollLeft - left);
+        pinch.ay = midY - (pinch.baseTop + pinch.startScrollTop - top);
+        pinch.startScrollLeft = left;
+        pinch.startScrollTop = top;
+        pinch.startMidX = midX;
+        pinch.startMidY = midY;
+        inputTraceRecorder.recordDecision(
+          ArbitrationDecision.PINCH_ZOOM_BEGAN,
+          0,
+          midX,
+          midY,
+          InputTypeCode.TOUCH
+        );
+      }
+      let zoomSpan = dist;
+      if (!pinch.zoomCaughtUp) {
+        zoomSpan = pinchZoomSpan(pinch.startDist, dist, pinch.zoomDeadZone);
+        pinch.zoomCaughtUp = zoomSpan === dist;
+      }
+      previewPinch(pinch.startZoom * (zoomSpan / pinch.startDist), midX, midY);
     };
 
     const detachTempTouchPinch = () => {
@@ -946,10 +1034,11 @@ export function NoteEditor({
         inputTraceRecorder.recordDecision(ArbitrationDecision.REDO_3F, 0, 0, 0, InputTypeCode.TOUCH);
         performRedo(true);
       },
-      // Every two-finger tap also arms the pinch on the same touchstart, so only a pinch that
-      // has really travelled may veto the tap (an armed one ends as a no-op in commitPinch).
+      // Every two-finger tap also arms the pinch on the same touchstart, and a glancing tap can
+      // nudge it into a scroll, so only a pinch that is really zooming may veto the tap (the
+      // recognizer itself rejects fingers that travelled too far to be a tap).
       shouldSuppress: () =>
-        palmGuardRef.current.isSuppressedNow() || (pinch.active && pinch.engaged),
+        palmGuardRef.current.isSuppressedNow() || (pinch.active && pinch.zooming),
       getMaxTapMs: () => MULTI_FINGER_TAP_MAX_MS[settingsRef.current.tapGestureTiming],
     });
 
