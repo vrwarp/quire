@@ -446,6 +446,20 @@ select:focus-visible {
 
 /* When the sidebar isn't occupying the leading edge, the main column's top bar
    owns the window-controls corner. */
+.main-status-banner {
+  padding: 7px 14px;
+  border-bottom: 1px solid var(--border-subtle);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.sidebar.collapsed ~ .main-column .main-status-banner {
+  padding-left: calc(14px + var(--wc-inset));
+}
+
 .sidebar.collapsed ~ .main-column .library-topbar {
   padding-left: calc(22px + var(--wc-inset));
 }
@@ -1663,6 +1677,9 @@ select:focus-visible {
   }
   /* The sidebar overlays the main column here, so the main top bar always
      touches the leading edge. */
+  .main-column .main-status-banner {
+    padding-left: calc(14px + var(--wc-inset));
+  }
   .main-column .library-topbar {
     padding-left: calc(22px + var(--wc-inset));
   }
