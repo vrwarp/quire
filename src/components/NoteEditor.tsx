@@ -59,6 +59,7 @@ import {
   isPalmSizedTouch,
   unpackPointerSamples,
 } from '../engine/inputRouter';
+import { captureZoomAnchor, zoomAnchorOffset, type ZoomAnchor } from '../engine/zoomAnchor';
 import { inputTraceRecorder } from '../engine/inputRecorder';
 import {
   ArbitrationDecision,
@@ -97,6 +98,8 @@ const EMPTY_HIDDEN_IDS = new Set<string>();
  * between handwritten strokes run to several hundred ms, far past the 250 ms palm cooldown.
  */
 const DOUBLE_TAP_PEN_QUIET_MS = 1000;
+/** Glide for whatever a released zoom gesture could not keep in place (an edge, Fit Width). */
+const ZOOM_SETTLE_MS = 200;
 
 // Last measured pen thickness factor (see `estimatePenWidthFactor`), kept across notes so a
 // blank note previews with the writer's usual pressure instead of the generic default.
@@ -159,7 +162,8 @@ export function NoteEditor({
   const imageInputRef = useRef<HTMLInputElement>(null);
   const hzPillRef = useRef<HTMLSpanElement>(null);
   const hzLatencySpanRef = useRef<HTMLSpanElement>(null);
-  const pendingScrollRestoreRef = useRef<{ left: number; top: number } | null>(null);
+  const pendingScrollRestoreRef = useRef<{ anchor: ZoomAnchor; settle: boolean } | null>(null);
+  const zoomSettleRef = useRef<Animation | null>(null);
   const pinchActiveRef = useRef(false);
 
   const workerRef = useRef<Worker | null>(null);
@@ -194,6 +198,55 @@ export function NoteEditor({
   zoomRef.current = zoom;
   const fitWidthModeRef = useRef(fitWidthMode);
   fitWidthModeRef.current = fitWidthMode;
+
+  const cancelZoomSettle = useCallback(() => {
+    zoomSettleRef.current?.cancel();
+    zoomSettleRef.current = null;
+  }, []);
+
+  /** The spot on a page currently displayed under a viewport point (see engine/zoomAnchor). */
+  const captureViewAnchor = useCallback((clientX: number, clientY: number) => {
+    const track = pagesTrackRef.current;
+    if (!track) return null;
+    const rects = Array.from(track.children, (el) => el.getBoundingClientRect());
+    return captureZoomAnchor(rects, clientX, clientY);
+  }, []);
+
+  /**
+   * Scrolls the anchored spot back under its viewport point once the new zoom is laid out.
+   * With `settle`, whatever the scroll range cannot absorb (the top edge, or Fit Width, which
+   * has a single horizontal position) glides into place instead of snapping.
+   */
+  const applyZoomAnchor = useCallback(
+    (anchor: ZoomAnchor, settle: boolean) => {
+      const scroller = scrollerRef.current;
+      const track = pagesTrackRef.current;
+      const slot = track?.children[anchor.pageIndex];
+      if (!scroller || !track || !slot) return;
+      cancelZoomSettle();
+      const offset = zoomAnchorOffset(anchor, slot.getBoundingClientRect());
+      scroller.scrollLeft += offset.dx;
+      scroller.scrollTop += offset.dy;
+      if (!settle || typeof track.animate !== 'function') return;
+      if (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches) return;
+      const rest = zoomAnchorOffset(anchor, slot.getBoundingClientRect());
+      if (Math.hypot(rest.dx, rest.dy) < 1) return;
+      const anim = track.animate(
+        [
+          { transform: `translate3d(${-rest.dx}px, ${-rest.dy}px, 0)` },
+          { transform: 'translate3d(0, 0, 0)' },
+        ],
+        { duration: ZOOM_SETTLE_MS, easing: 'cubic-bezier(0.25, 0.46, 0.45, 0.94)' }
+      );
+      zoomSettleRef.current = anim;
+      const release = () => {
+        if (zoomSettleRef.current === anim) zoomSettleRef.current = null;
+      };
+      anim.onfinish = release;
+      anim.oncancel = release;
+    },
+    [cancelZoomSettle]
+  );
   const activePageIndexRef = useRef(activePageIndex);
   activePageIndexRef.current = activePageIndex;
   const settingsRef = useRef(settings);
@@ -538,6 +591,9 @@ export function NoteEditor({
       const track = pagesTrackRef.current;
       if (!track) return;
       window.clearTimeout(pinch.wheelTimer);
+      // A glide still running from the previous zoom would skew the rect and outrank the
+      // preview transform.
+      cancelZoomSettle();
       const trackRect = track.getBoundingClientRect();
       pinch.active = true;
       pinch.engaged = source !== 'touch';
@@ -663,28 +719,21 @@ export function NoteEditor({
       const fitZoom = getFitWidthForScroller();
       const snappedToFit = Math.abs(pinch.targetZoom - fitZoom) / fitZoom <= 0.06;
       const nextZoom = snappedToFit ? fitZoom : pinch.targetZoom;
-      const ratio = nextZoom / pinch.startZoom;
-      const nextLeft = snappedToFit
-        ? 0
-        : Math.max(
-            0,
-            pinch.startScrollLeft + pinch.ax * (ratio - 1) - (pinch.curMidX - pinch.startMidX)
-          );
-      const nextTop = Math.max(
-        0,
-        pinch.startScrollTop + pinch.ay * (ratio - 1) - (pinch.curMidY - pinch.startMidY)
-      );
       const changed = Math.abs(nextZoom - pinch.startZoom) > 0.004;
+      // Taken while the preview transform is still applied: the spot shown under the fingers.
+      // The preview scales the whole track, gaps and padding included, but the real layout
+      // only scales the pages, so the view is re-anchored on that spot rather than on a scaled
+      // scroll offset (which made the page jump when the fingers lifted).
+      const anchor = captureViewAnchor(pinch.curMidX, pinch.curMidY);
 
       endPinchState();
       setFitWidthMode(snappedToFit);
 
       if (changed) {
-        pendingScrollRestoreRef.current = { left: nextLeft, top: nextTop };
+        pendingScrollRestoreRef.current = anchor ? { anchor, settle: true } : null;
         setZoom(nextZoom);
-      } else {
-        scroller.scrollLeft = nextLeft;
-        scroller.scrollTop = nextTop;
+      } else if (anchor) {
+        applyZoomAnchor(anchor, true);
       }
     };
 
@@ -893,22 +942,16 @@ export function NoteEditor({
 
       if (now - lastTapAt <= 280 && Math.hypot(t.clientX - lastTapX, t.clientY - lastTapY) <= 32) {
         lastTapAt = 0;
-        const track = pagesTrackRef.current;
-        if (!track) return;
-        const trackRect = track.getBoundingClientRect();
-        const ax = t.clientX - trackRect.left;
-        const ay = t.clientY - trackRect.top;
+        cancelZoomSettle();
+        const anchor = captureViewAnchor(t.clientX, t.clientY);
+        if (!anchor) return;
         const curZoom = zoomRef.current;
         const fitZoom = getFitWidthForScroller();
         const isNearFit = fitWidthModeRef.current || Math.abs(curZoom - fitZoom) / fitZoom < 0.08;
         const nextZoom = isNearFit ? clampZoom(fitZoom * 2) : fitZoom;
-        const ratio = nextZoom / curZoom;
-        const nextLeft = isNearFit
-          ? Math.max(0, scroller.scrollLeft + ax * (ratio - 1))
-          : 0;
-        const nextTop = Math.max(0, scroller.scrollTop + ay * (ratio - 1));
         setFitWidthMode(!isNearFit);
-        pendingScrollRestoreRef.current = { left: nextLeft, top: nextTop };
+        // Keep the tapped spot under the finger as far as the new layout allows
+        pendingScrollRestoreRef.current = { anchor, settle: false };
         setZoom(nextZoom);
         inputTraceRecorder.recordDecision(
           ArbitrationDecision.DOUBLE_TAP_ZOOM,
@@ -1132,11 +1175,12 @@ export function NoteEditor({
   // Restore scroll anchor synchronously after a pinch-to-zoom or double-tap zoom commit updates page layout
   useLayoutEffect(() => {
     const restore = pendingScrollRestoreRef.current;
-    if (!restore || !scrollerRef.current) return;
+    if (!restore) return;
     pendingScrollRestoreRef.current = null;
-    scrollerRef.current.scrollLeft = restore.left;
-    scrollerRef.current.scrollTop = restore.top;
-  }, [zoom]);
+    applyZoomAnchor(restore.anchor, restore.settle);
+  }, [zoom, applyZoomAnchor]);
+
+  useEffect(() => cancelZoomSettle, [cancelZoomSettle]);
 
   const toggleFitWidth = useCallback(() => {
     setFitWidthMode((prev) => {
@@ -1426,6 +1470,8 @@ export function NoteEditor({
      ============================================================================ */
   const handlePointerDown = (e: PointerEvent, page: PageDescriptor, pageEl: HTMLDivElement) => {
     governorRef.current?.wake();
+    // Page rects are measured below; a zoom glide still in flight would offset them.
+    cancelZoomSettle();
 
     if (pinchActiveRef.current) {
       inputTraceRecorder.recordDecision(
