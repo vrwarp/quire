@@ -145,8 +145,9 @@ export function isPalmSizedTouch(t: Touch): boolean {
 
 /**
  * Span change or centroid travel (CSS px) two fingers must exceed before the contact is treated
- * as a pinch/pan. Below it the pair is only "armed": nothing is zoomed, and a two-finger tap
- * (Undo) stays recognizable.
+ * as a two-finger drag. Below it the pair is only "armed": nothing moves, and a two-finger tap
+ * (Undo) stays recognizable. Past it the page scrolls with the fingers; whether it also zooms
+ * is decided separately by `hasPinchZoomIntent`.
  */
 export const PINCH_ENGAGE_SLOP_PX = 8;
 
@@ -162,6 +163,59 @@ export function hasPinchExceededSlop(
     Math.abs(dist - startDist) >= PINCH_ENGAGE_SLOP_PX ||
     Math.hypot(midX - startMidX, midY - startMidY) >= PINCH_ENGAGE_SLOP_PX
   );
+}
+
+/**
+ * A two-finger drag is a scroll until the fingers clearly spread or close: zooming starts only
+ * once the span has changed by `PINCH_ZOOM_SLOP_PX`, and by at least `PINCH_ZOOM_PAN_RATIO` of
+ * the distance the pair has travelled together (capped at `PINCH_ZOOM_SLOP_MAX_PX` so a pinch
+ * can still follow a long scroll). Calibrated from on-device traces: two-finger scrolls drifted
+ * the span by 8–35 px over 165–360 px of travel, a glancing two-finger tap by 19–21 px, the
+ * smallest deliberate pinch by 45 px over 9 px of travel, and a pinch with one finger planted
+ * changes the span at twice the travel.
+ */
+export const PINCH_ZOOM_SLOP_PX = 30;
+export const PINCH_ZOOM_SLOP_MAX_PX = 64;
+export const PINCH_ZOOM_PAN_RATIO = 1;
+
+/** Span change needed to start zooming after the pair has travelled this far from landing. */
+export function pinchZoomSlop(
+  landMidX: number,
+  landMidY: number,
+  midX: number,
+  midY: number
+): number {
+  const travel = Math.hypot(midX - landMidX, midY - landMidY);
+  return Math.min(
+    PINCH_ZOOM_SLOP_MAX_PX,
+    Math.max(PINCH_ZOOM_SLOP_PX, travel * PINCH_ZOOM_PAN_RATIO)
+  );
+}
+
+/** All positions are measured from where the two fingers LANDED, not from the pan anchor. */
+export function hasPinchZoomIntent(
+  landDist: number,
+  dist: number,
+  landMidX: number,
+  landMidY: number,
+  midX: number,
+  midY: number
+): boolean {
+  return Math.abs(dist - landDist) >= pinchZoomSlop(landMidX, landMidY, midX, midY);
+}
+
+/**
+ * Span the zoom acts on once a pinch has started zooming. `deadZone` is the span change that
+ * was spent proving intent (`pinchZoomSlop` at that moment). Rather than jump by it, or lose it
+ * for good (a small pinch would barely zoom), the zoom starts from identity and catches up at
+ * twice the finger rate until the fingers are `2 * deadZone` from where they landed; from
+ * there it is the true span.
+ */
+export function pinchZoomSpan(landDist: number, dist: number, deadZone: number): number {
+  const delta = dist - landDist;
+  const travelled = Math.abs(delta);
+  if (travelled >= deadZone * 2) return dist;
+  return landDist + Math.sign(delta) * Math.max(0, travelled - deadZone) * 2;
 }
 
 function hasPalmSizedTouch(touches: ArrayLike<Touch>): boolean {
@@ -317,6 +371,17 @@ export const MULTI_FINGER_TAP_MAX_MS: Record<TapGestureTiming, number> = {
   longest: 600,
 };
 
+/** Farthest (CSS px) any finger of a 2/3-finger tap may stray from where it landed. */
+export const MULTI_FINGER_TAP_MOVE_PX = 14;
+
+/**
+ * A quick tap often glances: on-device traces show one finger skidding 20–25 px during taps
+ * lasting 37–122 ms. Nothing that brief is a scroll or a pinch (the fastest real gestures cover
+ * 60+ px in that time), so taps this short get a wider movement allowance.
+ */
+export const MULTI_FINGER_QUICK_TAP_MS = 150;
+export const MULTI_FINGER_QUICK_TAP_MOVE_PX = 30;
+
 /**
  * Multi-finger tap recognizer for 2-finger Undo and 3-finger Redo (CUJ 2),
  * scoped to `target` (excluding UI chrome touches) and guarded against Apple Pencil
@@ -324,7 +389,8 @@ export const MULTI_FINGER_TAP_MAX_MS: Record<TapGestureTiming, number> = {
  *
  * `shouldSuppress` is sampled on every touch event of the sequence. A two-finger tap and a
  * pinch begin with the very same touchstart, so it must NOT report a pinch that is merely
- * armed (two fingers resting): only one that has actually moved may veto the tap.
+ * armed (two fingers resting) or only scrolling: finger travel is judged here, so only a pinch
+ * that has started to zoom may veto the tap.
  *
  * `getMaxTapMs` is read when the last finger lifts, so a settings change applies to the next
  * tap without re-attaching. It defaults to the medium window.
@@ -340,13 +406,13 @@ export function attachMultiFingerUndoRedo(
 ): () => void {
   let maxTouches = 0;
   let startAt = 0;
-  let movedTooFar = false;
+  let maxMove = 0;
   let invalidated = false;
   const startPositions = new Map<number, { x: number; y: number }>();
 
   const resetState = () => {
     maxTouches = 0;
-    movedTooFar = false;
+    maxMove = 0;
     invalidated = false;
     startPositions.clear();
   };
@@ -364,15 +430,9 @@ export function attachMultiFingerUndoRedo(
     }
     if (scoped.length === 0) return;
 
-    if (maxTouches === 0 && scoped.length === 1) {
+    if (maxTouches === 0) {
       startAt = performance.now();
-      movedTooFar = false;
-      invalidated = false;
-      maxTouches = 1;
-      startPositions.clear();
-    } else if (maxTouches === 0) {
-      startAt = performance.now();
-      movedTooFar = false;
+      maxMove = 0;
       invalidated = false;
       startPositions.clear();
     }
@@ -400,9 +460,7 @@ export function attachMultiFingerUndoRedo(
       const t = e.changedTouches[i];
       const origin = startPositions.get(t.identifier);
       if (!origin) continue;
-      if (Math.hypot(t.clientX - origin.x, t.clientY - origin.y) > 14) {
-        movedTooFar = true;
-      }
+      maxMove = Math.max(maxMove, Math.hypot(t.clientX - origin.x, t.clientY - origin.y));
       if (isPalmSizedTouch(t)) {
         invalidated = true;
       }
@@ -417,7 +475,10 @@ export function attachMultiFingerUndoRedo(
     if (remaining.length !== 0) return;
     const elapsed = performance.now() - startAt;
     const maxTapMs = handlers.getMaxTapMs?.() ?? MULTI_FINGER_TAP_MAX_MS.medium;
-    if (!invalidated && !movedTooFar && elapsed < maxTapMs && !handlers.shouldSuppress?.()) {
+    const stayedPut =
+      maxMove <= MULTI_FINGER_TAP_MOVE_PX ||
+      (elapsed <= MULTI_FINGER_QUICK_TAP_MS && maxMove <= MULTI_FINGER_QUICK_TAP_MOVE_PX);
+    if (!invalidated && stayedPut && elapsed < maxTapMs && !handlers.shouldSuppress?.()) {
       if (maxTouches === 2) handlers.onUndo();
       else if (maxTouches === 3) handlers.onRedo();
     }

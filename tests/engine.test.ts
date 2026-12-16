@@ -12,18 +12,26 @@ import {
   strokeInLasso,
 } from '../src/engine/inkMath';
 import {
+  MULTI_FINGER_QUICK_TAP_MOVE_PX,
+  MULTI_FINGER_QUICK_TAP_MS,
   MULTI_FINGER_TAP_MAX_MS,
+  MULTI_FINGER_TAP_MOVE_PX,
   PALM_CONTACT_MIN_PX,
   PINCH_ENGAGE_SLOP_PX,
+  PINCH_ZOOM_SLOP_MAX_PX,
+  PINCH_ZOOM_SLOP_PX,
   PalmRejectionGuard,
   attachMultiFingerUndoRedo,
   filterCoalescedReplayPoints,
   getScopedFingerTouches,
   hasPinchExceededSlop,
+  hasPinchZoomIntent,
   hasStylusTouch,
   isPalmSizedContact,
   isPalmSizedTouch,
   unpackPointerSamples,
+  pinchZoomSlop,
+  pinchZoomSpan,
 } from '../src/engine/inputRouter';
 import {
   ArbitrationDecision,
@@ -1024,15 +1032,15 @@ describe('V1.0 Production Storage, Spatial Index, Scroll Math & Unicode PDF Expo
     const nowSpy = vi.spyOn(performance, 'now').mockImplementation(() => now);
 
     // Mirrors NoteEditor: the pinch arms on the same touchstart as the tap and may only veto
-    // the tap once engaged (fingers travelled past the slop).
-    const pinch = { active: false, engaged: false };
+    // the tap once it is zooming (fingers clearly spread or closed).
+    const pinch = { active: false, zooming: false };
     let undoCount = 0;
     let redoCount = 0;
     const armPinch = (e: Event) => {
       const touches = (e as TouchEvent).touches;
       if (touches.length === 2) {
         pinch.active = true;
-        pinch.engaged = false;
+        pinch.zooming = false;
       }
     };
     scroller.addEventListener('touchstart', armPinch);
@@ -1043,7 +1051,7 @@ describe('V1.0 Production Storage, Spatial Index, Scroll Math & Unicode PDF Expo
       onRedo: () => {
         redoCount += 1;
       },
-      shouldSuppress: () => pinch.active && pinch.engaged,
+      shouldSuppress: () => pinch.active && pinch.zooming,
     });
 
     const dispatchTouch = (type: string, touches: unknown[], changedTouches: unknown[]) => {
@@ -1063,7 +1071,7 @@ describe('V1.0 Production Storage, Spatial Index, Scroll Math & Unicode PDF Expo
     });
     const endAll = () => {
       pinch.active = false;
-      pinch.engaged = false;
+      pinch.zooming = false;
     };
 
     // 1. Fingers land 16 ms apart and lift together 47 ms later (trace line 111364)
@@ -1112,7 +1120,7 @@ describe('V1.0 Production Storage, Spatial Index, Scroll Math & Unicode PDF Expo
     now += 200;
     dispatchTouch('touchstart', [a, b], [a, b]);
     now += 40;
-    pinch.engaged = true;
+    pinch.zooming = true;
     dispatchTouch('touchmove', [a, b], [a, b]);
     now += 40;
     dispatchTouch('touchend', [b], [a]);
@@ -1121,12 +1129,12 @@ describe('V1.0 Production Storage, Spatial Index, Scroll Math & Unicode PDF Expo
     dispatchTouch('touchend', [], [b]);
     expect(undoCount).toBe(2);
 
-    //    ...also when it engages on the last move, so only the first touchend can observe it
+    //    ...also when it starts zooming on the last move, so only the first touchend sees it
     now += 200;
     dispatchTouch('touchstart', [a, b], [a, b]);
     now += 40;
     dispatchTouch('touchmove', [a, b], [a, b]);
-    pinch.engaged = true;
+    pinch.zooming = true;
     now += 40;
     dispatchTouch('touchend', [b], [a]);
     endAll();
@@ -1166,6 +1174,197 @@ describe('V1.0 Production Storage, Spatial Index, Scroll Math & Unicode PDF Expo
 
     detach();
     scroller.removeEventListener('touchstart', armPinch);
+    nowSpy.mockRestore();
+    scroller.remove();
+  });
+
+  it('scrolls with two fingers without zooming until they clearly spread or close', () => {
+    // [span change, centroid dx, centroid dy] samples from on-device two-finger gestures, each
+    // measured from where the fingers landed.
+    type Sample = [number, number, number];
+    const intent = ([spanDelta, dx, dy]: Sample, landDist: number) =>
+      hasPinchZoomIntent(landDist, landDist + spanDelta, 600, 700, 600 + dx, 700 + dy);
+
+    // Four two-finger scrolls that used to creep the zoom 200% -> 243%
+    const scrolls: Array<{ landDist: number; samples: Sample[] }> = [
+      {
+        landDist: 205,
+        samples: [
+          [22.5, 28.3, -3.3],
+          [24.1, 34.7, -3.3],
+          [16.1, 66.3, -6.0],
+          [19.1, 103.3, -14.3],
+          [14.0, 174.3, -28.0],
+          [15.7, 202.0, -32.3],
+        ],
+      },
+      {
+        landDist: 216,
+        samples: [
+          [-11.0, -5.3, 1.7],
+          [-6.0, -70.7, 64.0],
+          [-5.9, -161.7, 148.0],
+          [1.6, -229.0, 279.3],
+        ],
+      },
+      {
+        landDist: 195,
+        samples: [
+          [8.5, -4.7, -23.0],
+          [20.5, -1.0, -65.7],
+          [32.0, -0.3, -140.3],
+          [35.2, -2.0, -194.3],
+          [27.6, -3.3, -225.7],
+        ],
+      },
+      {
+        landDist: 204,
+        samples: [
+          [-8.0, -3.7, -34.0],
+          [10.2, 11.0, -104.3],
+          [12.6, 31.3, -151.0],
+          [9.6, 44.0, -159.0],
+        ],
+      },
+    ];
+    for (const { landDist, samples } of scrolls) {
+      for (const sample of samples) {
+        expect(intent(sample, landDist)).toBe(false);
+      }
+    }
+    // A glancing two-finger tap: one finger skids 20 px
+    expect(intent([18.9, -10.0, 2.0], 199)).toBe(false);
+
+    // Deliberate pinches. One finger planted while the other moves: span changes at twice the
+    // centroid travel and takes over once past the slop.
+    expect(intent([23.0, -11.5, -2.0], 741)).toBe(false);
+    expect(intent([35.7, -18.0, -3.7], 741)).toBe(true);
+    expect(intent([56.5, -28.3, -2.0], 741)).toBe(true);
+    // The smallest deliberate zoom in the trace: +45 px with the hand barely moving
+    expect(intent([27.2, -10.7, 10.7], 281)).toBe(false);
+    expect(intent([39.4, -8.3, 5.0], 281)).toBe(true);
+    // A two-handed spread
+    expect(intent([164.4, -2.3, 13.0], 774)).toBe(true);
+    expect(intent([-PINCH_ZOOM_SLOP_PX, 0, 0], 600)).toBe(true);
+    expect(intent([-(PINCH_ZOOM_SLOP_PX - 1), 0, 0], 600)).toBe(false);
+
+    // After a long scroll a pinch can still take over, at a higher (capped) threshold
+    expect(intent([PINCH_ZOOM_SLOP_MAX_PX - 1, 0, 400], 205)).toBe(false);
+    expect(intent([PINCH_ZOOM_SLOP_MAX_PX, 0, 400], 205)).toBe(true);
+    expect(intent([-PINCH_ZOOM_SLOP_MAX_PX, 300, 1200], 205)).toBe(true);
+  });
+
+  it('eases the zoom in after the slop instead of jumping or losing the travel', () => {
+    const land = 280;
+    const dead = PINCH_ZOOM_SLOP_PX;
+    // Identity at the moment zooming starts: nothing jumps by the slop
+    expect(pinchZoomSpan(land, land + dead, dead)).toBe(land);
+    expect(pinchZoomSpan(land, land - dead, dead)).toBe(land);
+    // Catches up at twice the finger rate...
+    expect(pinchZoomSpan(land, land + dead + 10, dead)).toBe(land + 20);
+    expect(pinchZoomSpan(land, land - dead - 10, dead)).toBe(land - 20);
+    // ...and is the true span from twice the slop on, so a full pinch loses nothing
+    expect(pinchZoomSpan(land, land + dead * 2, dead)).toBe(land + dead * 2);
+    expect(pinchZoomSpan(land, land + 300, dead)).toBe(land + 300);
+    expect(pinchZoomSpan(land, land - 200, dead)).toBe(land - 200);
+    // Easing back toward where the fingers landed returns to the starting zoom and holds it
+    expect(pinchZoomSpan(land, land + dead - 5, dead)).toBe(land);
+    expect(pinchZoomSpan(land, land, dead)).toBe(land);
+    // Monotonic and continuous across the whole range
+    let prev = pinchZoomSpan(land, land - 120, dead);
+    for (let d = land - 119; d <= land + 120; d++) {
+      const span = pinchZoomSpan(land, d, dead);
+      expect(span).toBeGreaterThanOrEqual(prev);
+      expect(span - prev).toBeLessThanOrEqual(2);
+      prev = span;
+    }
+    // The smallest deliberate pinch in the trace (+44.5 px on a 281 px span, hand travelling
+    // 9 px) still zooms 10%; the dead zone is the threshold, not the sample that crossed it
+    expect(pinchZoomSlop(600, 700, 600 - 8.3, 700 + 5.0)).toBe(dead);
+    expect(pinchZoomSpan(281, 281 + 44.5, dead) / 281).toBeCloseTo(1.103, 2);
+    // Threshold grows with the distance scrolled, up to the cap
+    expect(pinchZoomSlop(600, 700, 600, 700 + 45)).toBe(45);
+    expect(pinchZoomSlop(600, 700, 600 + 300, 700 + 400)).toBe(PINCH_ZOOM_SLOP_MAX_PX);
+  });
+
+  it('accepts a quick glancing two-finger tap but not a slow slide or a zooming pinch', () => {
+    const scroller = document.createElement('div');
+    const page = document.createElement('div');
+    scroller.append(page);
+    document.body.append(scroller);
+
+    let now = 1000;
+    const nowSpy = vi.spyOn(performance, 'now').mockImplementation(() => now);
+    let zooming = false;
+    let undoCount = 0;
+    const detach = attachMultiFingerUndoRedo(scroller, {
+      onUndo: () => {
+        undoCount += 1;
+      },
+      onRedo: () => {},
+      shouldSuppress: () => zooming,
+    });
+    const dispatchTouch = (type: string, touches: unknown[], changedTouches: unknown[]) => {
+      const ev = new Event(type, { bubbles: true }) as unknown as TouchEvent;
+      Object.defineProperty(ev, 'touches', { value: touches });
+      Object.defineProperty(ev, 'changedTouches', { value: changedTouches });
+      page.dispatchEvent(ev);
+    };
+    const finger = (identifier: number, clientX: number, clientY: number) => ({
+      identifier,
+      target: page,
+      clientX,
+      clientY,
+      radiusX: 31.285,
+      radiusY: 31.285,
+      touchType: 'direct',
+    });
+    // One finger stays put, the other slides `slidePx` over `durationMs`; reports whether it undid
+    const slideTap = (slidePx: number, durationMs: number, steps = 4) => {
+      const before = undoCount;
+      now += 500;
+      const still = finger(1, 824, 392);
+      let moving = finger(2, 660, 504.67);
+      dispatchTouch('touchstart', [still, moving], [still, moving]);
+      for (let i = 1; i <= steps; i++) {
+        now += durationMs / steps;
+        moving = finger(2, 660 - (slidePx * i) / steps, 504.67);
+        dispatchTouch('touchmove', [still, moving], [moving]);
+      }
+      dispatchTouch('touchend', [], [still, moving]);
+      return undoCount - before === 1;
+    };
+
+    // On-device misses: a 37 ms tap whose second finger skidded 20.4 px, and a 122 ms one (22 px)
+    expect(slideTap(20.4, 37)).toBe(true);
+    expect(slideTap(22, 122)).toBe(true);
+    expect(slideTap(MULTI_FINGER_QUICK_TAP_MOVE_PX, MULTI_FINGER_QUICK_TAP_MS)).toBe(true);
+    // Farther than a skid, or the same skid at scrolling pace, is a gesture
+    expect(slideTap(MULTI_FINGER_QUICK_TAP_MOVE_PX + 1, 37)).toBe(false);
+    expect(slideTap(68, 97)).toBe(false);
+    expect(slideTap(20.4, MULTI_FINGER_QUICK_TAP_MS + 1)).toBe(false);
+    expect(slideTap(20.4, 280)).toBe(false);
+    // The ordinary allowance still applies to slower taps
+    expect(slideTap(MULTI_FINGER_TAP_MOVE_PX, 280)).toBe(true);
+    expect(slideTap(MULTI_FINGER_TAP_MOVE_PX + 1, 280)).toBe(false);
+    // A finger that strays and comes back has still moved
+    now += 500;
+    const still = finger(1, 824, 392);
+    const home = finger(2, 660, 504.67);
+    dispatchTouch('touchstart', [still, home], [still, home]);
+    now += 100;
+    dispatchTouch('touchmove', [still, finger(2, 620, 504.67)], [finger(2, 620, 504.67)]);
+    now += 100;
+    dispatchTouch('touchend', [], [still, home]);
+    expect(undoCount).toBe(4);
+
+    // A pinch that has started zooming vetoes even a brief contact
+    zooming = true;
+    expect(slideTap(20.4, 37)).toBe(false);
+    zooming = false;
+    expect(slideTap(0, 60)).toBe(true);
+
+    detach();
     nowSpy.mockRestore();
     scroller.remove();
   });

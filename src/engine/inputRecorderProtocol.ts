@@ -100,6 +100,8 @@ export const ArbitrationDecision = {
   THUMB_ERASER_DOWN: 16,
   THUMB_ERASER_UP: 17,
   THUMB_ERASER_CANCEL: 18,
+  /** A two-finger drag (already `PINCH_STARTED`, scrolling) crossed the slop and began zooming. */
+  PINCH_ZOOM_BEGAN: 19,
 } as const;
 
 export type ArbitrationDecisionCode =
@@ -125,6 +127,7 @@ export const DECISION_NAMES: Record<number, string> = {
   [ArbitrationDecision.THUMB_ERASER_DOWN]: 'thumb-eraser-down',
   [ArbitrationDecision.THUMB_ERASER_UP]: 'thumb-eraser-up',
   [ArbitrationDecision.THUMB_ERASER_CANCEL]: 'thumb-eraser-cancel',
+  [ArbitrationDecision.PINCH_ZOOM_BEGAN]: 'pinch-zoom-began',
 };
 
 export interface InputRecorderStats {
