@@ -52,6 +52,9 @@ import {
   type PwaUpdateController,
 } from './engine/pwa';
 import { logDiagnostic } from './engine/diagnostics';
+import { DRIVE_BACKUP_ENABLED, MOVED_TO_URL } from './engine/driveApi';
+import { recordTombstone } from './engine/driveBackup';
+import { getDriveSync, type DriveSyncState } from './engine/driveSync';
 import { LibrarySidebar, type LibraryFilter } from './components/LibrarySidebar';
 import { NoteEditor } from './components/NoteEditor';
 import {
@@ -124,6 +127,15 @@ export function App() {
 
   // Optional Chromium local backup folder handle (in-memory for current session)
   const localBackupDirRef = useRef<FileSystemDirectoryHandle | null>(null);
+
+  // Google Drive backup (Firebase-hosted build only)
+  const [driveState, setDriveState] = useState<DriveSyncState | null>(null);
+  const hydratedRef = useRef(false);
+  hydratedRef.current = hydrated;
+  const pausedByOtherTabRef = useRef(false);
+  pausedByOtherTabRef.current = pausedByOtherTab;
+  const recordingSessionIdRef = useRef<string | null>(null);
+  recordingSessionIdRef.current = recordingSessionId;
 
   const pdfInputRef = useRef<HTMLInputElement>(null);
   const toastTimerRef = useRef<number>(0);
@@ -931,6 +943,148 @@ export function App() {
     }
   };
 
+  // Google Drive backup: attach the sync controller, finish an OAuth round trip, and flush
+  // pending uploads when the page is hidden or the network returns.
+  useEffect(() => {
+    if (!DRIVE_BACKUP_ENABLED || !hydrated) return;
+    const sync = getDriveSync();
+    const setDriveSettings = (patch: Partial<AppSettings['backup']['drive']>, lastBackupAt?: number) => {
+      const current = settingsRef.current;
+      updateSettings({
+        ...current,
+        backup: {
+          ...current.backup,
+          ...(lastBackupAt ? { lastBackupAt } : {}),
+          drive: { ...current.backup.drive, ...patch },
+        },
+      });
+    };
+    sync.attach({
+      isAutoBackupEnabled: () => settingsRef.current.backup.drive.autoBackup,
+      canRun: () => hydratedRef.current && !pausedByOtherTabRef.current,
+      getSkipBlobKeys: () =>
+        new Set(recordingSessionIdRef.current ? [`audio_${recordingSessionIdRef.current}`] : []),
+      flushPendingSaves,
+      onBackupFinished: (_result, at) => setDriveSettings({ lastBackupAt: at }, at),
+      onAccountEmail: (email) => setDriveSettings({ accountEmail: email }),
+    });
+    setDriveState(sync.getState());
+    const unsubscribe = sync.subscribe(setDriveState);
+
+    // Returning from Google's consent screen: /?drive=connected or /?drive=error&reason=…
+    const url = new URL(window.location.href);
+    const outcome = url.searchParams.get('drive');
+    const reason = url.searchParams.get('reason');
+    if (outcome) {
+      url.searchParams.delete('drive');
+      url.searchParams.delete('reason');
+      window.history.replaceState(window.history.state, '', `${url.pathname}${url.search}${url.hash}`);
+    }
+    if (outcome === 'connected') {
+      showToast('Google Drive connected. Backing up your library…', 4200);
+      void sync.completeConnect();
+    } else {
+      if (outcome === 'error') {
+        showToast(
+          reason === 'access_denied'
+            ? 'Google Drive was not connected (access was declined).'
+            : `Could not connect Google Drive (${reason ?? 'unknown error'}). Please try again.`,
+          5200
+        );
+      }
+      void sync.refreshConnection().then(() => sync.notifyLocalChange());
+    }
+
+    const onVisibility = () => {
+      if (document.visibilityState === 'hidden') sync.flushSoon();
+      else if (sync.getState().connection === 'unknown') void sync.refreshConnection();
+    };
+    const onOnline = () => {
+      if (sync.getState().connection === 'unknown') {
+        void sync.refreshConnection().then(() => sync.notifyLocalChange());
+      } else {
+        sync.flushSoon();
+      }
+    };
+    document.addEventListener('visibilitychange', onVisibility);
+    window.addEventListener('online', onOnline);
+    return () => {
+      unsubscribe();
+      document.removeEventListener('visibilitychange', onVisibility);
+      window.removeEventListener('online', onOnline);
+    };
+  }, [hydrated, flushPendingSaves, updateSettings, showToast]);
+
+  // Any library change (ink, titles, folders, trash) schedules a Drive backup after a quiet period.
+  useEffect(() => {
+    if (!DRIVE_BACKUP_ENABLED || !hydrated) return;
+    getDriveSync().notifyLocalChange();
+  }, [hydrated, noteSummaries, folders]);
+
+  const handleDriveConnect = () => {
+    if (recordingState !== 'idle') {
+      showToast('Stop audio recording before connecting Google Drive.');
+      return;
+    }
+    getDriveSync().connect(window.location.pathname);
+  };
+
+  const handleDriveDisconnect = async () => {
+    try {
+      await getDriveSync().disconnect();
+      showToast('Google Drive disconnected on this device. Backups already in Drive are kept.', 4200);
+    } catch (err) {
+      showToast(`Could not disconnect: ${(err as Error).message}`);
+    }
+  };
+
+  const handleDriveBackupNow = async () => {
+    const result = await getDriveSync().backupNow();
+    if (!result) return;
+    if (result.failures.length > 0) {
+      showToast(`Backup finished with ${result.failures.length} error(s). See Settings for details.`);
+      return;
+    }
+    const uploaded = result.uploadedNotes + result.uploadedBlobs;
+    const newer =
+      result.remoteNewer > 0
+        ? ` ${result.remoteNewer} note${result.remoteNewer === 1 ? ' is' : 's are'} newer in Drive; use Restore to merge.`
+        : '';
+    showToast(
+      (uploaded > 0
+        ? `Backed up ${result.uploadedNotes} note${result.uploadedNotes === 1 ? '' : 's'} and ${result.uploadedBlobs} attachment${result.uploadedBlobs === 1 ? '' : 's'} to Google Drive.`
+        : 'Google Drive backup is up to date.') + newer,
+      4200
+    );
+  };
+
+  const handleDriveRestore = async () => {
+    const result = await getDriveSync().restoreNow();
+    if (!result) return;
+    const [loadedSummaries, loadedFolders] = await Promise.all([
+      quireStorage.loadNoteSummaries(),
+      quireStorage.loadAllFolders(),
+    ]);
+    setNoteSummaries(loadedSummaries);
+    setFolders(loadedFolders);
+    if (activeNoteRef.current) {
+      const refreshed = await quireStorage.loadNote(activeNoteRef.current.id);
+      if (refreshed) setActiveNote(refreshed);
+    }
+    void refreshStorageHealth();
+    const conflicts =
+      result.conflictCopies > 0
+        ? ` (${result.conflictCopies} conflict ${result.conflictCopies === 1 ? 'copy' : 'copies'} preserved)`
+        : '';
+    showToast(
+      result.importedNotes + result.downloadedBlobs + result.importedFolders === 0 &&
+        result.failures.length === 0
+        ? 'Nothing to restore: this device already has everything in Google Drive.'
+        : `Restored ${result.importedNotes} note${result.importedNotes === 1 ? '' : 's'}, ${result.downloadedBlobs} attachment${result.downloadedBlobs === 1 ? '' : 's'} and ${result.importedFolders} folder${result.importedFolders === 1 ? '' : 's'} from Google Drive${conflicts}.`,
+      5200
+    );
+  };
+
   const backupOverdue = useMemo(() => {
     const days = settings.backup.reminderIntervalDays;
     if (!days || activeNotes.length === 0) return false;
@@ -1092,6 +1246,58 @@ export function App() {
               onClick={() => void handleExportFullBackup(false)}
             >
               Export Backup
+            </button>
+          </div>
+        )}
+
+        {MOVED_TO_URL && (
+          <div
+            id="banner-moved"
+            role="status"
+            class="main-status-banner"
+            style={{ background: 'rgba(60, 120, 200, 0.14)', fontSize: '12px' }}
+          >
+            <span>
+              <strong>Quire has a new home</strong> with automatic Google Drive backup. Notes saved
+              here stay on this address: export a backup, then restore it at the new one.
+            </span>
+            <span style={{ display: 'flex', gap: '6px', flexShrink: 0 }}>
+              <button
+                type="button"
+                class="btn-secondary"
+                style={{ padding: '3px 8px', fontSize: '11.5px' }}
+                onClick={() => void handleExportFullBackup(false)}
+              >
+                Export Backup
+              </button>
+              <a
+                class="btn-primary"
+                style={{ padding: '3px 8px', fontSize: '11.5px', textDecoration: 'none' }}
+                href={MOVED_TO_URL}
+              >
+                Open New Quire
+              </a>
+            </span>
+          </div>
+        )}
+
+        {driveState?.connection === 'reauth' && (
+          <div
+            id="banner-drive-reauth"
+            role="status"
+            class="main-status-banner"
+            style={{ background: 'rgba(200, 90, 50, 0.14)', fontSize: '12px' }}
+          >
+            <span>
+              <strong>Google Drive backup is paused.</strong> Access expired or was revoked.
+            </span>
+            <button
+              type="button"
+              class="btn-secondary"
+              style={{ padding: '3px 8px', fontSize: '11.5px' }}
+              onClick={handleDriveConnect}
+            >
+              Reconnect Drive
             </button>
           </div>
         )}
@@ -1322,9 +1528,27 @@ export function App() {
                                     onConfirm: () => {
                                       cancelPendingSave(n.id);
                                       setNoteSummaries((prev) => prev.filter((item) => item.id !== n.id));
-                                      void quireStorage.hardDeleteNote(n.id).then(() => {
+                                      void (async () => {
+                                        // Remember the deletion so the Drive copy is removed
+                                        // instead of coming back on the next restore. Recorded
+                                        // whenever Drive has been connected, even if it is
+                                        // offline or waiting for a reconnect right now.
+                                        if (DRIVE_BACKUP_ENABLED && driveState && driveState.connection !== 'disconnected') {
+                                          try {
+                                            const { collectNoteBlobKeys } = await import('./engine/exportEngine');
+                                            const doc = await quireStorage.loadNote(n.id);
+                                            await recordTombstone(
+                                              quireStorage,
+                                              n.id,
+                                              doc ? collectNoteBlobKeys(doc) : []
+                                            );
+                                          } catch (err) {
+                                            logDiagnostic('warn', 'drive', 'Could not record deletion for Drive', err);
+                                          }
+                                        }
+                                        await quireStorage.hardDeleteNote(n.id);
                                         void refreshStorageHealth();
-                                      });
+                                      })();
                                       setConfirmDialog(null);
                                       showToast(`Permanently deleted "${n.title}"`);
                                     },
@@ -1505,6 +1729,18 @@ export function App() {
           onExportFullBackup={handleExportFullBackup}
           onImportFullBackup={handleImportFile}
           onPickLocalBackupFolder={handlePickLocalBackupFolder}
+          drive={
+            DRIVE_BACKUP_ENABLED && driveState
+              ? {
+                  state: driveState,
+                  onConnect: handleDriveConnect,
+                  onDisconnect: handleDriveDisconnect,
+                  onBackupNow: handleDriveBackupNow,
+                  onRestore: handleDriveRestore,
+                }
+              : null
+          }
+          movedToUrl={MOVED_TO_URL || null}
           onClose={() => setSettingsOpen(false)}
         />
       )}

@@ -800,6 +800,13 @@ async function handleRpc(method: string, params: Record<string, unknown> = {}): 
       return await runBlobGc();
     }
 
+    case 'listBlobs': {
+      const rows: Array<{ blob_key: string; byte_size: number }> = db.selectObjects(
+        'SELECT blob_key, byte_size FROM blob_refs'
+      );
+      return rows.map((r) => ({ key: String(r.blob_key), size: Number(r.byte_size) }));
+    }
+
     case 'getStats': {
       const noteRow = db.selectObject('SELECT COUNT(*) AS c FROM notes WHERE deleted_at IS NULL');
       const blobRow = db.selectObject('SELECT COUNT(*) AS c FROM blob_refs');

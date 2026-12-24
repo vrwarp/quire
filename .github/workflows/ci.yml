@@ -65,3 +65,80 @@ jobs:
           name: e2e-screenshots
           path: ${{ runner.temp }}/quire-e2e/screenshots
           if-no-files-found: ignore
+
+  firebase:
+    name: Firebase bundle, token-broker function & Google Drive E2E (emulators)
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      FIREBASE_TOOLS_VERSION: 16.0.1
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            functions/package-lock.json
+
+      - name: Install npm dependencies (app + functions)
+        run: |
+          npm ci
+          npm --prefix functions ci
+
+      - name: Typecheck, build & test the token-broker function
+        run: |
+          npm --prefix functions run typecheck
+          npm --prefix functions run build
+          npm --prefix functions test
+
+      - name: Build production bundle for Firebase Hosting (Drive backup enabled)
+        env:
+          VITE_BASE_PATH: /
+          VITE_DRIVE_BACKUP: '1'
+        run: npm run build
+
+      - name: Install Firebase CLI
+        run: npm install --global "firebase-tools@${FIREBASE_TOOLS_VERSION}"
+
+      - name: Setup Python for Playwright E2E
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install Playwright (Chromium & WebKit)
+        run: |
+          python3 -m pip install --upgrade pip playwright
+          python3 -m playwright install --with-deps chromium webkit
+
+      - name: Run Google Drive E2E on the Firebase emulators (Chromium)
+        env:
+          E2E_OUTPUT_DIR: ${{ runner.temp }}/quire-drive-e2e
+          E2E_BROWSER: chromium
+          FIREBASE_CLI: firebase
+          PLAYWRIGHT_USE_BUNDLED: '1'
+        run: python3 tests/e2e_drive.py
+
+      # WebKit is the engine that matters on iPad. This run is informational until it has a
+      # track record on CI: it reports failures without blocking the merge.
+      - name: Run Google Drive E2E on the Firebase emulators (WebKit, non-blocking)
+        continue-on-error: true
+        env:
+          E2E_OUTPUT_DIR: ${{ runner.temp }}/quire-drive-e2e-webkit
+          E2E_BROWSER: webkit
+          FIREBASE_CLI: firebase
+          PLAYWRIGHT_USE_BUNDLED: '1'
+        run: python3 tests/e2e_drive.py
+
+      - name: Upload E2E artifacts on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: drive-e2e
+          path: ${{ runner.temp }}/quire-drive-e2e*
+          if-no-files-found: ignore

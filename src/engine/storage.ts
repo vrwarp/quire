@@ -59,6 +59,7 @@ export const DEFAULT_SETTINGS: AppSettings = {
     reminderIntervalDays: 7,
     localFolderName: null,
     autoBackupLocalFolder: false,
+    drive: { autoBackup: true, lastBackupAt: null, accountEmail: null },
   },
 };
 
@@ -153,7 +154,7 @@ export function normalizeLoadedSettings(stored: Record<string, unknown> | null |
     return {
       ...DEFAULT_SETTINGS,
       toolPresets: cloneDefaultToolPresets(),
-      backup: { ...DEFAULT_SETTINGS.backup },
+      backup: { ...DEFAULT_SETTINGS.backup, drive: { ...DEFAULT_SETTINGS.backup.drive } },
     };
   }
   const cleanStored = { ...stored };
@@ -192,6 +193,7 @@ export function normalizeLoadedSettings(stored: Record<string, unknown> | null |
       : DEFAULT_SETTINGS.tapGestureTiming;
 
   const rawBackup = (stored.backup as Record<string, unknown> | undefined) ?? {};
+  const rawDrive = (rawBackup.drive as Record<string, unknown> | undefined) ?? {};
   return {
     ...DEFAULT_SETTINGS,
     ...(cleanStored as Partial<AppSettings>),
@@ -216,8 +218,18 @@ export function normalizeLoadedSettings(stored: Record<string, unknown> | null |
       localFolderName:
         typeof rawBackup.localFolderName === 'string' ? rawBackup.localFolderName : null,
       autoBackupLocalFolder: Boolean(rawBackup.autoBackupLocalFolder),
+      drive: {
+        autoBackup: typeof rawDrive.autoBackup === 'boolean' ? rawDrive.autoBackup : true,
+        lastBackupAt: typeof rawDrive.lastBackupAt === 'number' ? rawDrive.lastBackupAt : null,
+        accountEmail: typeof rawDrive.accountEmail === 'string' ? rawDrive.accountEmail : null,
+      },
     },
   };
+}
+
+export interface BlobInfo {
+  key: string;
+  size: number;
 }
 
 class QuireStorage {
@@ -742,6 +754,62 @@ class QuireStorage {
       this.loadAllFolders(),
     ]);
     return searchNotes(allNotes, allFolders, query).map((n) => n.id);
+  }
+
+  /**
+   * Every stored blob (PDFs, images, audio) with its byte size. Drives incremental cloud backup,
+   * which needs to know what exists without loading the bytes.
+   */
+  async listBlobs(): Promise<BlobInfo[]> {
+    await this.init();
+    if (this.backend === 'sqlite-opfs') {
+      return await this.callWorker<BlobInfo[]>('listBlobs');
+    }
+    const db = await this.openLegacyDB();
+    return await new Promise<BlobInfo[]>((resolve, reject) => {
+      const out: BlobInfo[] = [];
+      const tx = db.transaction(STORE_BLOBS, 'readonly');
+      const req = tx.objectStore(STORE_BLOBS).openCursor();
+      req.onsuccess = () => {
+        const cursor = req.result;
+        if (!cursor) return;
+        const value = cursor.value as Uint8Array | undefined;
+        out.push({ key: String(cursor.key), size: value?.byteLength ?? 0 });
+        cursor.continue();
+      };
+      tx.oncomplete = () => resolve(out);
+      tx.onerror = () => reject(tx.error);
+    });
+  }
+
+  /** Small JSON key/value records that live beside the library (e.g. cloud-backup bookkeeping). */
+  async getMeta<T>(key: string): Promise<T | null> {
+    await this.init();
+    if (this.backend === 'sqlite-opfs') {
+      return await this.callWorker<T | null>('getMeta', { key });
+    }
+    const db = await this.openLegacyDB();
+    return await new Promise<T | null>((resolve, reject) => {
+      const tx = db.transaction(STORE_META, 'readonly');
+      const req = tx.objectStore(STORE_META).get(`meta:${key}`);
+      req.onsuccess = () => resolve((req.result as T | undefined) ?? null);
+      req.onerror = () => reject(req.error);
+    });
+  }
+
+  async setMeta(key: string, value: unknown): Promise<void> {
+    await this.init();
+    if (this.backend === 'sqlite-opfs') {
+      await this.callWorker('setMeta', { key, value });
+      return;
+    }
+    const db = await this.openLegacyDB();
+    await new Promise<void>((resolve, reject) => {
+      const tx = db.transaction(STORE_META, 'readwrite');
+      tx.objectStore(STORE_META).put(value ?? null, `meta:${key}`);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+    });
   }
 
   async runBlobGc(): Promise<number> {

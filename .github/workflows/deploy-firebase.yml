@@ -1,0 +1,205 @@
+name: Deploy to Firebase
+
+# Builds the Google Drive-enabled bundle, verifies it end to end on the Firebase emulators, then
+# deploys Hosting and the token-broker Cloud Function together on every merge to main.
+#
+# One-time setup is in docs/FIREBASE.md. Until the FIREBASE_PROJECT_ID repository variable
+# exists, this workflow is skipped, so it is safe to merge before the Firebase project is ready.
+#
+# Repository variables (Settings -> Secrets and variables -> Actions -> Variables):
+#   FIREBASE_PROJECT_ID               Firebase / Google Cloud project ID
+#   GOOGLE_OAUTH_CLIENT_ID            OAuth 2.0 Web client ID used for Drive consent
+#   GCP_WORKLOAD_IDENTITY_PROVIDER    projects/<number>/locations/global/workloadIdentityPools/<pool>/providers/<provider>
+#   GCP_DEPLOY_SERVICE_ACCOUNT        deploy service account email
+#   QUIRE_APP_ORIGINS                 (optional) extra origins, comma-separated, e.g. https://notes.example.com
+# Repository secrets:
+#   GOOGLE_OAUTH_CLIENT_SECRET        OAuth 2.0 client secret (synced into Secret Manager here)
+#   FIREBASE_SERVICE_ACCOUNT          (optional) service-account key JSON, only if not using
+#                                     keyless Workload Identity Federation
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  id-token: write # keyless sign-in to Google Cloud (Workload Identity Federation)
+
+concurrency:
+  group: firebase-deploy
+  cancel-in-progress: false
+
+env:
+  FIREBASE_TOOLS_VERSION: 16.0.1
+
+jobs:
+  deploy:
+    name: Verify & Deploy (Hosting + Functions)
+    if: vars.FIREBASE_PROJECT_ID != ''
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    environment:
+      name: firebase
+      url: https://${{ vars.FIREBASE_PROJECT_ID }}.web.app
+    env:
+      FIREBASE_PROJECT_ID: ${{ vars.FIREBASE_PROJECT_ID }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check deploy configuration
+        env:
+          GOOGLE_OAUTH_CLIENT_ID: ${{ vars.GOOGLE_OAUTH_CLIENT_ID }}
+          GOOGLE_OAUTH_CLIENT_SECRET: ${{ secrets.GOOGLE_OAUTH_CLIENT_SECRET }}
+          WIF_PROVIDER: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          DEPLOY_SA: ${{ vars.GCP_DEPLOY_SERVICE_ACCOUNT }}
+          SA_KEY: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+        run: |
+          missing=0
+          need() { if [ -z "$2" ]; then echo "::error::Missing $1. See docs/FIREBASE.md."; missing=1; fi; }
+          need "repository variable GOOGLE_OAUTH_CLIENT_ID" "$GOOGLE_OAUTH_CLIENT_ID"
+          need "repository secret GOOGLE_OAUTH_CLIENT_SECRET" "$GOOGLE_OAUTH_CLIENT_SECRET"
+          if [ -z "$SA_KEY" ]; then
+            need "repository variable GCP_WORKLOAD_IDENTITY_PROVIDER (or secret FIREBASE_SERVICE_ACCOUNT)" "$WIF_PROVIDER"
+            need "repository variable GCP_DEPLOY_SERVICE_ACCOUNT (or secret FIREBASE_SERVICE_ACCOUNT)" "$DEPLOY_SA"
+          fi
+          exit "$missing"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: |
+            package-lock.json
+            functions/package-lock.json
+
+      - name: Install npm dependencies (app + functions)
+        run: |
+          npm ci
+          npm --prefix functions ci
+
+      - name: Lint (oxlint)
+        run: npm run lint
+
+      - name: Run unit tests (app)
+        run: npm test
+
+      - name: Typecheck, build & test the token-broker function
+        run: |
+          npm --prefix functions run typecheck
+          npm --prefix functions run build
+          npm --prefix functions test
+
+      - name: Build production bundle for Firebase Hosting (Drive backup enabled)
+        env:
+          VITE_BASE_PATH: /
+          VITE_DRIVE_BACKUP: '1'
+        run: npm run build
+
+      - name: Install Firebase CLI
+        run: npm install --global "firebase-tools@${FIREBASE_TOOLS_VERSION}"
+
+      - name: Setup Python for Playwright E2E
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Install Playwright (Chromium)
+        run: |
+          python3 -m pip install --upgrade pip playwright
+          python3 -m playwright install --with-deps chromium
+
+      - name: Verify the Firebase bundle end to end (Hosting + Functions emulators)
+        env:
+          E2E_OUTPUT_DIR: ${{ runner.temp }}/quire-drive-e2e
+          E2E_BROWSER: chromium
+          FIREBASE_CLI: firebase
+          PLAYWRIGHT_USE_BUNDLED: '1'
+        run: python3 tests/e2e_drive.py
+
+      - name: Upload E2E artifacts on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: drive-e2e
+          path: ${{ runner.temp }}/quire-drive-e2e
+          if-no-files-found: ignore
+
+      - name: Authenticate to Google Cloud (keyless, Workload Identity Federation)
+        if: vars.GCP_WORKLOAD_IDENTITY_PROVIDER != ''
+        uses: google-github-actions/auth@v3
+        with:
+          workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.GCP_DEPLOY_SERVICE_ACCOUNT }}
+
+      - name: Authenticate to Google Cloud (service-account key)
+        if: vars.GCP_WORKLOAD_IDENTITY_PROVIDER == ''
+        uses: google-github-actions/auth@v3
+        with:
+          credentials_json: ${{ secrets.FIREBASE_SERVICE_ACCOUNT }}
+
+      - name: Write function configuration
+        env:
+          GOOGLE_OAUTH_CLIENT_ID: ${{ vars.GOOGLE_OAUTH_CLIENT_ID }}
+          QUIRE_APP_ORIGINS: ${{ vars.QUIRE_APP_ORIGINS }}
+        run: |
+          # Non-secret parameters only; the client secret lives in Secret Manager.
+          printf 'GOOGLE_OAUTH_CLIENT_ID=%s\nAPP_ORIGINS=%s\n' \
+            "$GOOGLE_OAUTH_CLIENT_ID" "$QUIRE_APP_ORIGINS" > functions/.env
+
+      - name: Sync OAuth client secret into Secret Manager
+        env:
+          GOOGLE_OAUTH_CLIENT_SECRET: ${{ secrets.GOOGLE_OAUTH_CLIENT_SECRET }}
+        run: |
+          set -euo pipefail
+          # Only add a new secret version when the value actually changed.
+          current="$(firebase functions:secrets:access GOOGLE_OAUTH_CLIENT_SECRET \
+            --project "$FIREBASE_PROJECT_ID" --non-interactive 2>/dev/null | tail -n 1 || true)"
+          if [ "$current" = "$GOOGLE_OAUTH_CLIENT_SECRET" ]; then
+            echo "Secret Manager already has the current client secret."
+          else
+            printf '%s' "$GOOGLE_OAUTH_CLIENT_SECRET" | firebase functions:secrets:set GOOGLE_OAUTH_CLIENT_SECRET \
+              --data-file - --project "$FIREBASE_PROJECT_ID" --non-interactive --force
+          fi
+
+      - name: Ensure the default Hosting site exists
+        run: |
+          set -euo pipefail
+          # A non-interactive deploy fails on a project that has never had a Hosting site.
+          sites="$(firebase hosting:sites:list --project "$FIREBASE_PROJECT_ID" --non-interactive --json)"
+          count="$(printf '%s' "$sites" | python3 -c 'import json, sys; print(len((json.load(sys.stdin).get("result") or {}).get("sites") or []))')"
+          if [ "$count" = "0" ]; then
+            firebase hosting:sites:create "$FIREBASE_PROJECT_ID" --project "$FIREBASE_PROJECT_ID" --non-interactive
+          else
+            echo "Hosting site already exists ($count found)."
+          fi
+
+      - name: Deploy Hosting + Functions
+        run: |
+          firebase deploy --only hosting,functions \
+            --project "$FIREBASE_PROJECT_ID" --non-interactive --force \
+            --message "GitHub Actions ${GITHUB_SHA::7}"
+
+      - name: Smoke-test the live site
+        run: |
+          set -euo pipefail
+          base="https://${FIREBASE_PROJECT_ID}.web.app"
+          for attempt in 1 2 3 4 5 6; do
+            if health="$(curl --fail --silent --show-error --max-time 20 "$base/api/health")"; then
+              break
+            fi
+            echo "Health check attempt $attempt failed; retrying in 10s..."
+            sleep 10
+          done
+          echo "GET /api/health -> ${health:-<no response>}"
+          test "${health:-}" = '{"ok":true,"configured":true}'
+          index="$(curl --fail --silent --show-error --max-time 20 "$base/")"
+          grep -q 'https://www.googleapis.com' <<<"$index" \
+            || { echo "::error::Live index.html is not the Drive-enabled build"; exit 1; }
+          status="$(curl --fail --silent --show-error --max-time 20 "$base/api/drive/status")"
+          echo "GET /api/drive/status -> $status"
+          test "$status" = '{"connected":false}'
+          echo "Deployed $base"

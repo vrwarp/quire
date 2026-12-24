@@ -24,10 +24,19 @@ registerRoute(
   new CacheFirst({ cacheName: TIER2_CACHE })
 );
 
+// Server routes on Firebase Hosting: the Drive token broker (`/api/`) and Hosting's reserved
+// namespace (`/__/`). These must always reach the network — a cached OAuth redirect or
+// connection status would be wrong, and they are never available offline anyway.
+const isServerRoute = (url: URL): boolean =>
+  url.pathname.startsWith('/api/') || url.pathname.startsWith('/__/');
+
 // Same-origin assets fallback (stale-while-revalidate)
 registerRoute(
   ({ request, url }) =>
-    request.method === 'GET' && url.origin === self.location.origin && !url.searchParams.has('share-target'),
+    request.method === 'GET' &&
+    url.origin === self.location.origin &&
+    !url.searchParams.has('share-target') &&
+    !isServerRoute(url),
   new StaleWhileRevalidate({ cacheName: 'quire-runtime-v1' })
 );
 

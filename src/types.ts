@@ -155,11 +155,21 @@ export interface NoteDocument extends NoteSummary {
   imagesByPage: Record<string, ImageItem[]>;
 }
 
+/** Google Drive backup preferences (Firebase-hosted build only). */
+export interface DriveBackupConfig {
+  /** Back up automatically after edits while connected. */
+  autoBackup: boolean;
+  lastBackupAt: number | null;
+  /** Display cache of the connected Google account; the session itself is an HttpOnly cookie. */
+  accountEmail: string | null;
+}
+
 export interface LocalBackupConfig {
   lastBackupAt: number | null;
   reminderIntervalDays: number; // 0 = off, 7 = weekly, 30 = monthly
   localFolderName: string | null;
   autoBackupLocalFolder: boolean;
+  drive: DriveBackupConfig;
 }
 
 /** How long fingers may stay down and still count as a 2/3-finger tap (Undo / Redo). */

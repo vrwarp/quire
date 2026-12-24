@@ -2,6 +2,8 @@ import { useEffect, useState } from 'preact/hooks';
 import {
   ArrowDown,
   ArrowUp,
+  Cloud,
+  CloudOff,
   Copy,
   Download,
   FileArchive,
@@ -40,6 +42,7 @@ import {
 import { inputTraceRecorder } from '../engine/inputRecorder';
 import { MULTI_FINGER_TAP_MAX_MS } from '../engine/inputRouter';
 import type { InputRecorderStats } from '../engine/inputRecorderProtocol';
+import type { DriveSyncState } from '../engine/driveSync';
 
 /* ============================================================================
    1. Lightweight 1-Screen Welcome Sheet (CUJ 1 — Zero Mandatory Sign-up)
@@ -645,6 +648,178 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
 }
 
+/** Google Drive backup controls passed in by the app shell (null when the build has no Drive). */
+export interface DriveBackupControls {
+  state: DriveSyncState;
+  onConnect: () => void;
+  onDisconnect: () => Promise<void>;
+  onBackupNow: () => Promise<void>;
+  onRestore: () => Promise<void>;
+}
+
+function DriveBackupPanel({
+  settings,
+  drive,
+  onUpdateSettings,
+}: {
+  settings: AppSettings;
+  drive: DriveBackupControls;
+  onUpdateSettings: (next: AppSettings) => void;
+}) {
+  const { state } = drive;
+  const [busy, setBusy] = useState(false);
+  const config = settings.backup.drive;
+  const working = busy || state.activity !== 'idle';
+  const run = (action: () => Promise<void>) => {
+    setBusy(true);
+    void action().finally(() => setBusy(false));
+  };
+
+  let status: string;
+  if (state.activity !== 'idle') {
+    const p = state.progress;
+    const verb = state.activity === 'backup' ? 'Backing up' : 'Restoring';
+    status = p && p.total > 0 ? `${verb}… ${Math.min(p.done + 1, p.total)} of ${p.total}` : `${verb}…`;
+  } else if (state.connection === 'reauth') {
+    status = 'Paused: access expired or was revoked';
+  } else if (state.lastError) {
+    status = state.lastError;
+  } else if (state.pendingChanges) {
+    status = config.autoBackup ? 'Changes waiting to back up' : 'Changes not backed up yet';
+  } else if (config.lastBackupAt) {
+    status = `Up to date · last backup ${new Date(config.lastBackupAt).toLocaleString()}`;
+  } else {
+    status = 'Connected';
+  }
+
+  const newer = state.lastResult?.remoteNewer ?? 0;
+  const elsewhere = state.lastResult?.remoteOnly ?? 0;
+  const connected = state.connection === 'connected';
+
+  return (
+    <div
+      id="drive-backup-panel"
+      style={{
+        padding: '10px 12px',
+        borderRadius: '10px',
+        border: '1px solid var(--border-subtle)',
+        display: 'flex',
+        flexDirection: 'column',
+        gap: '8px',
+        fontSize: '12px',
+      }}
+    >
+      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: '8px' }}>
+        <span style={{ fontWeight: 600, display: 'flex', alignItems: 'center', gap: '6px' }}>
+          {connected ? <Cloud size={14} /> : <CloudOff size={14} />} Google Drive Backup
+        </span>
+        {connected && config.accountEmail && (
+          <span
+            id="drive-account"
+            style={{ color: 'var(--text-secondary)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
+          >
+            {config.accountEmail}
+          </span>
+        )}
+      </div>
+
+      {state.connection === 'unknown' && (
+        <span style={{ color: 'var(--text-secondary)' }}>
+          Checking connection… (needs to be online)
+        </span>
+      )}
+
+      {(state.connection === 'disconnected' || state.connection === 'reauth') && (
+        <>
+          <span style={{ color: 'var(--text-secondary)', lineHeight: 1.45 }}>
+            {state.connection === 'reauth'
+              ? 'Access to Google Drive expired or was revoked. Reconnect to resume backups.'
+              : 'Back up automatically to a “Quire Backup” folder in your own Google Drive. Quire can only see the files it creates there.'}
+          </span>
+          <button
+            id="btn-drive-connect"
+            type="button"
+            class="btn-primary"
+            style={{ fontSize: '12.5px' }}
+            onClick={drive.onConnect}
+          >
+            <Cloud size={15} /> {state.connection === 'reauth' ? 'Reconnect Google Drive' : 'Connect Google Drive'}
+          </button>
+        </>
+      )}
+
+      {connected && (
+        <>
+          <span
+            id="drive-status"
+            role="status"
+            style={{ color: state.lastError ? 'var(--danger)' : 'var(--text-secondary)', lineHeight: 1.45 }}
+          >
+            {status}
+          </span>
+          {(newer > 0 || elsewhere > 0) && state.activity === 'idle' && (
+            <span id="drive-remote-hint" style={{ color: 'var(--text-secondary)', lineHeight: 1.45 }}>
+              {newer > 0 && `${newer} note${newer === 1 ? ' is' : 's are'} newer in Drive. `}
+              {elsewhere > 0 &&
+                `${elsewhere} note${elsewhere === 1 ? '' : 's'} in Drive ${elsewhere === 1 ? 'is' : 'are'} not on this device. `}
+              Restore merges them in without overwriting your ink.
+            </span>
+          )}
+          <label style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+            <span>Back up automatically after edits</span>
+            <input
+              id="chk-drive-auto"
+              type="checkbox"
+              checked={config.autoBackup}
+              onChange={(e) =>
+                onUpdateSettings({
+                  ...settings,
+                  backup: {
+                    ...settings.backup,
+                    drive: { ...config, autoBackup: (e.target as HTMLInputElement).checked },
+                  },
+                })
+              }
+            />
+          </label>
+          <div style={{ display: 'flex', gap: '6px', flexWrap: 'wrap' }}>
+            <button
+              id="btn-drive-backup-now"
+              type="button"
+              class="btn-primary"
+              style={{ flex: 1, fontSize: '12px', padding: '5px 10px' }}
+              disabled={working}
+              onClick={() => run(drive.onBackupNow)}
+            >
+              Back Up Now
+            </button>
+            <button
+              id="btn-drive-restore"
+              type="button"
+              class="btn-secondary"
+              style={{ flex: 1, fontSize: '12px', padding: '5px 10px' }}
+              disabled={working}
+              onClick={() => run(drive.onRestore)}
+            >
+              Restore from Drive
+            </button>
+            <button
+              id="btn-drive-disconnect"
+              type="button"
+              class="btn-secondary"
+              style={{ fontSize: '12px', padding: '5px 10px' }}
+              disabled={working}
+              onClick={() => run(drive.onDisconnect)}
+            >
+              Disconnect
+            </button>
+          </div>
+        </>
+      )}
+    </div>
+  );
+}
+
 export function SettingsModal({
   settings,
   storageHealth,
@@ -655,6 +830,8 @@ export function SettingsModal({
   onExportFullBackup,
   onImportFullBackup,
   onPickLocalBackupFolder,
+  drive,
+  movedToUrl,
   onClose,
 }: {
   settings: AppSettings;
@@ -666,6 +843,8 @@ export function SettingsModal({
   onExportFullBackup: (preferShare: boolean) => Promise<void>;
   onImportFullBackup: (file: File) => Promise<void>;
   onPickLocalBackupFolder: () => Promise<void>;
+  drive: DriveBackupControls | null;
+  movedToUrl: string | null;
   onClose: () => void;
 }) {
   const [busy, setBusy] = useState(false);
@@ -976,9 +1155,37 @@ export function SettingsModal({
                 </div>
               )}
               <div style={{ color: 'var(--text-muted)', fontSize: '11.5px', display: 'flex', alignItems: 'center', gap: '5px' }}>
-                <ShieldCheck size={13} /> Zero cloud servers, zero telemetry — all data stays on your device.
+                <ShieldCheck size={13} />{' '}
+                {drive
+                  ? 'Zero telemetry. Notes stay on this device; Google Drive backup is optional and goes to your own Drive.'
+                  : 'Zero cloud servers, zero telemetry — all data stays on your device.'}
               </div>
             </div>
+
+            {movedToUrl && (
+              <div
+                id="settings-moved-note"
+                style={{
+                  padding: '10px 12px',
+                  borderRadius: '10px',
+                  border: '1px solid var(--border-subtle)',
+                  fontSize: '12px',
+                  color: 'var(--text-secondary)',
+                  lineHeight: 1.45,
+                }}
+              >
+                <strong>Quire has a new home:</strong>{' '}
+                <a href={movedToUrl} style={{ color: 'var(--accent)' }}>
+                  {movedToUrl.replace(/^https?:\/\//, '').replace(/\/$/, '')}
+                </a>
+                , with automatic Google Drive backup. Notes do not move by themselves: export a
+                Full-Library <code>.quire</code> backup below, then Restore it at the new address.
+              </div>
+            )}
+
+            {drive && (
+              <DriveBackupPanel settings={settings} drive={drive} onUpdateSettings={onUpdateSettings} />
+            )}
 
             <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
               <div style={{ display: 'flex', gap: '6px' }}>

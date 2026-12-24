@@ -87,18 +87,25 @@ function getUnicodeFontUrl(): string | undefined {
   return new URL(`${base}fonts/DejaVuSans.ttf`, window.location.origin).href;
 }
 
+/** Every blob (PDF source, image, audio recording) a note refers to. */
+export function collectNoteBlobKeys(note: NoteDocument): string[] {
+  const blobKeys = new Set<string>();
+  for (const p of note.pages) {
+    if (p.source.kind === 'pdf') blobKeys.add(p.source.blobKey);
+  }
+  for (const imgs of Object.values(note.imagesByPage ?? {})) {
+    for (const img of imgs) blobKeys.add(img.blobKey);
+  }
+  for (const aud of note.audioSessions) {
+    blobKeys.add(aud.blobKey);
+  }
+  return [...blobKeys];
+}
+
 async function collectBlobsForNotes(notes: NoteDocument[]): Promise<Record<string, Uint8Array>> {
   const blobKeys = new Set<string>();
   for (const note of notes) {
-    for (const p of note.pages) {
-      if (p.source.kind === 'pdf') blobKeys.add(p.source.blobKey);
-    }
-    for (const imgs of Object.values(note.imagesByPage)) {
-      for (const img of imgs) blobKeys.add(img.blobKey);
-    }
-    for (const aud of note.audioSessions) {
-      blobKeys.add(aud.blobKey);
-    }
+    for (const key of collectNoteBlobKeys(note)) blobKeys.add(key);
   }
 
   const blobs: Record<string, Uint8Array> = {};
@@ -277,12 +284,17 @@ export async function exportPageToPng(
 
 /**
  * Exports a single note as a lossless `.quire` archive via ExportWorker.
+ *
+ * `includeBlobs: false` packs the ink, text and page layout only. Cloud backup uses it so a
+ * pen stroke does not re-upload the PDF or audio the note refers to; those are stored once,
+ * separately, under their blob keys.
  */
 export async function exportNoteToQuireBundle(
   note: NoteDocument,
-  onProgress?: (pct: number, label: string) => void
+  onProgress?: (pct: number, label: string) => void,
+  options: { includeBlobs?: boolean } = {}
 ): Promise<Uint8Array> {
-  const blobs = await collectBlobsForNotes([note]);
+  const blobs = options.includeBlobs === false ? {} : await collectBlobsForNotes([note]);
   const manifest = {
     formatVersion: 2,
     kind: 'quire-note',

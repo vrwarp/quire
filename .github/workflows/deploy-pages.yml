@@ -46,6 +46,10 @@ jobs:
       - name: Build production bundle for Pages subpath
         env:
           VITE_BASE_PATH: /${{ github.event.repository.name }}/
+          # Optional: once Quire is live on Firebase, set the QUIRE_FIREBASE_URL repository
+          # variable (e.g. https://my-project.web.app) and this legacy site shows a notice
+          # telling people to export a backup and restore it at the new address.
+          VITE_MOVED_TO_URL: ${{ vars.QUIRE_FIREBASE_URL }}
         run: npm run build
 
       - name: Setup Python for Playwright E2E

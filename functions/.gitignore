@@ -1,0 +1,7 @@
+node_modules
+lib
+# Local emulator configuration (never commit real credentials)
+.env
+.env.*
+.secret.local
+*.log
