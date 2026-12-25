@@ -193,6 +193,8 @@ export function FloatingToolbar({
 
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        // Also abandon a live drag, or releasing it after Escape would still delete the preset
+        cancelPresetDrag();
         setOpenPopover(null);
         setEditMode(false);
       }
@@ -410,6 +412,12 @@ export function FloatingToolbar({
   const handlePresetPointerMove = (e: PointerEvent) => {
     const curDrag = dragStateRef.current;
     if (!curDrag || curDrag.pointerId !== e.pointerId) return;
+    if (e.pointerType === 'mouse' && e.buttons === 0) {
+      // The mouseup was lost (window switch, native menu): abandon the drag instead of following
+      // a mouse that no longer holds the button.
+      cancelPresetDrag();
+      return;
+    }
 
     const dist = Math.hypot(e.clientX - curDrag.startX, e.clientY - curDrag.startY);
     const dragging = curDrag.dragging || dist > DRAG_THRESHOLD_PX;
@@ -451,6 +459,12 @@ export function FloatingToolbar({
         outsideToolbar: true,
       });
     }
+  };
+
+  const cancelPresetDrag = () => {
+    window.clearTimeout(deleteHoldTimerRef.current);
+    deleteHoldTimerRef.current = 0;
+    setDragState(null);
   };
 
   const finishPresetDrag = (e: PointerEvent) => {

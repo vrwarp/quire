@@ -35,17 +35,18 @@ const slots = () => [...host.querySelectorAll<HTMLElement>('.tool-preset-btn')];
 const order = () => latest.toolPresets.map((p) => p.id);
 const ghost = () => host.querySelector('.preset-drag-ghost');
 
-function fire(target: EventTarget, type: string, x: number, y: number, pointerId = 7) {
+function fire(target: EventTarget, type: string, x: number, y: number, init: PointerEventInit = {}) {
   act(() => {
     target.dispatchEvent(
       new PointerEvent(type, {
         bubbles: true,
         cancelable: true,
-        pointerId,
+        pointerId: 7,
         pointerType: 'touch',
         buttons: type === 'pointerup' ? 0 : 1,
         clientX: x,
         clientY: y,
+        ...init,
       })
     );
   });
@@ -144,6 +145,33 @@ describe('FloatingToolbar gesture stability', () => {
     expect(live.size).toBeGreaterThan(0);
     act(() => render(null, host));
     expect(live.size).toBe(0);
+  });
+
+  it('abandons a mouse drag whose button release was never delivered', () => {
+    const mouse = { pointerType: 'mouse', pointerId: 1 };
+    const before = order();
+    fire(slots()[0], 'pointerdown', 20, 20, mouse);
+    act(() => {
+      vi.advanceTimersByTime(500);
+    });
+    fire(slots()[0], 'pointermove', 30, 20, mouse);
+    expect(ghost()).not.toBeNull();
+    fire(slots()[0], 'pointermove', 140, 20, { ...mouse, buttons: 0 });
+    expect(ghost()).toBeNull();
+    expect(order()).toEqual(before);
+  });
+
+  it('does not delete a preset released after Escape aborted the drag', () => {
+    const before = order();
+    longPressFirstSlot();
+    fire(slots()[0], 'pointermove', 20, 300);
+    act(() => {
+      vi.advanceTimersByTime(500);
+    });
+    act(() => void window.dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape' })));
+    expect(ghost()).toBeNull();
+    fire(slots()[0], 'pointerup', 20, 300);
+    expect(order()).toEqual(before);
   });
 });
 
