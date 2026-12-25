@@ -11,6 +11,7 @@ import {
   Star,
   Trash2,
 } from 'lucide-preact';
+import { memo } from 'preact/compat';
 import type {
   AppSettings,
   Folder,
@@ -694,8 +695,18 @@ export function App() {
     });
   }, [hydrated, handleImportFile]);
 
+  // Latest-value refs so the callbacks handed to memoised children can stay referentially stable
+  const folderListRef = useRef(folders);
+  folderListRef.current = folders;
+  const libraryFilterRef = useRef(filter);
+  libraryFilterRef.current = filter;
+  const createNoteRef = useRef(handleCreateNote);
+  createNoteRef.current = handleCreateNote;
+
+  const handleNewNote = useCallback(() => createNoteRef.current(), []);
+
   // Folder CRUD (FR-ORG-02) with recursive subfolder deletion
-  const handleCreateFolder = (name: string, parentId: string | null, color: string) => {
+  const handleCreateFolder = useCallback((name: string, parentId: string | null, color: string) => {
     const folder: Folder = {
       id: createId('fld'),
       name,
@@ -707,22 +718,25 @@ export function App() {
     setFolders((prev) => [...prev, folder]);
     void quireStorage.saveFolder(folder);
     showToast(`Created folder "${name}"`);
-  };
+  }, [showToast]);
 
-  const handleRenameFolder = (folderId: string, newName: string) => {
-    const target = folders.find((f) => f.id === folderId);
+  const handleRenameFolder = useCallback((folderId: string, newName: string) => {
+    const target = folderListRef.current.find((f) => f.id === folderId);
     if (!target) return;
     const updated = { ...target, name: newName };
     setFolders((prev) => prev.map((f) => (f.id === folderId ? updated : f)));
     void quireStorage.saveFolder(updated);
     showToast(`Renamed folder to "${newName}"`);
-  };
+  }, [showToast]);
 
-  const handleDeleteFolder = (folderId: string) => {
-    const target = folders.find((f) => f.id === folderId);
+  const handleDeleteFolder = useCallback((folderId: string) => {
+    const folderList = folderListRef.current;
+    const target = folderList.find((f) => f.id === folderId);
     if (!target) return;
-    const allIds = new Set(getDescendantFolderIds(folderId, folders));
-    const affectedNotes = activeNotes.filter((n) => n.folderId && allIds.has(n.folderId));
+    const allIds = new Set(getDescendantFolderIds(folderId, folderList));
+    const affectedNotes = noteSummariesRef.current.filter(
+      (n) => !n.deletedAt && n.folderId && allIds.has(n.folderId)
+    );
     const subCount = allIds.size - 1;
 
     setConfirmDialog({
@@ -736,7 +750,8 @@ export function App() {
         affectedNotes.forEach((n) => persistSummaryOnly({ ...n, deletedAt: now }));
         setFolders((prev) => prev.filter((f) => !allIds.has(f.id)));
         allIds.forEach((fid) => void quireStorage.deleteFolder(fid));
-        if (filter.kind === 'folder' && allIds.has(filter.folderId)) {
+        const currentFilter = libraryFilterRef.current;
+        if (currentFilter.kind === 'folder' && allIds.has(currentFilter.folderId)) {
           setFilter({ kind: 'all' });
         }
         setConfirmDialog(null);
@@ -745,7 +760,7 @@ export function App() {
         );
       },
     });
-  };
+  }, [persistSummaryOnly, showToast]);
 
   // Page Manager actions (FR-PDF-04, FR-INK-07)
   const handleInsertPageAfter = (
@@ -1017,6 +1032,49 @@ export function App() {
     }
   }, [showToast]);
 
+  const handleCycleTheme = useCallback(() => {
+    const next = nextThemeMode(settingsRef.current.themeMode);
+    updateSettings({ ...settingsRef.current, themeMode: next });
+    showToast(`Appearance: ${next === 'system' ? 'System' : next === 'light' ? 'Light' : 'Dark'}`);
+  }, [updateSettings, showToast]);
+
+  const handleSelectFilter = useCallback(
+    (f: LibraryFilter) => {
+      setFilter(f);
+      void openNoteById(null);
+    },
+    [openNoteById]
+  );
+
+  const handleTriggerImport = useCallback(() => pdfInputRef.current?.click(), []);
+
+  const handleMoveNoteToFolder = useCallback(
+    (noteId: string, folderId: string | null) => {
+      const target = noteSummariesRef.current.find((n) => n.id === noteId);
+      if (target) {
+        persistSummaryOnly({ ...target, folderId, updatedAt: Date.now() });
+        showToast(folderId ? 'Moved note to folder' : 'Moved note to All Notes');
+      }
+    },
+    [persistSummaryOnly, showToast]
+  );
+
+  const handleOpenSettings = useCallback(() => {
+    void refreshStorageHealth();
+    setSettingsOpen(true);
+  }, [refreshStorageHealth]);
+
+  const getRecorderElapsedMs = useCallback(() => audioRecorderRef.current?.getElapsedMs() ?? 0, []);
+  const handleToggleSidebar = useCallback(() => setSidebarCollapsed((c) => !c), []);
+  const handleBackToLibrary = useCallback(() => void openNoteById(null), [openNoteById]);
+  const handleUpdateNote = useCallback(
+    (updated: NoteDocument, dirtyPageIds?: string[]) => persistNote(updated, dirtyPageIds),
+    [persistNote]
+  );
+  const handleOpenPageManager = useCallback((idx: number) => setPageManagerPageIdx(idx), []);
+  const handleOpenExport = useCallback((idx: number) => setExportPageIdx(idx), []);
+  const handleClearJumpRequest = useCallback(() => setJumpToPageRequest(null), []);
+
   if (!hydrated) {
     return (
       <div class="app-shell" style={{ alignItems: 'center', justifyContent: 'center' }}>
@@ -1047,34 +1105,16 @@ export function App() {
         filter={filter}
         searchQuery={searchQuery}
         themeMode={settings.themeMode}
-        onCycleTheme={() => {
-          const next = nextThemeMode(settings.themeMode);
-          updateSettings({ ...settings, themeMode: next });
-          showToast(
-            `Appearance: ${next === 'system' ? 'System' : next === 'light' ? 'Light' : 'Dark'}`
-          );
-        }}
+        onCycleTheme={handleCycleTheme}
         onSearchChange={setSearchQuery}
-        onSelectFilter={(f) => {
-          setFilter(f);
-          void openNoteById(null);
-        }}
-        onNewNote={handleCreateNote}
-        onTriggerPdfImport={() => pdfInputRef.current?.click()}
+        onSelectFilter={handleSelectFilter}
+        onNewNote={handleNewNote}
+        onTriggerPdfImport={handleTriggerImport}
         onCreateFolder={handleCreateFolder}
         onRenameFolder={handleRenameFolder}
         onDeleteFolder={handleDeleteFolder}
-        onMoveNoteToFolder={(noteId, folderId) => {
-          const target = noteSummariesRef.current.find((n) => n.id === noteId);
-          if (target) {
-            persistSummaryOnly({ ...target, folderId, updatedAt: Date.now() });
-            showToast(folderId ? 'Moved note to folder' : 'Moved note to All Notes');
-          }
-        }}
-        onOpenSettings={() => {
-          void refreshStorageHealth();
-          setSettingsOpen(true);
-        }}
+        onMoveNoteToFolder={handleMoveNoteToFolder}
+        onOpenSettings={handleOpenSettings}
       />
 
       <main class="main-column">
@@ -1125,7 +1165,7 @@ export function App() {
         )}
 
         {activeNote ? (
-          <NoteEditor
+          <MemoNoteEditor
             key={activeNote.id}
             note={activeNote}
             settings={settings}
@@ -1135,18 +1175,18 @@ export function App() {
             recordingNoteId={recordingNoteId}
             recordingSessionId={recordingSessionId}
             recordingElapsedMs={recordingElapsedMs}
-            getRecordingElapsedMs={() => audioRecorderRef.current?.getElapsedMs() ?? 0}
+            getRecordingElapsedMs={getRecorderElapsedMs}
             onToggleRecording={handleToggleRecording}
             onStopRecording={handleStopRecording}
-            onToggleSidebar={() => setSidebarCollapsed((c) => !c)}
-            onBackToLibrary={() => void openNoteById(null)}
-            onUpdateNote={(updated, dirtyPageIds) => persistNote(updated, dirtyPageIds)}
+            onToggleSidebar={handleToggleSidebar}
+            onBackToLibrary={handleBackToLibrary}
+            onUpdateNote={handleUpdateNote}
             onUpdateSettings={updateSettings}
-            onOpenPageManager={(idx) => setPageManagerPageIdx(idx)}
-            onOpenExport={(idx) => setExportPageIdx(idx)}
+            onOpenPageManager={handleOpenPageManager}
+            onOpenExport={handleOpenExport}
             onToast={showToast}
             jumpToPageRequest={jumpToPageRequest}
-            onClearJumpRequest={() => setJumpToPageRequest(null)}
+            onClearJumpRequest={handleClearJumpRequest}
           />
         ) : (
           <div class="library-view">
@@ -1553,3 +1593,6 @@ export function App() {
 }
 
 const NO_NOTES: NoteSummary[] = [];
+
+// App re-renders on every toast, recording tick and modal toggle; none of those concern the open editor.
+const MemoNoteEditor = memo(NoteEditor);
