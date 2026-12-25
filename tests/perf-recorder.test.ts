@@ -25,6 +25,7 @@ import {
 class FakeMediaRecorder {
   static isTypeSupported = () => true;
   static failConstruct = false;
+  static failStart = false;
   state = 'inactive';
   ondataavailable: unknown = null;
   onpause: unknown = null;
@@ -33,6 +34,7 @@ class FakeMediaRecorder {
     if (FakeMediaRecorder.failConstruct) throw new Error('NotSupportedError');
   }
   start() {
+    if (FakeMediaRecorder.failStart) throw new Error('NotSupportedError');
     this.state = 'recording';
   }
   pause() {
@@ -128,6 +130,14 @@ describe('AudioSyncRecorder power usage', () => {
     grant(late);
     await new Promise((resolve) => setTimeout(resolve, 0));
     expect(late.released).toBe(true);
+  });
+
+  it('closes the microphone when MediaRecorder refuses to start', async () => {
+    FakeMediaRecorder.failStart = true;
+    const rec = new AudioSyncRecorder();
+    await expect(rec.start(0, 'note')).rejects.toThrow('NotSupportedError');
+    FakeMediaRecorder.failStart = false;
+    expect(track.stop).toHaveBeenCalledTimes(1);
   });
 
   it('closes the microphone when MediaRecorder cannot be constructed', async () => {

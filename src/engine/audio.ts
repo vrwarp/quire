@@ -154,7 +154,19 @@ export class AudioSyncRecorder {
     }
 
     // 10-second crash-safe streaming flush interval (PRD NFR 6.1)
-    this.mediaRecorder.start(10_000);
+    try {
+      this.mediaRecorder.start(10_000);
+    } catch (err) {
+      // As above, start() can also be refused (no usable encoder): release mic and listener
+      this.stream.getTracks().forEach((t) => t.stop());
+      this.stream = null;
+      this.mediaRecorder = null;
+      if (this.visibilityListener && typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', this.visibilityListener);
+        this.visibilityListener = null;
+      }
+      throw err;
+    }
     this.state = 'recording';
     await this.acquireWakeLock();
 
