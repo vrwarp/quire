@@ -1,3 +1,4 @@
+import { File as NodeFile } from 'node:buffer';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { registerQuireServiceWorker } from '../src/engine/pwa';
 
@@ -215,5 +216,28 @@ describe('Service worker caching tiers', () => {
     });
     await sw.emit('message', { data: { type: 'WARM_TIER2', urls: [] } });
     expect(sw.store.has(fresh)).toBe(true);
+  });
+
+  it('stages a shared file byte for byte without reading it into memory first', async () => {
+    const sw = await loadServiceWorker({});
+    // Node's Response only accepts Node's own Blob/File, not jsdom's.
+    vi.stubGlobal('File', NodeFile);
+    const file = new NodeFile(['%PDF-1.7 shared'], 'n o.pdf', { type: 'application/pdf' });
+    const read = vi.spyOn(file, 'arrayBuffer');
+    let response!: Promise<Response>;
+    await sw.emit('fetch', {
+      request: {
+        method: 'POST',
+        url: `${origin}/quire/?share-target=1`,
+        formData: async () => ({ get: () => file }),
+      },
+      respondWith: (r: Promise<Response>) => (response = r),
+    });
+    expect((await response).status).toBe(303);
+    const staged = sw.store.get(`${origin}/quire/__shared_file__`)!;
+    expect(staged.headers.get('Content-Type')).toBe('application/pdf');
+    expect(staged.headers.get('X-Quire-File-Name')).toBe('n%20o.pdf');
+    expect(await staged.text()).toBe('%PDF-1.7 shared');
+    expect(read).not.toHaveBeenCalled();
   });
 });

@@ -121,7 +121,8 @@ self.addEventListener('fetch', (event) => {
               'Content-Type': file.type || 'application/octet-stream',
               'X-Quire-File-Name': encodeURIComponent(file.name || 'shared-file'),
             });
-            await cache.put(stagedUrl, new Response(await file.arrayBuffer(), { headers }));
+            // Pass the File itself: reading a large PDF into an ArrayBuffer first copies it all into memory.
+            await cache.put(stagedUrl, new Response(file, { headers }));
           }
         } catch {
           // Non-fatal; redirect back to app
