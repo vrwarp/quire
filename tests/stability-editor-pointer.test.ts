@@ -168,3 +168,23 @@ describe('ink stroke lifecycle', () => {
     expect(strokesOf(pageId)).toHaveLength(1);
   });
 });
+
+describe('lasso gesture lifecycle', () => {
+  it('detaches the marquee window listeners when the note closes mid-lasso', () => {
+    mount();
+    click('[aria-label="Lasso Tool"]');
+    fire(slot(), 'pointerdown', 10, 10);
+    fire(slot(), 'pointermove', 40, 10);
+    act(() => render(null, host));
+    const errors: unknown[] = [];
+    const onError = (e: ErrorEvent) => {
+      e.preventDefault();
+      errors.push(e.error);
+    };
+    window.addEventListener('error', onError);
+    fire(document.body, 'pointermove', 40, 40);
+    fire(document.body, 'pointerup', 40, 40);
+    window.removeEventListener('error', onError);
+    expect(errors).toEqual([]);
+  });
+});

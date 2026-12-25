@@ -1544,6 +1544,9 @@ export function NoteEditor({
       window.removeEventListener('visibilitychange', onHidden, true);
       window.removeEventListener('pagehide', onHidden, true);
       settleInterruptedStrokeRef.current();
+      // A marquee still being drawn would keep its window listeners firing into the dead editor.
+      lassoWindowCleanupRef.current?.();
+      lassoWindowCleanupRef.current = null;
     };
   }, []);
 
