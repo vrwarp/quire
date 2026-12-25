@@ -27,24 +27,18 @@ export interface ExportWorkerResponse {
   error?: string;
 }
 
-let cachedFontBytes: Uint8Array | null | undefined = undefined;
+let cachedFontBytes: Uint8Array | undefined = undefined;
 
 async function loadUnicodeFont(fontUrl?: string): Promise<Uint8Array | null> {
   if (cachedFontBytes !== undefined) return cachedFontBytes;
-  if (!fontUrl) {
-    cachedFontBytes = null;
-    return null;
-  }
+  if (!fontUrl) return null;
+  // Failures are not cached: a momentary network drop must not degrade every later export
   try {
     const resp = await fetch(fontUrl);
-    if (!resp.ok) {
-      cachedFontBytes = null;
-      return null;
-    }
+    if (!resp.ok) return null;
     cachedFontBytes = new Uint8Array(await resp.arrayBuffer());
     return cachedFontBytes;
   } catch {
-    cachedFontBytes = null;
     return null;
   }
 }
