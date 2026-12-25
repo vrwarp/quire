@@ -263,16 +263,26 @@ export class AudioSyncRecorder {
   }
 
   private async acquireWakeLock(): Promise<void> {
+    // A second sentinel would orphan the first, which then keeps the screen on after stop()
+    if (this.wakeLock && !this.wakeLock.released) return;
     try {
       if ('wakeLock' in navigator && navigator.wakeLock?.request) {
-        this.wakeLock = await navigator.wakeLock.request('screen');
+        const lock = await navigator.wakeLock.request('screen');
+        const held = this.wakeLock as WakeLockSentinel | null;
+        // stop() or an overlapping acquire may have finished while the request was pending
+        if (this.state === 'idle' || (held && !held.released)) {
+          await lock.release().catch(() => {});
+        } else {
+          this.wakeLock = lock;
+          this.removeFallbackVideo();
+        }
         return;
       }
     } catch {
       // Fall through to hidden video fallback for iPadOS <18.4
     }
 
-    if (typeof document !== 'undefined' && !this.fallbackVideoEl) {
+    if (typeof document !== 'undefined' && !this.fallbackVideoEl && this.state !== 'idle') {
       try {
         const video = document.createElement('video');
         video.setAttribute('playsinline', '');
@@ -282,12 +292,24 @@ export class AudioSyncRecorder {
         video.style.cssText =
           'position:fixed;width:1px;height:1px;opacity:0.001;pointer-events:none;top:0;left:0;';
         document.body.appendChild(video);
-        await video.play().catch(() => {});
+        // Tracked before play() settles, so an overlapping acquire or stop() cannot orphan a looping video
         this.fallbackVideoEl = video;
+        await video.play().catch(() => {});
       } catch {
         // Non-fatal
       }
     }
+  }
+
+  private removeFallbackVideo(): void {
+    if (!this.fallbackVideoEl) return;
+    try {
+      this.fallbackVideoEl.pause();
+      this.fallbackVideoEl.remove();
+    } catch {
+      // ignore
+    }
+    this.fallbackVideoEl = null;
   }
 
   private async releaseWakeLock(): Promise<void> {
@@ -297,15 +319,7 @@ export class AudioSyncRecorder {
       // ignore
     }
     this.wakeLock = null;
-    if (this.fallbackVideoEl) {
-      try {
-        this.fallbackVideoEl.pause();
-        this.fallbackVideoEl.remove();
-      } catch {
-        // ignore
-      }
-      this.fallbackVideoEl = null;
-    }
+    this.removeFallbackVideo();
   }
 }
 
