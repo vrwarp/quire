@@ -1,0 +1,140 @@
+import { h, render } from 'preact';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { NoteEditor } from '../src/components/NoteEditor';
+import { DEFAULT_SETTINGS, createNewNote, quireStorage } from '../src/engine/storage';
+import type { AudioSession, NoteDocument, NoteSummary } from '../src/types';
+
+/** Stand-in for the one <audio> element the editor owns (jsdom implements no playback). */
+class FakeAudio {
+  static last: FakeAudio | null = null;
+  dataset: Record<string, string> = {};
+  src = '';
+  paused = true;
+  error: unknown = null;
+  currentTime = 0;
+  duration = 60;
+  playbackRate = 1;
+  playError: Error | null = null;
+  onended: (() => void) | null = null;
+  onpause: (() => void) | null = null;
+  onplay: (() => void) | null = null;
+  onerror: (() => void) | null = null;
+  constructor() {
+    FakeAudio.last = this;
+    this.playError = FakeAudio.nextPlayError;
+  }
+  static nextPlayError: Error | null = null;
+  async play() {
+    if (this.playError) throw this.playError;
+    this.paused = false;
+    this.onplay?.();
+  }
+  pause() {
+    if (this.paused) return;
+    this.paused = true;
+    this.onpause?.();
+  }
+}
+
+const session = (id: string, name: string): AudioSession => ({
+  id,
+  name,
+  createdAt: 1,
+  durationMs: 60_000,
+  mimeType: 'audio/mp4',
+  blobKey: `audio_${id}`,
+  segments: [],
+});
+
+const tick = (ms = 25) => new Promise((r) => setTimeout(r, ms));
+
+let host: HTMLDivElement;
+let note: NoteDocument;
+let toasts: string[];
+let updates: NoteDocument[];
+let props: Record<string, unknown>;
+
+const draw = () => render(h(NoteEditor as never, { ...props, note } as never), host);
+const button = (label: string) =>
+  host.querySelector<HTMLButtonElement>(`button[aria-label="${label}"]`)!;
+
+beforeEach(() => {
+  host = document.createElement('div');
+  document.body.appendChild(host);
+  vi.stubGlobal('Audio', FakeAudio);
+  vi.stubGlobal(
+    'ResizeObserver',
+    class {
+      observe() {}
+      unobserve() {}
+      disconnect() {}
+    }
+  );
+  vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null);
+  URL.createObjectURL = vi.fn(() => `blob:${Math.random()}`);
+  URL.revokeObjectURL = vi.fn();
+  FakeAudio.last = null;
+  FakeAudio.nextPlayError = null;
+  toasts = [];
+  updates = [];
+  note = createNewNote(DEFAULT_SETTINGS, null);
+  note.audioSessions = [session('a', 'Rec A'), session('b', 'Rec B')];
+  props = {
+    settings: DEFAULT_SETTINGS,
+    resolvedTheme: 'light',
+    sidebarCollapsed: true,
+    recordingState: 'idle',
+    recordingNoteId: null,
+    recordingSessionId: null,
+    recordingElapsedMs: 0,
+    getRecordingElapsedMs: () => 0,
+    onToggleRecording: async () => null,
+    onStopRecording: async () => {},
+    onToggleSidebar: () => {},
+    onBackToLibrary: () => {},
+    onUpdateNote: (next: NoteDocument) => {
+      updates.push(next);
+      note = next;
+      draw();
+    },
+    onUpdateSettings: () => {},
+    onOpenPageManager: () => {},
+    onOpenExport: () => {},
+    onToast: (msg: string) => toasts.push(msg),
+    jumpToPageRequest: null,
+    onClearJumpRequest: () => {},
+  };
+  vi.spyOn(quireStorage, 'loadBlob').mockResolvedValue(new Uint8Array([1, 2, 3]));
+  vi.spyOn(quireStorage, 'deleteBlob').mockResolvedValue();
+  vi.spyOn(quireStorage, 'saveBlob').mockResolvedValue();
+  vi.spyOn(quireStorage, 'loadNoteSummaries').mockResolvedValue([]);
+});
+
+afterEach(() => {
+  render(null, host);
+  host.remove();
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+});
+
+describe('audio playback state', () => {
+  it('does not report playing when play() is rejected', async () => {
+    FakeAudio.nextPlayError = Object.assign(new Error('no gesture'), { name: 'NotAllowedError' });
+    draw();
+    button('Play audio').click();
+    await tick();
+    expect(button('Play audio')).toBeTruthy();
+    expect(button('Pause audio')).toBeNull();
+    expect(toasts).toHaveLength(1);
+  });
+
+  it('follows a pause that the system triggered', async () => {
+    draw();
+    button('Play audio').click();
+    await tick();
+    expect(button('Pause audio')).toBeTruthy();
+    FakeAudio.last!.pause();
+    await tick();
+    expect(button('Play audio')).toBeTruthy();
+  });
+});

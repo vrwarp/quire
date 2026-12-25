@@ -2346,8 +2346,18 @@ export function NoteEditor({
     const session = noteRef.current.audioSessions.find((s) => s.id === sessionId);
     if (!session) return null;
     if (!audioElRef.current) {
-      audioElRef.current = new Audio();
-      audioElRef.current.onended = () => setIsPlaying(false);
+      const created = new Audio();
+      created.onended = () => setIsPlaying(false);
+      // iPadOS pauses media by itself (screen lock, app switch, calls, unplugged headphones) and
+      // may resume it afterwards: follow the element, or the replay stays stuck over the page.
+      created.onpause = () => setIsPlaying(false);
+      created.onplay = () => setIsPlaying(true);
+      created.onerror = () => {
+        if (!created.dataset.sessionId) return;
+        delete created.dataset.sessionId; // Reload from storage on the next attempt
+        setIsPlaying(false);
+      };
+      audioElRef.current = created;
     }
     const el = audioElRef.current;
     if (el.dataset.sessionId !== sessionId) {
@@ -2366,6 +2376,23 @@ export function NoteEditor({
     return el;
   };
 
+  const startPlayback = async (el: HTMLAudioElement) => {
+    try {
+      await el.play();
+      setIsPlaying(!el.paused);
+    } catch (err) {
+      const reason = (err as Error).name;
+      // Paused or given a new source before it started: whoever did that owns the state now.
+      if (reason === 'AbortError') return;
+      setIsPlaying(false);
+      onToast(
+        reason === 'NotAllowedError'
+          ? 'Audio is ready. Tap play to start it.'
+          : 'This recording could not be played.'
+      );
+    }
+  };
+
   const jumpAudioToStroke = async (sessionId: string, startAudioMs: number) => {
     setPlaybackSessionId(sessionId);
     setAudioBarOpen(true);
@@ -2374,8 +2401,7 @@ export function NoteEditor({
     const targetSec = Math.max(0, (startAudioMs - settings.audioPreRollMs) / 1000);
     el.currentTime = targetSec;
     setPlaybackTimeMs(targetSec * 1000);
-    await el.play().catch(() => {});
-    setIsPlaying(true);
+    await startPlayback(el);
   };
 
   const togglePlayback = async () => {
@@ -2387,8 +2413,7 @@ export function NoteEditor({
       el.pause();
       setIsPlaying(false);
     } else {
-      await el.play().catch(() => {});
-      setIsPlaying(true);
+      await startPlayback(el);
     }
   };
 
