@@ -1658,6 +1658,27 @@ export function NoteEditor({
       return;
     }
 
+    // A second finger landing on a finger-eraser contact starts a pinch or two-finger tap, which
+    // must not erase: skip its dab and take back what the first finger rubbed out on landing.
+    const sweeping = activeStrokeRef.current;
+    if (
+      sweeping?.color === 'eraser' &&
+      sweeping.pointerType === 'touch' &&
+      sweeping.pointerId !== e.pointerId &&
+      e.pointerType === 'touch'
+    ) {
+      settleInterruptedStroke();
+      const sweep = eraserSweepRef.current;
+      if (
+        sweep &&
+        undoStackRef.current.at(-1) === sweep.command &&
+        (e.timeStamp || performance.now()) - sweeping.startPerf < 350
+      ) {
+        performUndo();
+      }
+      return;
+    }
+
     // The previous stroke never got its pointerup: keep its ink instead of overwriting it.
     settleInterruptedStroke();
 

@@ -230,6 +230,26 @@ describe('eraser sweep', () => {
     click('#btn-undo');
     expect(ids()).toEqual([]);
   });
+
+  it('does not erase ink under the fingers of a pinch', () => {
+    const pageId = mount({ fingerDrawMode: true });
+    const draw = (y: number) => {
+      fire(slot(), 'pointerdown', 10, y);
+      fire(slot(), 'pointermove', 100, y);
+      fire(slot(), 'pointerup', 100, y);
+    };
+    draw(50);
+    draw(200);
+    const before = strokesOf(pageId);
+    click('[aria-label="Eraser Tool"]');
+    const now = performance.now();
+    const clockSpy = vi.spyOn(performance, 'now').mockImplementation(() => now + 5000); // past palm cooldown
+    fire(slot(), 'pointerdown', 50, 50, { pointerType: 'touch', pointerId: 11 });
+    expect(strokesOf(pageId)).not.toEqual(before);
+    fire(slot(), 'pointerdown', 50, 200, { pointerType: 'touch', pointerId: 12 });
+    clockSpy.mockRestore();
+    expect(strokesOf(pageId)).toEqual(before);
+  });
 });
 
 describe('mouse gestures', () => {
