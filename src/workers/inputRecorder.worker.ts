@@ -12,8 +12,8 @@
  *    gzips each 512 KB binary block via `fflate.gzipSync` (~4–6x compression) into a rolling
  *    segment ring capped at `MAX_RETAINED_RECORDS` (1.5M records ≈ >1 hour continuous).
  *
- * Export uses streaming `fflate.Gzip` reading one 4,096-record block at a time so even a
- * 1-hour trace exports cleanly with minimal peak RAM.
+ * Export streams one 4,096-record block at a time through `CompressionStream` (or `fflate.Gzip`
+ * where it is missing) so even a 1-hour trace exports cleanly with minimal peak RAM.
  */
 
 import { Gzip, gunzipSync, gzipSync, strToU8 } from 'fflate';
@@ -21,6 +21,7 @@ import {
   ArbitrationDecision,
   DECISION_NAMES,
   MAX_RETAINED_RECORDS,
+  OPFS_TRACE_FILENAME,
   RECORD_STRIDE,
   decodeRecordAt,
   type InputRecorderFromWorkerMessage,
@@ -31,7 +32,6 @@ import {
 const BLOCK_RECORDS = 4096;
 const RECORD_BYTES = RECORD_STRIDE * 8; // 128 bytes
 const BLOCK_BYTES = BLOCK_RECORDS * RECORD_BYTES; // 524,288 bytes (512 KB)
-const OPFS_TRACE_FILENAME = 'quire-input-trace.bin';
 // Upper bound on how much staged input a page reload / WebContent process kill can lose
 const OPFS_PERSIST_INTERVAL_MS = 2000;
 
@@ -59,6 +59,8 @@ let opfsHandle: SyncAccessHandleLike | null = null;
 let opfsRecords = 0;
 let opfsReadyPromise: Promise<void> | null = null;
 let lastOpfsPersistAt = 0;
+let opfsUnsynced = false; // bytes written since the last flush() to the device
+let exportingHandle: SyncAccessHandleLike | null = null; // being read by an export
 
 // Compressed memory fallback state
 const compressedSegments: CompressedSegment[] = [];
@@ -96,6 +98,7 @@ async function initOpfs(): Promise<void> {
     const existingRecs = Math.floor(existingBytes / RECORD_BYTES);
     if (existingBytes !== existingRecs * RECORD_BYTES) {
       handle.truncate(existingRecs * RECORD_BYTES);
+      opfsUnsynced = true;
     }
     opfsHandle = handle;
     opfsRecords = existingRecs;
@@ -109,6 +112,7 @@ async function initOpfs(): Promise<void> {
         const writeAt = opfsRecords * RECORD_BYTES;
         opfsHandle.write(raw, { at: writeAt });
         opfsRecords += seg.count;
+        opfsUnsynced = true;
       }
       compressedSegments.length = 0;
       compressedRecords = 0;
@@ -143,14 +147,12 @@ function flushStagingToStorage(): void {
       opfsHandle.write(view, { at: writeAt });
       opfsRecords += stagingCount;
       stagingCount = 0;
+      opfsUnsynced = true;
       return;
     } catch {
       // Fall through to compressed memory if OPFS write fails (e.g. quota exceeded)
-      try {
-        opfsHandle.close();
-      } catch {
-        // ignore
-      }
+      // An export still has records to read from it: it closes the handle when done
+      if (opfsHandle !== exportingHandle) closeQuietly(opfsHandle);
       opfsHandle = null;
       backend = 'memory-compressed';
     }
@@ -170,6 +172,14 @@ function flushStagingToStorage(): void {
   }
 }
 
+function closeQuietly(handle: SyncAccessHandleLike): void {
+  try {
+    handle.close();
+  } catch {
+    // ignore
+  }
+}
+
 /**
  * Writes the partially filled staging block through to OPFS. Without this the newest (up to)
  * 4,096 records exist only in worker RAM and vanish when the page reloads or is killed, which
@@ -181,12 +191,17 @@ function persistStagingToOpfs(sync: boolean): void {
   if (!opfsHandle) return;
   lastOpfsPersistAt = performance.now();
   flushStagingToStorage();
-  if (sync && opfsHandle) {
-    try {
-      opfsHandle.flush();
-    } catch {
-      // ignore
-    }
+  if (sync) syncOpfs();
+}
+
+/** Skipped when nothing was written: a storage sync is the costliest thing this worker does. */
+function syncOpfs(): void {
+  if (!opfsHandle || !opfsUnsynced) return;
+  try {
+    opfsHandle.flush();
+    opfsUnsynced = false;
+  } catch {
+    // ignore
   }
 }
 
@@ -247,18 +262,6 @@ function getStats(): InputRecorderStats {
   };
 }
 
-function concatUint8Arrays(parts: Uint8Array[]): Uint8Array {
-  let total = 0;
-  for (let i = 0; i < parts.length; i++) total += parts[i].byteLength;
-  const out = new Uint8Array(total);
-  let pos = 0;
-  for (let i = 0; i < parts.length; i++) {
-    out.set(parts[i], pos);
-    pos += parts[i].byteLength;
-  }
-  return out;
-}
-
 function encodeBlockNdjson(arr: Float64Array, count: number): Uint8Array {
   const lines: string[] = [];
   for (let i = 0; i < count; i++) {
@@ -267,35 +270,88 @@ function encodeBlockNdjson(arr: Float64Array, count: number): Uint8Array {
   return strToU8(lines.join('\n') + '\n');
 }
 
+interface ExportSink {
+  push(bytes: Uint8Array): void | Promise<void>;
+  finish(): void | Promise<void>;
+}
+
+/** Native gzip runs off this thread (so capture chunks keep flowing) and costs less CPU. */
+function createNativeGzipSink(out: Uint8Array[]): ExportSink {
+  const stream = new CompressionStream('gzip');
+  const writer = stream.writable.getWriter();
+  const drained = (async () => {
+    const reader = stream.readable.getReader();
+    for (;;) {
+      const { done, value } = await reader.read();
+      if (done) return;
+      out.push(value);
+    }
+  })();
+  // A codec failure also rejects write()/close(), which is where it gets handled
+  drained.catch(() => {});
+  return {
+    push: (bytes) => writer.write(bytes as Uint8Array<ArrayBuffer>),
+    finish: async () => {
+      await writer.close();
+      await drained;
+    },
+  };
+}
+
+function createFflateGzipSink(out: Uint8Array[]): ExportSink {
+  const gzipper = new Gzip({ level: 6 });
+  gzipper.ondata = (chunk) => {
+    out.push(chunk);
+  };
+  return {
+    push: (bytes) => gzipper.push(bytes, false),
+    finish: () => gzipper.push(new Uint8Array(0), true),
+  };
+}
+
 async function buildStreamingExport(
   meta: Record<string, unknown>,
   compress: boolean
-): Promise<{ bytes: Uint8Array; recordCount: number }> {
+): Promise<{ parts: Uint8Array[]; recordCount: number }> {
   if (opfsReadyPromise) await opfsReadyPromise;
-  flushStagingToStorage();
-  if (opfsHandle) {
+  if (compress && typeof CompressionStream === 'function') {
     try {
-      opfsHandle.flush();
+      const parts: Uint8Array[] = [];
+      return { parts, recordCount: await writeExport(meta, createNativeGzipSink(parts)) };
     } catch {
-      // ignore
+      // Start over with the JS encoder
     }
   }
+  const parts: Uint8Array[] = [];
+  const sink: ExportSink = compress
+    ? createFflateGzipSink(parts)
+    : { push: (bytes) => void parts.push(bytes), finish: () => {} };
+  return { parts, recordCount: await writeExport(meta, sink) };
+}
 
-  const outParts: Uint8Array[] = [];
-  const gzipper = compress ? new Gzip({ level: 6 }) : null;
-  if (gzipper) {
-    gzipper.ondata = (chunk) => {
-      outParts.push(chunk);
-    };
+async function writeExport(meta: Record<string, unknown>, sink: ExportSink): Promise<number> {
+  flushStagingToStorage();
+  syncOpfs();
+
+  const handle = opfsHandle;
+  exportingHandle = handle;
+  try {
+    return await writeSnapshot(meta, sink, handle);
+  } finally {
+    exportingHandle = null;
+    // A write failed mid-export and the backend moved on: release the handle now
+    if (handle && opfsHandle !== handle) closeQuietly(handle);
   }
+}
 
-  const pushBytes = (bytes: Uint8Array, isLast = false) => {
-    if (gzipper) {
-      gzipper.push(bytes, isLast);
-    } else if (bytes.byteLength > 0) {
-      outParts.push(bytes);
-    }
-  };
+async function writeSnapshot(
+  meta: Record<string, unknown>,
+  sink: ExportSink,
+  handle: SyncAccessHandleLike | null
+): Promise<number> {
+  // Capture chunks may land between awaits below: export exactly what the header describes.
+  const opfsTotal = handle ? opfsRecords : 0;
+  const segments = compressedSegments.slice();
 
   const headerLine =
     JSON.stringify({
@@ -303,41 +359,42 @@ async function buildStreamingExport(
       ...meta,
       stats: getStats(),
     }) + '\n';
-  pushBytes(strToU8(headerLine), false);
+  await sink.push(strToU8(headerLine));
 
   let recordCount = 0;
 
   // 1. Stream OPFS blocks (4,096 records = 512 KB at a time -> tiny peak RAM even for 1+ hour!)
-  if (opfsHandle && opfsRecords > 0) {
+  if (handle && opfsTotal > 0) {
     const readBuf = new Float64Array(BLOCK_RECORDS * RECORD_STRIDE);
     const readView = new Uint8Array(readBuf.buffer);
     let recCursor = 0;
-    while (recCursor < opfsRecords) {
-      const batchRecs = Math.min(BLOCK_RECORDS, opfsRecords - recCursor);
+    while (recCursor < opfsTotal) {
+      const batchRecs = Math.min(BLOCK_RECORDS, opfsTotal - recCursor);
       const bytesToRead = batchRecs * RECORD_BYTES;
       const sliceView =
         bytesToRead === BLOCK_BYTES ? readView : readView.subarray(0, bytesToRead);
-      opfsHandle.read(sliceView, { at: recCursor * RECORD_BYTES });
-      pushBytes(encodeBlockNdjson(readBuf, batchRecs), false);
+      handle.read(sliceView, { at: recCursor * RECORD_BYTES });
+      await sink.push(encodeBlockNdjson(readBuf, batchRecs));
       recCursor += batchRecs;
       recordCount += batchRecs;
     }
   }
 
   // 2. Stream any compressed in-memory segments
-  for (let s = 0; s < compressedSegments.length; s++) {
-    const seg = compressedSegments[s];
+  for (let s = 0; s < segments.length; s++) {
+    const seg = segments[s];
     const raw = gunzipSync(seg.gz);
     const floats = new Float64Array(raw.buffer, raw.byteOffset, seg.count * RECORD_STRIDE);
-    pushBytes(encodeBlockNdjson(floats, seg.count), false);
+    await sink.push(encodeBlockNdjson(floats, seg.count));
     recordCount += seg.count;
   }
 
-  // Finalize gzip stream
-  pushBytes(new Uint8Array(0), true);
-
-  return { bytes: concatUint8Arrays(outParts), recordCount };
+  await sink.finish();
+  return recordCount;
 }
+
+// An export yields between blocks; clear, stats and further exports queue behind it as before.
+let exportGate: Promise<void> = Promise.resolve();
 
 self.onmessage = async (ev: MessageEvent<InputRecorderToWorkerMessage>) => {
   const msg = ev.data;
@@ -350,6 +407,7 @@ self.onmessage = async (ev: MessageEvent<InputRecorderToWorkerMessage>) => {
     persistStagingToOpfs(true);
   } else if (msg.type === 'clear') {
     if (opfsReadyPromise) await opfsReadyPromise;
+    await exportGate;
     stagingCount = 0;
     compressedSegments.length = 0;
     compressedRecords = 0;
@@ -370,25 +428,32 @@ self.onmessage = async (ev: MessageEvent<InputRecorderToWorkerMessage>) => {
     }
   } else if (msg.type === 'stats') {
     if (opfsReadyPromise) await opfsReadyPromise;
+    await exportGate;
     postBack({ type: 'stats', reqId: msg.reqId, stats: getStats() });
   } else if (msg.type === 'export') {
-    const { bytes, recordCount } = await buildStreamingExport(
-      msg.meta as unknown as Record<string, unknown>,
-      msg.compress
-    );
-    const outBuf =
-      bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength
-        ? (bytes.buffer as ArrayBuffer)
-        : (bytes.slice().buffer as ArrayBuffer);
-    postBack(
-      {
-        type: 'export-result',
-        reqId: msg.reqId,
-        buffer: outBuf,
-        compressed: msg.compress,
-        recordCount,
-      },
-      [outBuf]
-    );
+    const run = exportGate.then(async () => {
+      const { parts, recordCount } = await buildStreamingExport(
+        msg.meta as unknown as Record<string, unknown>,
+        msg.compress
+      );
+      // Parts are handed over as they are: joining them first would double peak memory
+      const buffers = parts.map((part) =>
+        part.byteLength === part.buffer.byteLength
+          ? (part.buffer as ArrayBuffer)
+          : (part.slice().buffer as ArrayBuffer)
+      );
+      postBack(
+        {
+          type: 'export-result',
+          reqId: msg.reqId,
+          buffers,
+          compressed: msg.compress,
+          recordCount,
+        },
+        buffers
+      );
+    });
+    exportGate = run.catch(() => {});
+    await run;
   }
 };

@@ -15,6 +15,7 @@ import {
   InputEventKind,
   InputFlagBits,
   InputTypeCode,
+  OPFS_TRACE_FILENAME,
   RECORD_STRIDE,
   encodePointerType,
   type ArbitrationDecisionCode,
@@ -28,15 +29,18 @@ import {
 
 type SafariGestureEvent = Event & { scale?: number; clientX?: number; clientY?: number };
 
+const NO_BUFFER = new Float64Array(0);
+
 export class InputTraceRecorder {
   private worker: Worker | null = null;
   private active = false;
   private target: HTMLElement | null = null;
   private getContextFlags: (() => number) | null = null;
 
-  private activeBuf: Float64Array = new Float64Array(CHUNK_CAPACITY * RECORD_STRIDE);
+  // Chunks are allocated by attach() and dropped by detach(): tracing is off for nearly everyone
+  private activeBuf: Float64Array = NO_BUFFER;
   private writeCount = 0;
-  private pool: Float64Array[] = [new Float64Array(CHUNK_CAPACITY * RECORD_STRIDE)];
+  private pool: Float64Array[] = [];
   private idleFlushTimer = 0;
 
   private reqSeq = 1;
@@ -62,7 +66,7 @@ export class InputTraceRecorder {
         const msg = ev.data;
         if (!msg) return;
         if (msg.type === 'recycle') {
-          if (this.pool.length < 4 && msg.buffer.byteLength === CHUNK_CAPACITY * RECORD_STRIDE * 8) {
+          if (this.active && this.pool.length < 4 && msg.buffer.byteLength === CHUNK_CAPACITY * RECORD_STRIDE * 8) {
             this.pool.push(new Float64Array(msg.buffer));
           }
         } else if (msg.type === 'stats') {
@@ -78,7 +82,7 @@ export class InputTraceRecorder {
             const mime = msg.compressed ? 'application/gzip' : 'application/x-ndjson';
             const ext = msg.compressed ? 'jsonl.gz' : 'jsonl';
             const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
-            const blob = new Blob([msg.buffer], { type: mime });
+            const blob = new Blob(msg.buffers, { type: mime });
             cb({
               blob,
               filename: `quire-input-trace-${stamp}.${ext}`,
@@ -100,6 +104,8 @@ export class InputTraceRecorder {
 
     this.target = target;
     this.getContextFlags = getContextFlags;
+    this.activeBuf = new Float64Array(CHUNK_CAPACITY * RECORD_STRIDE);
+    this.pool.push(new Float64Array(CHUNK_CAPACITY * RECORD_STRIDE));
     this.active = true;
 
     const opts: AddEventListenerOptions = { capture: true, passive: true };
@@ -142,6 +148,9 @@ export class InputTraceRecorder {
     this.target = null;
     this.getContextFlags = null;
     this.active = false;
+    this.activeBuf = NO_BUFFER;
+    this.writeCount = 0;
+    this.pool.length = 0;
   }
 
   /** Zero-allocation arbitration decision marker correlated with raw Safari events. */
@@ -197,7 +206,32 @@ export class InputTraceRecorder {
     this.worker?.postMessage({ type: 'persist' } satisfies InputRecorderToWorkerMessage);
   }
 
+  /** True only when the trace file is known to be missing or empty; any doubt goes to the worker. */
+  private async hasNoStoredTrace(): Promise<boolean> {
+    try {
+      const root = await navigator.storage.getDirectory();
+      const handle = await root.getFileHandle(OPFS_TRACE_FILENAME);
+      return (await handle.getFile()).size === 0;
+    } catch (err) {
+      return (err as DOMException | null)?.name === 'NotFoundError';
+    }
+  }
+
   async getStats(): Promise<InputRecorderStats | null> {
+    // Settings asks for stats every time it opens. Without a trace there is nothing to report, so
+    // do not leave a worker (thread, JS heap, open file handle) running for the rest of the session.
+    if (!this.worker && typeof Worker !== 'undefined' && (await this.hasNoStoredTrace())) {
+      if (!this.worker) {
+        return {
+          backend: 'opfs',
+          totalRecorded: 0,
+          retainedRecords: 0,
+          droppedRecords: 0,
+          retainedBytes: 0,
+          decisionCounts: {},
+        };
+      }
+    }
     const worker = this.ensureWorker();
     if (!worker) return null;
     this.flush();

@@ -102,7 +102,14 @@ export class AudioSyncRecorder {
     const options: MediaRecorderOptions = { audioBitsPerSecond: 48_000 };
     if (this.mimeType) options.mimeType = this.mimeType;
 
-    this.mediaRecorder = new MediaRecorder(this.stream, options);
+    try {
+      this.mediaRecorder = new MediaRecorder(this.stream, options);
+    } catch (err) {
+      // The caller drops this recorder on failure: an open mic would keep capturing (and draining)
+      this.stream.getTracks().forEach((t) => t.stop());
+      this.stream = null;
+      throw err;
+    }
     this.mediaRecorder.ondataavailable = (ev) => {
       if (ev.data && ev.data.size > 0) {
         const chunk = ev.data;
@@ -147,7 +154,19 @@ export class AudioSyncRecorder {
     }
 
     // 10-second crash-safe streaming flush interval (PRD NFR 6.1)
-    this.mediaRecorder.start(10_000);
+    try {
+      this.mediaRecorder.start(10_000);
+    } catch (err) {
+      // As above, start() can also be refused (no usable encoder): release mic and listener
+      this.stream.getTracks().forEach((t) => t.stop());
+      this.stream = null;
+      this.mediaRecorder = null;
+      if (this.visibilityListener && typeof document !== 'undefined') {
+        document.removeEventListener('visibilitychange', this.visibilityListener);
+        this.visibilityListener = null;
+      }
+      throw err;
+    }
     this.state = 'recording';
     await this.acquireWakeLock();
 
@@ -232,21 +251,24 @@ export class AudioSyncRecorder {
       }
     });
 
-    await this.pendingFlushChain;
-    if (this.blobKey) {
-      await quireStorage.finalizeBlobStream(this.blobKey);
-    }
-
+    // The last chunk has been delivered: power the mic down now rather than after the storage writes
+    this.stream?.getTracks().forEach((t) => t.stop());
+    this.stream = null;
     if (this.visibilityListener && typeof document !== 'undefined') {
       document.removeEventListener('visibilitychange', this.visibilityListener);
       this.visibilityListener = null;
     }
 
-    this.stream?.getTracks().forEach((t) => t.stop());
-    this.stream = null;
-    this.mediaRecorder = null;
-    this.state = 'idle';
-    await this.releaseWakeLock();
+    try {
+      await this.pendingFlushChain;
+      if (this.blobKey) {
+        await quireStorage.finalizeBlobStream(this.blobKey);
+      }
+      this.mediaRecorder = null;
+      this.state = 'idle';
+    } finally {
+      await this.releaseWakeLock();
+    }
 
     const finalDuration = Math.round(this.accumulatedMs);
     const finalSegments = [...this.segments];
@@ -263,16 +285,26 @@ export class AudioSyncRecorder {
   }
 
   private async acquireWakeLock(): Promise<void> {
+    // A second sentinel would orphan the first, which then keeps the screen on after stop()
+    if (this.wakeLock && !this.wakeLock.released) return;
     try {
       if ('wakeLock' in navigator && navigator.wakeLock?.request) {
-        this.wakeLock = await navigator.wakeLock.request('screen');
+        const lock = await navigator.wakeLock.request('screen');
+        const held = this.wakeLock as WakeLockSentinel | null;
+        // stop() or an overlapping acquire may have finished while the request was pending
+        if (this.state === 'idle' || (held && !held.released)) {
+          await lock.release().catch(() => {});
+        } else {
+          this.wakeLock = lock;
+          this.removeFallbackVideo();
+        }
         return;
       }
     } catch {
       // Fall through to hidden video fallback for iPadOS <18.4
     }
 
-    if (typeof document !== 'undefined' && !this.fallbackVideoEl) {
+    if (typeof document !== 'undefined' && !this.fallbackVideoEl && this.state !== 'idle') {
       try {
         const video = document.createElement('video');
         video.setAttribute('playsinline', '');
@@ -282,12 +314,24 @@ export class AudioSyncRecorder {
         video.style.cssText =
           'position:fixed;width:1px;height:1px;opacity:0.001;pointer-events:none;top:0;left:0;';
         document.body.appendChild(video);
-        await video.play().catch(() => {});
+        // Tracked before play() settles, so an overlapping acquire or stop() cannot orphan a looping video
         this.fallbackVideoEl = video;
+        await video.play().catch(() => {});
       } catch {
         // Non-fatal
       }
     }
+  }
+
+  private removeFallbackVideo(): void {
+    if (!this.fallbackVideoEl) return;
+    try {
+      this.fallbackVideoEl.pause();
+      this.fallbackVideoEl.remove();
+    } catch {
+      // ignore
+    }
+    this.fallbackVideoEl = null;
   }
 
   private async releaseWakeLock(): Promise<void> {
@@ -297,15 +341,7 @@ export class AudioSyncRecorder {
       // ignore
     }
     this.wakeLock = null;
-    if (this.fallbackVideoEl) {
-      try {
-        this.fallbackVideoEl.pause();
-        this.fallbackVideoEl.remove();
-      } catch {
-        // ignore
-      }
-      this.fallbackVideoEl = null;
-    }
+    this.removeFallbackVideo();
   }
 }
 
