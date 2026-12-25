@@ -21,7 +21,14 @@ const recorder = vi.hoisted(() => ({
 
 vi.mock('../src/engine/inputRecorder', () => ({ inputTraceRecorder: recorder }));
 
-import { PageManagerModal, SettingsModal } from '../src/components/Modals';
+const exporter = vi.hoisted(() => ({
+  exportNoteToVectorPdf: vi.fn(async (_note: unknown, _opts: { pageIndices: number[] }) => new Uint8Array(1)),
+  shareOrDownloadFile: vi.fn(async () => {}),
+}));
+
+vi.mock('../src/engine/exportEngine', () => exporter);
+
+import { ExportModal, PageManagerModal, SettingsModal } from '../src/components/Modals';
 import { DEFAULT_SETTINGS } from '../src/engine/storage';
 
 type PageManagerProps = Parameters<typeof PageManagerModal>[0];
@@ -230,5 +237,27 @@ describe('SettingsModal', () => {
       ...props.settings,
       predictionLookaheadMs: 4,
     });
+  });
+});
+
+describe('ExportModal', () => {
+  it('clamps absurd custom ranges to the note instead of iterating them', async () => {
+    const props = {
+      note: makeNote(makePages(5)),
+      activePageIndex: 0,
+      onClose: vi.fn(),
+      onToast: vi.fn(),
+    };
+    await act(async () => render(h(ExportModal, props), root));
+    const custom = [...root.querySelectorAll('button')].find((b) => b.textContent === 'Custom')!;
+    await act(async () => custom.click());
+    const input = root.querySelector<HTMLInputElement>('input[type="text"]')!;
+    await act(async () => {
+      input.value = '4-99999999999999, 0-2';
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(async () => root.querySelector<HTMLButtonElement>('#btn-export-vector-pdf')!.click());
+    await vi.waitFor(() => expect(props.onClose).toHaveBeenCalled());
+    expect(exporter.exportNoteToVectorPdf.mock.calls[0][1].pageIndices).toEqual([0, 1, 3, 4]);
   });
 });

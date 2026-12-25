@@ -509,9 +509,9 @@ export function ExportModal({
       if (trimmed.includes('-')) {
         const [a, b] = trimmed.split('-').map((n) => parseInt(n.trim(), 10));
         if (!Number.isNaN(a) && !Number.isNaN(b)) {
-          for (let i = Math.min(a, b); i <= Math.max(a, b); i++) {
-            if (i >= 1 && i <= note.pages.length) indices.add(i - 1);
-          }
+          // Clamp first: a typo like "1-9999999999" must not spin the main thread.
+          const last = Math.min(Math.max(a, b), note.pages.length);
+          for (let i = Math.max(Math.min(a, b), 1); i <= last; i++) indices.add(i - 1);
         }
       } else {
         const n = parseInt(trimmed, 10);
