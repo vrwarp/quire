@@ -23,6 +23,28 @@ export interface SyncMergeResult {
   conflictCopy: NoteDocument | null;
 }
 
+/** True when some shared page has ink on each side that the other side lacks. */
+function hasDivergedPage(local: NoteDocument, remote: NoteDocument): boolean {
+  const remotePageIds = new Set(remote.pages.map((p) => p.pageId));
+  for (const { pageId } of local.pages) {
+    if (!remotePageIds.has(pageId)) continue;
+    const localStrokes = local.strokesByPage[pageId] ?? [];
+    const remoteStrokes = remote.strokesByPage[pageId] ?? [];
+
+    // Usual case: unchanged page, or one side only appended. No id sets needed.
+    const sharedLen = Math.min(localStrokes.length, remoteStrokes.length);
+    let i = 0;
+    while (i < sharedLen && localStrokes[i].id === remoteStrokes[i].id) i++;
+    if (i === sharedLen) continue;
+
+    const remoteIds = new Set(remoteStrokes.map((s) => s.id));
+    if (!localStrokes.some((s) => !remoteIds.has(s.id))) continue;
+    const localIds = new Set(localStrokes.map((s) => s.id));
+    if (remoteStrokes.some((s) => !localIds.has(s.id))) return true;
+  }
+  return false;
+}
+
 export function mergeNoteVersions(local: NoteDocument, remote: NoteDocument): SyncMergeResult {
   // Identical HLC -> no-op
   if (
@@ -34,23 +56,8 @@ export function mergeNoteVersions(local: NoteDocument, remote: NoteDocument): Sy
   }
 
   // Same device or strict linear progression with identical page stroke counts -> fast-forward newer
-  const localPageIds = new Set(local.pages.map((p) => p.pageId));
-  const remotePageIds = new Set(remote.pages.map((p) => p.pageId));
-  const sharedPages = [...localPageIds].filter((id) => remotePageIds.has(id));
-
-  let hasConcurrentPageConflict = false;
-  for (const pid of sharedPages) {
-    const localStrokes = local.strokesByPage[pid] ?? [];
-    const remoteStrokes = remote.strokesByPage[pid] ?? [];
-    const localIds = new Set(localStrokes.map((s) => s.id));
-    const remoteIds = new Set(remoteStrokes.map((s) => s.id));
-    const localOnly = localStrokes.some((s) => !remoteIds.has(s.id));
-    const remoteOnly = remoteStrokes.some((s) => !localIds.has(s.id));
-    if (localOnly && remoteOnly && local.hlc.deviceId !== remote.hlc.deviceId) {
-      hasConcurrentPageConflict = true;
-      break;
-    }
-  }
+  const hasConcurrentPageConflict =
+    local.hlc.deviceId !== remote.hlc.deviceId && hasDivergedPage(local, remote);
 
   if (!hasConcurrentPageConflict) {
     const winner =

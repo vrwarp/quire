@@ -1,7 +1,8 @@
 import { describe, expect, it } from 'vitest';
-import type { BBox, VectorStroke } from '../src/types';
+import type { BBox, NoteDocument, VectorStroke } from '../src/types';
 import { decodeLatestWalFrame, decodePageQbin, encodePageQbin, encodeWalFrame } from '../src/engine/qbin';
 import { PageSpatialIndex } from '../src/engine/spatialIndex';
+import { mergeNoteVersions } from '../src/engine/syncEngine';
 
 /** Deterministic PRNG so failures reproduce. */
 function rng(seed: number): () => number {
@@ -164,5 +165,37 @@ describe('encodeWalFrame', () => {
     expect(qbin).toEqual(snapshot);
     expect(frame).toEqual(encodeWalFrame(snapshot));
     expect(decodeLatestWalFrame(frame)!.strokes.map((s) => s.id)).toEqual(['a']);
+  });
+});
+
+describe('mergeNoteVersions conflict detection', () => {
+  const note = (deviceId: string, ts: number, pages: Record<string, string[]>) =>
+    ({
+      id: 'n',
+      title: 'Note',
+      updatedAt: ts,
+      hlc: { ts, counter: 0, deviceId },
+      pages: Object.keys(pages).map((pageId) => ({ pageId })),
+      strokesByPage: Object.fromEntries(
+        Object.entries(pages).map(([k, ids]) => [k, ids.map((id) => makeStroke(id, rng(1)))])
+      ),
+    }) as unknown as NoteDocument;
+
+  it.each([
+    ['unchanged', ['a', 'b'], ['a', 'b'], false],
+    ['remote appended', ['a'], ['a', 'b'], false],
+    ['local erased from the middle', ['a', 'c'], ['a', 'b', 'c'], false],
+    ['reordered only', ['a', 'b'], ['b', 'a'], false],
+    ['both appended', ['a', 'b'], ['a', 'c'], true],
+    ['erased here, appended there', ['a', 'b', 'c'], ['a', 'c', 'd'], true],
+  ])('%s', (_label, localIds, remoteIds, conflict) => {
+    const local = note('A', 1, { p0: ['z'], p1: localIds, onlyLocal: ['x'] });
+    const remote = note('B', 2, { p0: ['z'], p1: remoteIds, onlyRemote: ['y'] });
+    const { merged, conflictCopy } = mergeNoteVersions(local, remote);
+    expect(conflictCopy !== null).toBe(conflict);
+    expect(merged).toBe(conflict ? local : remote);
+    // Same device: never a conflict, newest wins
+    const sameDevice = { ...remote, hlc: { ...remote.hlc, deviceId: 'A' } };
+    expect(mergeNoteVersions(local, sameDevice)).toEqual({ merged: sameDevice, conflictCopy: null });
   });
 });
