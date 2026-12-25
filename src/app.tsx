@@ -45,6 +45,7 @@ import {
 import { AudioSyncRecorder, formatDuration, type RecordingState } from './engine/audio';
 import { WindowLockCoordinator } from './engine/windowLock';
 import { NoteSaveQueue } from './engine/noteSaveQueue';
+import { clearSaveJournal, recoverSaveJournal, writeSaveJournal } from './engine/saveJournal';
 import { getCachedThumbUrl, loadThumbUrl } from './engine/thumbnails';
 import {
   attachOsFileHandlers,
@@ -330,6 +331,7 @@ export function App() {
     void (async () => {
       await coordinator.claimOwnership();
       await quireStorage.init();
+      await recoverSaveJournal(quireStorage);
       const [loadedSettings, loadedSummaries, loadedFolders, health] = await Promise.all([
         quireStorage.loadSettings(),
         quireStorage.loadNoteSummaries(),
@@ -463,19 +465,27 @@ export function App() {
   }, [saveSettings]);
 
   useEffect(() => {
-    const onVisibility = () => {
-      if (document.visibilityState === 'hidden') flushPendingSaves();
+    // The page may be gone before storage confirms these writes: keep a synchronous copy until then
+    const secureUnsaved = () => {
+      const flushed = flushPendingSaves();
+      writeSaveJournal(saveQueue.unsaved());
+      void flushed.then(() => {
+        if (saveQueue.unsaved().length === 0) clearSaveJournal();
+      });
     };
-    window.addEventListener('pagehide', flushPendingSaves);
-    window.addEventListener('beforeunload', flushPendingSaves);
+    const onVisibility = () => {
+      if (document.visibilityState === 'hidden') secureUnsaved();
+    };
+    window.addEventListener('pagehide', secureUnsaved);
+    window.addEventListener('beforeunload', secureUnsaved);
     document.addEventListener('visibilitychange', onVisibility);
     return () => {
       flushPendingSaves();
-      window.removeEventListener('pagehide', flushPendingSaves);
-      window.removeEventListener('beforeunload', flushPendingSaves);
+      window.removeEventListener('pagehide', secureUnsaved);
+      window.removeEventListener('beforeunload', secureUnsaved);
       document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [flushPendingSaves]);
+  }, [flushPendingSaves, saveQueue]);
 
   const persistNote = useCallback(
     (updated: NoteDocument, dirtyPageIds?: string[], immediate = false) => {

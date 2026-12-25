@@ -1,4 +1,5 @@
 import type { NoteDocument, NoteSummary } from '../types';
+import type { UnsavedNote } from './saveJournal';
 
 const SAVE_DEBOUNCE_MS = 180;
 const RETRY_BASE_MS = 2_000;
@@ -20,7 +21,10 @@ interface PendingSave {
 export class NoteSaveQueue {
   private pending = new Map<string, PendingSave>();
   /** Newest document handed to storage per note, so a failed write never requeues an older version. */
-  private inFlight = new Map<string, { note: NoteDocument; writes: number }>();
+  private inFlight = new Map<
+    string,
+    { note: NoteDocument; writes: number; dirtyPageIds?: Set<string> }
+  >();
   private writes = new Set<Promise<void>>();
   private consecutiveFailures = 0;
   private suspended = false;
@@ -62,6 +66,20 @@ export class NoteSaveQueue {
     return [...this.pending.values()].map((entry) => entry.note);
   }
 
+  /** Everything storage has not confirmed yet, writes in progress included. */
+  unsaved(): UnsavedNote[] {
+    const ids = new Set([...this.inFlight.keys(), ...this.pending.keys()]);
+    return [...ids].map((id) => {
+      const owed = [this.inFlight.get(id), this.pending.get(id)].filter((e) => e !== undefined);
+      return {
+        note: owed[owed.length - 1].note,
+        dirtyPageIds: owed.every((e) => e.dirtyPageIds)
+          ? [...new Set(owed.flatMap((e) => [...e.dirtyPageIds!]))]
+          : undefined,
+      };
+    });
+  }
+
   cancel(noteId: string): void {
     clearTimeout(this.pending.get(noteId)?.timer);
     this.pending.delete(noteId);
@@ -98,12 +116,14 @@ export class NoteSaveQueue {
     clearTimeout(entry.timer);
     this.pending.delete(noteId);
 
-    const slot = this.inFlight.get(noteId) ?? { note: entry.note, writes: 0 };
+    const dirty = entry.dirtyPageIds;
+    const slot = this.inFlight.get(noteId) ?? { note: entry.note, writes: 0, dirtyPageIds: dirty };
     slot.note = entry.note;
     slot.writes++;
+    slot.dirtyPageIds =
+      dirty && slot.dirtyPageIds ? new Set([...slot.dirtyPageIds, ...dirty]) : undefined;
     this.inFlight.set(noteId, slot);
 
-    const dirty = entry.dirtyPageIds;
     const done = this.write(entry.note, dirty ? [...dirty] : undefined)
       .then(
         () => {
