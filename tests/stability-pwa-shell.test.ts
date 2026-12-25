@@ -77,4 +77,16 @@ describe('service worker updates', () => {
     onUpdate.mock.calls[0][0].applyUpdate();
     expect(reload).toHaveBeenCalledTimes(1);
   });
+
+  it('waits for the storage worker to drain queued saves before reloading', async () => {
+    const { sw } = mockServiceWorker('installed');
+    const drained = vi.spyOn(quireStorage, 'loadSettings').mockResolvedValue(DEFAULT_SETTINGS);
+    const onUpdate = vi.fn<(c: PwaUpdateController) => void>();
+    dispose = registerQuireServiceWorker(onUpdate, { forceProd: true, updateIntervalMs: 0 });
+    await vi.waitFor(() => expect(onUpdate).toHaveBeenCalledTimes(1));
+
+    onUpdate.mock.calls[0][0].applyUpdate();
+    sw.dispatchEvent(new Event('controllerchange'));
+    await vi.waitFor(() => expect(drained).toHaveBeenCalledTimes(1));
+  });
 });

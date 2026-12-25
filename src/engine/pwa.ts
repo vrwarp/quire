@@ -1,5 +1,6 @@
 import pdfiumWasmUrl from '@embedpdf/pdfium/pdfium.wasm?url';
 import { logDiagnostic } from './diagnostics';
+import { quireStorage } from './storage';
 
 const SHARE_STAGING_CACHE = 'quire-share-staging-v1';
 
@@ -23,6 +24,24 @@ export interface RegisterPwaOptions {
 const DEFAULT_UPDATE_INTERVAL_MS = 30 * 60 * 1000;
 const DEFAULT_MIN_CHECK_INTERVAL_MS = 60 * 1000;
 
+/**
+ * Reloading kills the storage worker together with any saves still queued in it. Wait out the
+ * note-save debounce (180 ms), then for one storage round-trip: the worker answers in order,
+ * so once it replies every earlier save has been written. Bounded in case storage is stuck.
+ */
+async function reloadAfterPendingSaves(): Promise<void> {
+  await new Promise<void>((resolve) => window.setTimeout(resolve, 250));
+  try {
+    await Promise.race([
+      quireStorage.loadSettings(),
+      new Promise<void>((resolve) => window.setTimeout(resolve, 5000)),
+    ]);
+  } catch (err) {
+    logDiagnostic('warn', 'pwa', 'Storage did not confirm pending saves before reload', err);
+  }
+  window.location.reload();
+}
+
 let activeRegistration: ServiceWorkerRegistration | null = null;
 let activeNotifyWaiting: ((waiting: ServiceWorker) => void) | null = null;
 
@@ -43,7 +62,7 @@ export function registerQuireServiceWorker(
 
   const updateIntervalMs = options.updateIntervalMs ?? DEFAULT_UPDATE_INTERVAL_MS;
   const minCheckIntervalMs = options.minCheckIntervalMs ?? DEFAULT_MIN_CHECK_INTERVAL_MS;
-  const reload = options.reload ?? (() => window.location.reload());
+  const reload = options.reload ?? (() => void reloadAfterPendingSaves());
 
   let disposed = false;
   let registered: ServiceWorkerRegistration | null = null;
