@@ -480,6 +480,10 @@ export function NoteEditor({
 
   const sendToWetWorker = useCallback(
     (msg: InkWorkerMessage) => {
+      // A stroke being drawn owns the wet surface. An unrelated blanket clear (the replay effect
+      // sends one on every zoom or page change) would drop its points in the worker, which then
+      // ignores the rest of the stroke; whoever ends a stroke resets activeStrokeRef first.
+      if (msg.type === 'clear' && msg.seq === undefined && activeStrokeRef.current) return;
       postToWetSurface(msg);
       if (msg.type === 'lasso-overlay') {
         lassoOverlayRef.current = msg.liftedStrokes.length > 0 ? msg : null;
