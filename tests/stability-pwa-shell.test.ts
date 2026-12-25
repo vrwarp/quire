@@ -285,4 +285,20 @@ describe('boot recovery (theme-init.js)', () => {
     script.dispatchEvent(new Event('error'));
     expect(document.querySelector('#app button')?.textContent).toContain('could not load');
   });
+
+  it('does not auto-reload when the one-reload guard cannot be stored', () => {
+    document.body.innerHTML = '<div id="app"></div>';
+    sessionStorage.clear();
+    const setItem = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+      throw new DOMException('full', 'QuotaExceededError');
+    });
+    new Function(readFileSync('public/theme-init.js', 'utf8'))();
+    const script = document.createElement('script');
+    script.type = 'module';
+    document.body.appendChild(script);
+    script.dispatchEvent(new Event('error'));
+    expect(setItem).toHaveBeenCalled();
+    // A button rather than a reload, which could otherwise repeat forever
+    expect(document.querySelector('#app button')?.textContent).toContain('could not load');
+  });
 });
