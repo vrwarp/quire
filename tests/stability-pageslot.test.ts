@@ -254,4 +254,13 @@ describe('PageSlot under canvas memory pressure', () => {
     await act(async () => void (await new Promise((r) => setTimeout(r, 1100))));
     expect(fill).toHaveBeenCalled();
   });
+
+  it('repaints highlighter and PDF layers after the browser restores a lost context', async () => {
+    await show({ strokes: [stroke('h1')] });
+    draws = [];
+    await act(async () => void pdfCanvas().dispatchEvent(new Event('contextrestored')));
+    await act(async () => {});
+    expect(draws.map((d) => d.canvas)).toContain(host.querySelector('.highlighter-layer'));
+    expect(draws.at(-1)).toMatchObject({ canvas: pdfCanvas(), op: 'multiply' });
+  });
 });

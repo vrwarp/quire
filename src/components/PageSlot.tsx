@@ -523,6 +523,21 @@ export function PageSlot({
     compositeSubTileWithHighlighters,
   ]);
 
+  // When the GPU process dies (memory pressure, backgrounding) the browser clears every 2D canvas and
+  // fires `contextrestored` on it: repaint, or the page's ink looks deleted. The event does not
+  // bubble, so listen in the capture phase.
+  useEffect(() => {
+    const el = slotRef.current;
+    if (!el) return;
+    const onContextRestored = () => {
+      prevHlStateRef.current = null;
+      prevPenStateRef.current = null;
+      setRedrawEpoch((n) => n + 1);
+    };
+    el.addEventListener('contextrestored', onContextRestored, true);
+    return () => el.removeEventListener('contextrestored', onContextRestored, true);
+  }, []);
+
   // Load object URLs for embedded images
   useEffect(() => {
     if (!isVisible || images.length === 0) return;
