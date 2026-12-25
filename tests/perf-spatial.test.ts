@@ -149,3 +149,20 @@ describe('decodePageQbin', () => {
     expect(xs(qbin.subarray(0, qbin.length - 5 * 16))).toEqual([[0, 1], [], []]);
   });
 });
+
+describe('encodeWalFrame', () => {
+  it('frames a fresh snapshot without copying it, byte-identical to the copying path', () => {
+    const qbin = encodePageQbin({
+      pageId: 'pg',
+      strokes: [makeStroke('a', rng(1))],
+      textBoxes: [],
+      images: [],
+    });
+    const snapshot = qbin.slice();
+    const frame = encodeWalFrame(qbin);
+    expect(frame.buffer).toBe(qbin.buffer);
+    expect(qbin).toEqual(snapshot);
+    expect(frame).toEqual(encodeWalFrame(snapshot));
+    expect(decodeLatestWalFrame(frame)!.strokes.map((s) => s.id)).toEqual(['a']);
+  });
+});

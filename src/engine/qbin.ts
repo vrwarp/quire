@@ -37,6 +37,11 @@ interface QbinHeaderMeta {
   images: ImageItem[];
 }
 
+const WAL_HEADER_BYTES = 8;
+
+/** Snapshots from encodePageQbin, which are allocated with room for a WAL header in front. */
+const snapshotsWithWalHeadroom = new WeakSet<Uint8Array>();
+
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
 
@@ -71,8 +76,9 @@ export function encodePageQbin(payload: PagePayload): Uint8Array {
   const alignedPointsOffset = (headerLen + 3) & ~3;
   const totalBytes = alignedPointsOffset + totalPoints * POINT_STRIDE_BYTES;
 
-  const out = new Uint8Array(totalBytes);
-  const view = new DataView(out.buffer);
+  const buffer = new ArrayBuffer(WAL_HEADER_BYTES + totalBytes);
+  const out = new Uint8Array(buffer, WAL_HEADER_BYTES, totalBytes);
+  const view = new DataView(buffer, WAL_HEADER_BYTES, totalBytes);
   view.setUint32(0, MAGIC, true);
   view.setUint32(4, VERSION, true);
   view.setUint32(8, metaBytes.byteLength, true);
@@ -92,6 +98,7 @@ export function encodePageQbin(payload: PagePayload): Uint8Array {
     }
   }
 
+  snapshotsWithWalHeadroom.add(out);
   return out;
 }
 
@@ -124,7 +131,8 @@ export function decodePageQbin(bytes: Uint8Array): PagePayload {
     // Sized once from the header: growing 5,000 arrays by push re-copies them and leaves slack
     const available = Math.floor((bytes.byteLength - offset) / POINT_STRIDE_BYTES);
     const pointCount = sm.pointCount > 0 ? Math.min(sm.pointCount, available) : 0;
-    const points = new Array<StrokePoint>(pointCount);
+    const points: StrokePoint[] = [];
+    points.length = pointCount;
     for (let i = 0; i < pointCount; i++) {
       points[i] = {
         x: view.getFloat32(offset, true),
@@ -162,13 +170,22 @@ export function decodePageQbin(bytes: Uint8Array): PagePayload {
 /**
  * Wraps a `.qbin` frame in a length-prefixed WAL record (`[4B length][4B checksum][payload]`)
  * so partial writes from a power loss are cleanly ignored during WAL replay.
+ *
+ * Snapshots fresh from `encodePageQbin` are framed in place (the frame shares their memory):
+ * a dense page is several MB and this runs on every autosave.
  */
 export function encodeWalFrame(qbinBytes: Uint8Array): Uint8Array {
-  const frame = new Uint8Array(8 + qbinBytes.byteLength);
-  const view = new DataView(frame.buffer);
+  const frameLen = WAL_HEADER_BYTES + qbinBytes.byteLength;
+  let frame: Uint8Array;
+  if (snapshotsWithWalHeadroom.has(qbinBytes)) {
+    frame = new Uint8Array(qbinBytes.buffer, qbinBytes.byteOffset - WAL_HEADER_BYTES, frameLen);
+  } else {
+    frame = new Uint8Array(frameLen);
+    frame.set(qbinBytes, WAL_HEADER_BYTES);
+  }
+  const view = new DataView(frame.buffer, frame.byteOffset, frameLen);
   view.setUint32(0, qbinBytes.byteLength, true);
   view.setUint32(4, fnv1a32(qbinBytes), true);
-  frame.set(qbinBytes, 8);
   return frame;
 }
 
