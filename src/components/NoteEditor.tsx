@@ -182,6 +182,9 @@ export function NoteEditor({
   const workerRef = useRef<Worker | null>(null);
   const fallbackWetCtxRef = useRef<CanvasRenderingContext2D | null>(null);
   const wetDprRef = useRef(1);
+  // Main-thread fallback: device-px area last drawn, and the bounds of the points of stroke `seq`
+  const fallbackDirtyRef = useRef<{ x: number; y: number; w: number; h: number } | null>(null);
+  const fallbackBoundsRef = useRef<{ seq: number; counted: number; box: BBox } | null>(null);
   const flushWetResizeRef = useRef<(() => void) | null>(null);
   const wetSeqRef = useRef(0);
   const governorRef = useRef<ProMotionGovernor | null>(null);
@@ -396,14 +399,30 @@ export function NoteEditor({
     const canvas = wetCanvasRef.current;
     if (!ctx || !canvas) return;
     const dpr = wetDprRef.current;
+    const clearDirty = () => {
+      const d = fallbackDirtyRef.current;
+      if (d) ctx.clearRect(d.x, d.y, d.w, d.h);
+      fallbackDirtyRef.current = null;
+    };
+    const markDirty = (minX: number, minY: number, maxX: number, maxY: number, pad: number) => {
+      const x = Math.floor((minX - pad) * dpr);
+      const y = Math.floor((minY - pad) * dpr);
+      fallbackDirtyRef.current = {
+        x,
+        y,
+        w: Math.ceil((maxX + pad) * dpr) - x,
+        h: Math.ceil((maxY + pad) * dpr) - y,
+      };
+    };
     if (msg.type === 'clear') {
       if (msg.seq !== undefined && msg.seq !== wetSeqRef.current) return;
-      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      clearDirty();
     } else if (msg.type === 'eraser-cursor') {
       const cx = msg.offsetX + msg.x * msg.zoom;
       const cy = msg.offsetY + msg.y * msg.zoom;
       const rCss = Math.max(4, msg.radiusPt * msg.zoom);
-      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      clearDirty();
+      markDirty(cx, cy, cx, cy, rCss + 6);
       ctx.save();
       ctx.scale(dpr, dpr);
       ctx.beginPath();
@@ -424,18 +443,51 @@ export function NoteEditor({
     ) {
       const cur = activeStrokeRef.current;
       if (!cur || msg.seq !== cur.seq) return;
-      const pts =
-        msg.type === 'wet-append' ? [...cur.points, ...msg.predicted] : cur.points;
-      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      const pts = cur.points;
+      const count = pts.length;
+      const predicted = msg.type === 'wet-append' ? msg.predicted : [];
+      let bounds = fallbackBoundsRef.current;
+      if (bounds?.seq !== cur.seq) {
+        bounds = {
+          seq: cur.seq,
+          counted: 0,
+          box: { minX: Infinity, minY: Infinity, maxX: -Infinity, maxY: -Infinity },
+        };
+        fallbackBoundsRef.current = bounds;
+      }
+      const grow = (box: BBox, p: StrokePoint) => {
+        if (p.x < box.minX) box.minX = p.x;
+        if (p.y < box.minY) box.minY = p.y;
+        if (p.x > box.maxX) box.maxX = p.x;
+        if (p.y > box.maxY) box.maxY = p.y;
+      };
+      for (let i = Math.min(bounds.counted, count); i < count; i++) grow(bounds.box, pts[i]);
+      bounds.counted = count;
+      const drawn = { ...bounds.box };
+      for (const p of predicted) grow(drawn, p);
+      clearDirty();
+      markDirty(
+        cur.offsetX + drawn.minX * msg.zoom,
+        cur.offsetY + drawn.minY * msg.zoom,
+        cur.offsetX + drawn.maxX * msg.zoom,
+        cur.offsetY + drawn.maxY * msg.zoom,
+        cur.width * msg.zoom + 8
+      );
       ctx.save();
       ctx.scale(dpr, dpr);
       ctx.translate(cur.offsetX, cur.offsetY);
       ctx.scale(msg.zoom, msg.zoom);
-      drawVectorStroke(
-        ctx,
-        { tool: cur.tool, color: cur.color, width: cur.width, points: pts },
-        cur.paperTheme
-      );
+      // Predicted points only join the live array for this draw, so nothing is copied
+      for (const p of predicted) pts.push(p);
+      try {
+        drawVectorStroke(
+          ctx,
+          { tool: cur.tool, color: cur.color, width: cur.width, points: pts },
+          cur.paperTheme
+        );
+      } finally {
+        pts.length = count;
+      }
       ctx.restore();
     }
   }, []);
