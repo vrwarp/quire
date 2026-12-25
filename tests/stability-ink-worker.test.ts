@@ -195,4 +195,37 @@ describe('ink worker stability', () => {
     send({ type: 'resize', width: 200, height: 160, dpr: 2 });
     expect(canvas.visible()).toEqual([]);
   });
+
+  it('coalesces queued appends into one paint once painting falls behind the pen', () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    let now = 1000;
+    vi.spyOn(performance, 'now').mockImplementation(() => now);
+    canvas.onFill = () => {
+      now += 20;
+    };
+    const paints = () => canvas.ops.filter((op) => op === 'clear').length;
+
+    send(wetStart(1));
+    const before = paints();
+    for (let i = 0; i < 50; i++) send(wetAppend(1, 30 + i));
+    expect(paints() - before).toBeLessThanOrEqual(1);
+    vi.runAllTimers();
+    expect(paints() - before).toBeLessThanOrEqual(2);
+    expect(canvas.visible()).toContain(INK);
+
+    // A paint still pending when the stroke is cleared must not bring the ink back
+    send(wetAppend(1, 90));
+    send({ type: 'clear', seq: 1 });
+    vi.runAllTimers();
+    expect(canvas.visible()).toEqual([]);
+
+    // Back within budget: every message paints immediately again
+    canvas.onFill = null;
+    send(wetStart(2));
+    const settled = paints();
+    send(wetAppend(2, 30));
+    send(wetAppend(2, 40));
+    expect(paints() - settled).toBe(2);
+    expect(vi.getTimerCount()).toBe(0);
+  });
 });

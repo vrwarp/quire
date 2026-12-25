@@ -129,6 +129,13 @@ let replay: ReplayFrameMessage | null = null;
 let lastDirtyRect: DirtyRect | null = null;
 let fullSurfaceDirty = false;
 
+// A very long stroke or a page-sized lasso selection can cost more than one 120 Hz frame to paint.
+// Painting once per message would then grow the queue without bound: ink trails seconds behind the
+// pen and stays on screen long after lift. While over budget, queued messages share one paint.
+const PAINT_BUDGET_MS = 8;
+let lastPaintMs = 0;
+let catchUpTimer = 0;
+
 const presentTimestamps: number[] = [];
 
 function recordPresent(startAt: number) {
@@ -163,7 +170,7 @@ function resizeBackingStore(w: number, h: number, nextDpr: number) {
   fullSurfaceDirty = false;
   // Resizing wiped the surface. The main thread only posts again on the next pointer event, and
   // strokes lifted by the lasso are not drawn anywhere else, so bring the content back now.
-  if (wetVisible || overlay || replay) paintScene();
+  if (wetVisible || overlay || replay) requestPaint();
 }
 
 function clearPreviousDirty() {
@@ -364,13 +371,22 @@ function drawWetStroke() {
 
 /** Repaints everything that shares the surface, so no element's frame wipes another one. */
 function paintScene() {
+  self.clearTimeout(catchUpTimer);
+  catchUpTimer = 0;
   const t0 = performance.now();
   clearPreviousDirty();
   if (replay) drawReplay(replay);
   if (overlay?.type === 'lasso-overlay') drawLassoOverlay(overlay);
   else if (overlay) drawEraserCursor(overlay);
   if (wetVisible) drawWetStroke();
+  lastPaintMs = performance.now() - t0;
   recordPresent(t0);
+}
+
+/** Paints right away, or once after the already queued messages when painting cannot keep up. */
+function requestPaint() {
+  if (lastPaintMs <= PAINT_BUDGET_MS) paintScene();
+  else if (catchUpTimer === 0) catchUpTimer = self.setTimeout(paintScene, 0);
 }
 
 function renderWetFrame(
@@ -384,7 +400,7 @@ function renderWetFrame(
   wetZoom = zoom;
   wetPredicted = predicted;
   wetVisible = true;
-  paintScene();
+  requestPaint();
 }
 
 self.onmessage = (event: MessageEvent<InkWorkerMessage>) => {
@@ -426,6 +442,7 @@ self.onmessage = (event: MessageEvent<InkWorkerMessage>) => {
   if (msg.type === 'wet-start') {
     activeSeq = msg.seq;
     overlay = null;
+    lastPaintMs = 0; // A new stroke is cheap again: its first dot must not wait
     wetTool = msg.tool;
     wetColor = msg.color;
     wetWidth = msg.width;
@@ -458,12 +475,12 @@ self.onmessage = (event: MessageEvent<InkWorkerMessage>) => {
 
   if (msg.type === 'replay-frame') {
     replay = msg;
-    paintScene();
+    requestPaint();
     return;
   }
 
   // Eraser ring or lasso: takes the surface over from a finished or cancelled stroke
   overlay = msg;
   wetVisible = false;
-  paintScene();
+  requestPaint();
 };
