@@ -1,4 +1,5 @@
-import { useEffect, useState } from 'preact/hooks';
+import { memo } from 'preact/compat';
+import { useEffect, useRef, useState } from 'preact/hooks';
 import {
   ArrowDown,
   ArrowUp,
@@ -22,6 +23,7 @@ import type {
   AppSettings,
   NightCanvasMode,
   NoteDocument,
+  PageDescriptor,
   PaperTemplate,
   PaperTheme,
   ScrollDirection,
@@ -36,6 +38,7 @@ import {
   buildDiagnosticsReport,
   clearDiagnostics,
   getDiagnostics,
+  subscribeDiagnostics,
 } from '../engine/diagnostics';
 import { inputTraceRecorder } from '../engine/inputRecorder';
 import { MULTI_FINGER_TAP_MAX_MS } from '../engine/inputRouter';
@@ -145,6 +148,154 @@ export function WelcomeSheet({
 /* ============================================================================
    2. Page Manager Modal (CUJ 3 / FR-PDF-04 / FR-INK-07) with Cached Thumbnails
    ============================================================================ */
+const MAX_PAGE_THUMBS = 60;
+/** Small on purpose: thumbnail reads share the storage worker with note saves. */
+const THUMB_LOAD_CONCURRENCY = 3;
+
+function cachedThumbUrls(pages: PageDescriptor[]): Record<string, string> {
+  const urls: Record<string, string> = {};
+  for (const p of pages.slice(0, MAX_PAGE_THUMBS)) {
+    const url = getCachedThumbUrl(p.pageId);
+    if (url) urls[p.pageId] = url;
+  }
+  return urls;
+}
+
+/**
+ * Lets the browser skip layout, paint and image decode for cards outside the sheet's viewport.
+ * 144px = 112 preview + 8 gap + 24 button row, so skipped rows keep their real height.
+ */
+const PAGE_CARD_STYLE = { contentVisibility: 'auto', containIntrinsicSize: 'auto 144px' };
+
+interface PageCardActions {
+  onClose: () => void;
+  onJumpToPage: (index: number) => void;
+  onDuplicatePage: (index: number) => void;
+  onMovePage: (fromIndex: number, toIndex: number) => void;
+  onDeletePage: (index: number) => void;
+}
+
+/**
+ * Memoized so a page operation, toolbar select or parent re-render only touches the cards that
+ * changed. Handlers are read through a ref because the parent recreates them on every render.
+ */
+const PageThumbCard = memo(function PageThumbCard({
+  page,
+  index,
+  isActive,
+  isLast,
+  canDelete,
+  strokeCount,
+  thumbUrl,
+  actionsRef,
+}: {
+  page: PageDescriptor;
+  index: number;
+  isActive: boolean;
+  isLast: boolean;
+  canDelete: boolean;
+  strokeCount: number;
+  thumbUrl: string | undefined;
+  actionsRef: { readonly current: PageCardActions };
+}) {
+  const { source } = page;
+  const previewCls =
+    source.kind === 'template'
+      ? `paper-theme-${source.theme} paper-tpl-${source.template}`
+      : 'paper-theme-light';
+  const previewBg =
+    !thumbUrl && source.kind === 'template' && source.template !== 'blank'
+      ? getPaperTemplateSvgDataUri(source.template, source.theme, page.widthPt, page.heightPt)
+      : undefined;
+  return (
+    <div class={`page-thumb-card ${isActive ? 'active' : ''}`} style={PAGE_CARD_STYLE}>
+      <div
+        class={`page-thumb-preview ${previewCls}`}
+        style={{ cursor: 'pointer', backgroundImage: previewBg, position: 'relative', overflow: 'hidden' }}
+        onClick={() => {
+          actionsRef.current.onJumpToPage(index);
+          actionsRef.current.onClose();
+        }}
+      >
+        {thumbUrl && (
+          <img
+            src={thumbUrl}
+            decoding="async"
+            alt={`Page ${index + 1} preview`}
+            style={{
+              position: 'absolute',
+              inset: 0,
+              width: '100%',
+              height: '100%',
+              objectFit: 'cover',
+            }}
+          />
+        )}
+        <span style={{ position: 'relative', zIndex: 1 }}>
+          {source.kind === 'pdf' ? `PDF p.${source.pdfPageNumber}` : `${source.template}`}
+          {strokeCount > 0 ? ` · ${strokeCount} ink` : ''}
+        </span>
+      </div>
+      <div
+        style={{
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          fontSize: '12px',
+          fontWeight: 600,
+        }}
+      >
+        <span>Page {index + 1}</span>
+        <div style={{ display: 'flex', gap: '2px' }}>
+          <button
+            type="button"
+            class="btn-icon"
+            style={{ width: '24px', height: '24px' }}
+            disabled={index === 0}
+            title="Move earlier"
+            aria-label={`Move page ${index + 1} earlier`}
+            onClick={() => actionsRef.current.onMovePage(index, index - 1)}
+          >
+            <ArrowUp size={13} />
+          </button>
+          <button
+            type="button"
+            class="btn-icon"
+            style={{ width: '24px', height: '24px' }}
+            disabled={isLast}
+            title="Move later"
+            aria-label={`Move page ${index + 1} later`}
+            onClick={() => actionsRef.current.onMovePage(index, index + 1)}
+          >
+            <ArrowDown size={13} />
+          </button>
+          <button
+            type="button"
+            class="btn-icon"
+            style={{ width: '24px', height: '24px' }}
+            title="Duplicate page"
+            aria-label={`Duplicate page ${index + 1}`}
+            onClick={() => actionsRef.current.onDuplicatePage(index)}
+          >
+            <Copy size={13} />
+          </button>
+          <button
+            type="button"
+            class="btn-icon"
+            style={{ width: '24px', height: '24px', color: 'var(--danger)' }}
+            disabled={!canDelete}
+            title="Delete page"
+            aria-label={`Delete page ${index + 1}`}
+            onClick={() => actionsRef.current.onDeletePage(index)}
+          >
+            <Trash2 size={13} />
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+});
+
 export function PageManagerModal({
   note,
   activePageIndex,
@@ -173,20 +324,51 @@ export function PageManagerModal({
 }) {
   const [newTpl, setNewTpl] = useState<PaperTemplate>('lined');
   const [newTheme, setNewTheme] = useState<PaperTheme>('cream');
-  const [thumbUrls, setThumbUrls] = useState<Record<string, string>>({});
+  const [thumbUrls, setThumbUrls] = useState(() => cachedThumbUrls(note.pages));
+  // Pages with nothing stored: asking the storage worker again after every page op is wasted I/O.
+  // One generated while open is still picked up, because it lands in the in-memory cache.
+  const noThumbRef = useRef(new Set<string>());
+  const actions: PageCardActions = {
+    onClose,
+    onJumpToPage,
+    onDuplicatePage,
+    onMovePage,
+    onDeletePage,
+  };
+  const actionsRef = useRef(actions);
+  actionsRef.current = actions;
 
   useEffect(() => {
     let active = true;
-    void (async () => {
-      const next: Record<string, string> = {};
-      for (const p of note.pages.slice(0, 60)) {
-        const url = getCachedThumbUrl(p.pageId) ?? (await loadThumbUrl(p.pageId));
-        if (url) next[p.pageId] = url;
+    let frame = 0;
+    const next = cachedThumbUrls(note.pages);
+    const noThumb = noThumbRef.current;
+    const missing = note.pages
+      .slice(0, MAX_PAGE_THUMBS)
+      .filter((p) => !next[p.pageId] && !noThumb.has(p.pageId));
+    setThumbUrls(next);
+
+    // Publish thumbnails as they arrive (at most once per frame) instead of after the last one.
+    const publish = () => {
+      frame = 0;
+      if (active) setThumbUrls({ ...next });
+    };
+    const loadNext = async (): Promise<void> => {
+      for (let p = missing.shift(); active && p; p = missing.shift()) {
+        const url = await loadThumbUrl(p.pageId);
+        if (!url) {
+          noThumb.add(p.pageId);
+          continue;
+        }
+        if (!active) return;
+        next[p.pageId] = url;
+        if (!frame) frame = requestAnimationFrame(publish);
       }
-      if (active) setThumbUrls(next);
-    })();
+    };
+    for (let i = 0; i < THUMB_LOAD_CONCURRENCY; i++) void loadNext();
     return () => {
       active = false;
+      cancelAnimationFrame(frame);
     };
   }, [note.pages]);
 
@@ -277,109 +459,19 @@ export function PageManagerModal({
         </div>
 
         <div class="page-manager-grid">
-          {note.pages.map((p, idx) => {
-            const strokeCount = note.strokesByPage[p.pageId]?.length ?? 0;
-            const thumbUrl = thumbUrls[p.pageId];
-            const previewCls =
-              p.source.kind === 'template'
-                ? `paper-theme-${p.source.theme} paper-tpl-${p.source.template}`
-                : 'paper-theme-light';
-            const previewBg =
-              !thumbUrl && p.source.kind === 'template' && p.source.template !== 'blank'
-                ? getPaperTemplateSvgDataUri(p.source.template, p.source.theme, p.widthPt, p.heightPt)
-                : undefined;
-            return (
-              <div
-                key={p.pageId}
-                class={`page-thumb-card ${idx === activePageIndex ? 'active' : ''}`}
-              >
-                <div
-                  class={`page-thumb-preview ${previewCls}`}
-                  style={{ cursor: 'pointer', backgroundImage: previewBg, position: 'relative', overflow: 'hidden' }}
-                  onClick={() => {
-                    onJumpToPage(idx);
-                    onClose();
-                  }}
-                >
-                  {thumbUrl && (
-                    <img
-                      src={thumbUrl}
-                      alt={`Page ${idx + 1} preview`}
-                      style={{
-                        position: 'absolute',
-                        inset: 0,
-                        width: '100%',
-                        height: '100%',
-                        objectFit: 'cover',
-                      }}
-                    />
-                  )}
-                  <span style={{ position: 'relative', zIndex: 1 }}>
-                    {p.source.kind === 'pdf'
-                      ? `PDF p.${p.source.pdfPageNumber}`
-                      : `${p.source.template}`}
-                    {strokeCount > 0 ? ` · ${strokeCount} ink` : ''}
-                  </span>
-                </div>
-                <div
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'space-between',
-                    fontSize: '12px',
-                    fontWeight: 600,
-                  }}
-                >
-                  <span>Page {idx + 1}</span>
-                  <div style={{ display: 'flex', gap: '2px' }}>
-                    <button
-                      type="button"
-                      class="btn-icon"
-                      style={{ width: '24px', height: '24px' }}
-                      disabled={idx === 0}
-                      title="Move earlier"
-                      aria-label={`Move page ${idx + 1} earlier`}
-                      onClick={() => onMovePage(idx, idx - 1)}
-                    >
-                      <ArrowUp size={13} />
-                    </button>
-                    <button
-                      type="button"
-                      class="btn-icon"
-                      style={{ width: '24px', height: '24px' }}
-                      disabled={idx === note.pages.length - 1}
-                      title="Move later"
-                      aria-label={`Move page ${idx + 1} later`}
-                      onClick={() => onMovePage(idx, idx + 1)}
-                    >
-                      <ArrowDown size={13} />
-                    </button>
-                    <button
-                      type="button"
-                      class="btn-icon"
-                      style={{ width: '24px', height: '24px' }}
-                      title="Duplicate page"
-                      aria-label={`Duplicate page ${idx + 1}`}
-                      onClick={() => onDuplicatePage(idx)}
-                    >
-                      <Copy size={13} />
-                    </button>
-                    <button
-                      type="button"
-                      class="btn-icon"
-                      style={{ width: '24px', height: '24px', color: 'var(--danger)' }}
-                      disabled={note.pages.length <= 1}
-                      title="Delete page"
-                      aria-label={`Delete page ${idx + 1}`}
-                      onClick={() => onDeletePage(idx)}
-                    >
-                      <Trash2 size={13} />
-                    </button>
-                  </div>
-                </div>
-              </div>
-            );
-          })}
+          {note.pages.map((p, idx) => (
+            <PageThumbCard
+              key={p.pageId}
+              page={p}
+              index={idx}
+              isActive={idx === activePageIndex}
+              isLast={idx === note.pages.length - 1}
+              canDelete={note.pages.length > 1}
+              strokeCount={note.strokesByPage[p.pageId]?.length ?? 0}
+              thumbUrl={thumbUrls[p.pageId]}
+              actionsRef={actionsRef}
+            />
+          ))}
         </div>
       </div>
     </div>
@@ -417,9 +509,9 @@ export function ExportModal({
       if (trimmed.includes('-')) {
         const [a, b] = trimmed.split('-').map((n) => parseInt(n.trim(), 10));
         if (!Number.isNaN(a) && !Number.isNaN(b)) {
-          for (let i = Math.min(a, b); i <= Math.max(a, b); i++) {
-            if (i >= 1 && i <= note.pages.length) indices.add(i - 1);
-          }
+          // Clamp first: a typo like "1-9999999999" must not spin the main thread.
+          const last = Math.min(Math.max(a, b), note.pages.length);
+          for (let i = Math.max(Math.min(a, b), 1); i <= last; i++) indices.add(i - 1);
         }
       } else {
         const n = parseInt(trimmed, 10);
@@ -548,10 +640,12 @@ export function ExportModal({
             <div style={{ height: '6px', borderRadius: '99px', background: 'var(--surface-2)', overflow: 'hidden' }}>
               <div
                 style={{
-                  width: `${progress.pct}%`,
+                  // transform, not width: animates on the compositor while the export is busy
+                  transform: `scaleX(${progress.pct / 100})`,
+                  transformOrigin: 'left',
                   height: '100%',
                   background: 'var(--accent)',
-                  transition: 'width 120ms ease',
+                  transition: 'transform 120ms ease',
                 }}
               />
             </div>
@@ -645,6 +739,234 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
 }
 
+/** Owns the 2 s stats poll so a tick re-renders this small panel, not the whole Settings sheet. */
+function InputTracePanel({
+  recording,
+  fingerDrawMode,
+  statsRef,
+}: {
+  recording: boolean;
+  fingerDrawMode: boolean;
+  statsRef: { current: InputRecorderStats | null };
+}) {
+  const [traceBusy, setTraceBusy] = useState(false);
+  const [traceStats, setTraceStats] = useState<InputRecorderStats | null>(null);
+
+  const updateStats = (next: InputRecorderStats) => {
+    statsRef.current = next;
+    setTraceStats((prev) =>
+      prev &&
+      prev.retainedRecords === next.retainedRecords &&
+      prev.retainedBytes === next.retainedBytes &&
+      prev.backend === next.backend
+        ? prev
+        : next
+    );
+  };
+
+  useEffect(() => {
+    let active = true;
+    let pending = false;
+    const refresh = () => {
+      // The worker may still owe the previous answer, e.g. while compressing a long export.
+      if (pending) return;
+      pending = true;
+      void inputTraceRecorder
+        .getStats()
+        .then((s) => {
+          if (active && s) updateStats(s);
+        })
+        .finally(() => {
+          pending = false;
+        });
+    };
+    refresh();
+    const timer = recording
+      ? window.setInterval(() => {
+          if (!document.hidden) refresh();
+        }, 2000)
+      : 0;
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [recording]);
+
+  const handleDownloadInputTrace = async () => {
+    setTraceBusy(true);
+    try {
+      const res = await inputTraceRecorder.exportTrace({ fingerDrawMode }, true);
+      if (!res) return;
+      const url = URL.createObjectURL(res.blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = res.filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 4000);
+      const nextStats = await inputTraceRecorder.getStats();
+      if (nextStats) updateStats(nextStats);
+    } finally {
+      setTraceBusy(false);
+    }
+  };
+
+  const handleClearInputTrace = async () => {
+    inputTraceRecorder.clear();
+    const nextStats = await inputTraceRecorder.getStats();
+    if (nextStats) updateStats(nextStats);
+  };
+
+  return (
+    <div
+      style={{
+        padding: '9px 11px',
+        borderRadius: '8px',
+        background: 'var(--surface-2)',
+        border: '1px solid var(--border-subtle)',
+        display: 'flex',
+        flexDirection: 'column',
+        gap: '6px',
+        fontSize: '12px',
+      }}
+    >
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+        <strong>Input Trace Recorder (1hr+ Worker)</strong>
+        <span style={{ color: 'var(--text-muted)', fontFamily: 'var(--font-mono)', fontSize: '11px' }}>
+          {traceStats
+            ? `${traceStats.retainedRecords.toLocaleString()} events · ${formatBytes(traceStats.retainedBytes)} (${traceStats.backend === 'opfs' ? 'OPFS' : 'RAM-gz'})`
+            : 'Idle'}
+        </span>
+      </div>
+      <div style={{ display: 'flex', gap: '6px', alignItems: 'center' }}>
+        <button
+          id="btn-export-input-trace"
+          type="button"
+          class="btn-secondary"
+          style={{ fontSize: '12px', padding: '5px 10px', flex: 1 }}
+          disabled={traceBusy || !traceStats || traceStats.retainedRecords === 0}
+          onClick={() => void handleDownloadInputTrace()}
+        >
+          {traceBusy ? 'Compressing…' : 'Export Input Trace (.jsonl.gz)'}
+        </button>
+        <button
+          id="btn-clear-input-trace"
+          type="button"
+          class="btn-secondary"
+          style={{ fontSize: '12px', padding: '5px 10px' }}
+          disabled={traceBusy || !traceStats || traceStats.retainedRecords === 0}
+          onClick={() => void handleClearInputTrace()}
+        >
+          Clear Trace
+        </button>
+      </div>
+    </div>
+  );
+}
+
+/** Re-renders on its own when an entry is logged, independent of the rest of the sheet. */
+function DiagnosticsLog({ onCleared }: { onCleared: () => void }) {
+  const [diagEntries, setDiagEntries] = useState(getDiagnostics);
+  useEffect(() => subscribeDiagnostics(() => setDiagEntries(getDiagnostics())), []);
+
+  return (
+    <div
+      style={{
+        padding: '8px',
+        borderRadius: '8px',
+        background: 'var(--surface-2)',
+        maxHeight: '140px',
+        overflow: 'auto',
+        fontFamily: 'var(--font-mono)',
+        fontSize: '11px',
+      }}
+    >
+      {diagEntries.length === 0 ? (
+        <div style={{ color: 'var(--text-muted)' }}>No diagnostic events recorded.</div>
+      ) : (
+        diagEntries.slice(-30).map((d, idx) => (
+          <div key={idx} style={{ marginBottom: '4px' }}>
+            [{new Date(d.ts).toLocaleTimeString()}] {d.level.toUpperCase()} {d.source}:{' '}
+            {d.message}
+          </div>
+        ))
+      )}
+      {diagEntries.length > 0 && (
+        <button
+          type="button"
+          class="btn-secondary"
+          style={{ marginTop: '6px', fontSize: '11px', padding: '3px 8px' }}
+          onClick={() => {
+            clearDiagnostics();
+            onCleared();
+          }}
+        >
+          Clear Log
+        </button>
+      )}
+    </div>
+  );
+}
+
+/**
+ * Tracks the drag locally and commits on release (or after a short rest): every commit writes the
+ * settings to storage and re-renders the library and the open editor.
+ */
+function LookaheadSlider({
+  valueMs,
+  onCommit,
+}: {
+  valueMs: number;
+  onCommit: (ms: number) => void;
+}) {
+  const [draftMs, setDraftMs] = useState<number | null>(null);
+  const inputRef = useRef<HTMLInputElement>(null);
+  const pendingRef = useRef<{ ms: number; timer: number } | null>(null);
+  const onCommitRef = useRef(onCommit);
+  onCommitRef.current = onCommit;
+
+  const commit = () => {
+    const pending = pendingRef.current;
+    if (!pending) return;
+    pendingRef.current = null;
+    window.clearTimeout(pending.timer);
+    onCommitRef.current(pending.ms);
+    setDraftMs(null);
+  };
+
+  useEffect(() => {
+    // Native listener: preact/compat rewrites onChange on range inputs to fire on every input.
+    const el = inputRef.current;
+    el?.addEventListener('change', commit);
+    return () => {
+      el?.removeEventListener('change', commit);
+      commit();
+    };
+  }, []);
+
+  const shownMs = draftMs ?? valueMs;
+  return (
+    <div class="field-group">
+      <label>Apple Pencil Prediction Lookahead ({shownMs} ms)</label>
+      <input
+        ref={inputRef}
+        type="range"
+        min={0}
+        max={24}
+        step={2}
+        value={shownMs}
+        onInput={(e) => {
+          const ms = parseInt((e.target as HTMLInputElement).value, 10);
+          if (pendingRef.current) window.clearTimeout(pendingRef.current.timer);
+          pendingRef.current = { ms, timer: window.setTimeout(commit, 250) };
+          setDraftMs(ms);
+        }}
+      />
+    </div>
+  );
+}
+
 export function SettingsModal({
   settings,
   storageHealth,
@@ -670,30 +992,14 @@ export function SettingsModal({
 }) {
   const [busy, setBusy] = useState(false);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
-  const [traceBusy, setTraceBusy] = useState(false);
-  const [traceStats, setTraceStats] = useState<InputRecorderStats | null>(null);
+  // Written by InputTracePanel; only read when exporting the diagnostics log.
+  const traceStatsRef = useRef<InputRecorderStats | null>(null);
   const [showDiag, setShowDiag] = useState(false);
-  const diagEntries = showDiag ? getDiagnostics() : [];
   const canShare = typeof navigator !== 'undefined' && typeof navigator.share === 'function';
   const canPickFolder = typeof window !== 'undefined' && 'showDirectoryPicker' in window;
 
-  useEffect(() => {
-    let active = true;
-    const refresh = () => {
-      void inputTraceRecorder.getStats().then((s) => {
-        if (active && s) setTraceStats(s);
-      });
-    };
-    refresh();
-    const timer = settings.recordInputTrace ? window.setInterval(refresh, 2000) : 0;
-    return () => {
-      active = false;
-      window.clearInterval(timer);
-    };
-  }, [settings.recordInputTrace]);
-
   const handleDownloadDiag = () => {
-    const json = buildDiagnosticsReport({ storageHealth, inputTraceStats: traceStats });
+    const json = buildDiagnosticsReport({ storageHealth, inputTraceStats: traceStatsRef.current });
     const blob = new Blob([json], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
@@ -703,35 +1009,6 @@ export function SettingsModal({
     a.click();
     a.remove();
     window.setTimeout(() => URL.revokeObjectURL(url), 4000);
-  };
-
-  const handleDownloadInputTrace = async () => {
-    setTraceBusy(true);
-    try {
-      const res = await inputTraceRecorder.exportTrace(
-        { fingerDrawMode: settings.fingerDrawMode },
-        true
-      );
-      if (!res) return;
-      const url = URL.createObjectURL(res.blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = res.filename;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      window.setTimeout(() => URL.revokeObjectURL(url), 4000);
-      const nextStats = await inputTraceRecorder.getStats();
-      if (nextStats) setTraceStats(nextStats);
-    } finally {
-      setTraceBusy(false);
-    }
-  };
-
-  const handleClearInputTrace = async () => {
-    inputTraceRecorder.clear();
-    const nextStats = await inputTraceRecorder.getStats();
-    if (nextStats) setTraceStats(nextStats);
   };
 
   return (
@@ -905,24 +1182,12 @@ export function SettingsModal({
               />
             </label>
 
-            <div class="field-group">
-              <label>
-                Apple Pencil Prediction Lookahead ({settings.predictionLookaheadMs ?? 10} ms)
-              </label>
-              <input
-                type="range"
-                min={0}
-                max={24}
-                step={2}
-                value={settings.predictionLookaheadMs ?? 10}
-                onInput={(e) =>
-                  onUpdateSettings({
-                    ...settings,
-                    predictionLookaheadMs: parseInt((e.target as HTMLInputElement).value, 10),
-                  })
-                }
-              />
-            </div>
+            <LookaheadSlider
+              valueMs={settings.predictionLookaheadMs ?? 10}
+              onCommit={(predictionLookaheadMs) =>
+                onUpdateSettings({ ...settings, predictionLookaheadMs })
+              }
+            />
 
             <div class="field-group">
               <label>Audio Tap-to-Jump Pre-Roll</label>
@@ -1107,49 +1372,11 @@ export function SettingsModal({
               Screen app.
             </div>
 
-            <div
-              style={{
-                padding: '9px 11px',
-                borderRadius: '8px',
-                background: 'var(--surface-2)',
-                border: '1px solid var(--border-subtle)',
-                display: 'flex',
-                flexDirection: 'column',
-                gap: '6px',
-                fontSize: '12px',
-              }}
-            >
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                <strong>Input Trace Recorder (1hr+ Worker)</strong>
-                <span style={{ color: 'var(--text-muted)', fontFamily: 'var(--font-mono)', fontSize: '11px' }}>
-                  {traceStats
-                    ? `${traceStats.retainedRecords.toLocaleString()} events · ${formatBytes(traceStats.retainedBytes)} (${traceStats.backend === 'opfs' ? 'OPFS' : 'RAM-gz'})`
-                    : 'Idle'}
-                </span>
-              </div>
-              <div style={{ display: 'flex', gap: '6px', alignItems: 'center' }}>
-                <button
-                  id="btn-export-input-trace"
-                  type="button"
-                  class="btn-secondary"
-                  style={{ fontSize: '12px', padding: '5px 10px', flex: 1 }}
-                  disabled={traceBusy || !traceStats || traceStats.retainedRecords === 0}
-                  onClick={() => void handleDownloadInputTrace()}
-                >
-                  {traceBusy ? 'Compressing…' : 'Export Input Trace (.jsonl.gz)'}
-                </button>
-                <button
-                  id="btn-clear-input-trace"
-                  type="button"
-                  class="btn-secondary"
-                  style={{ fontSize: '12px', padding: '5px 10px' }}
-                  disabled={traceBusy || !traceStats || traceStats.retainedRecords === 0}
-                  onClick={() => void handleClearInputTrace()}
-                >
-                  Clear Trace
-                </button>
-              </div>
-            </div>
+            <InputTracePanel
+              recording={settings.recordInputTrace}
+              fingerDrawMode={settings.fingerDrawMode}
+              statsRef={traceStatsRef}
+            />
 
             <div style={{ display: 'flex', gap: '6px', alignItems: 'center' }}>
               {pwaUpdateAvailable ? (
@@ -1198,43 +1425,7 @@ export function SettingsModal({
               </button>
             </div>
 
-            {showDiag && (
-              <div
-                style={{
-                  padding: '8px',
-                  borderRadius: '8px',
-                  background: 'var(--surface-2)',
-                  maxHeight: '140px',
-                  overflow: 'auto',
-                  fontFamily: 'var(--font-mono)',
-                  fontSize: '11px',
-                }}
-              >
-                {diagEntries.length === 0 ? (
-                  <div style={{ color: 'var(--text-muted)' }}>No diagnostic events recorded.</div>
-                ) : (
-                  diagEntries.slice(-30).map((d, idx) => (
-                    <div key={idx} style={{ marginBottom: '4px' }}>
-                      [{new Date(d.ts).toLocaleTimeString()}] {d.level.toUpperCase()} {d.source}:{' '}
-                      {d.message}
-                    </div>
-                  ))
-                )}
-                {diagEntries.length > 0 && (
-                  <button
-                    type="button"
-                    class="btn-secondary"
-                    style={{ marginTop: '6px', fontSize: '11px', padding: '3px 8px' }}
-                    onClick={() => {
-                      clearDiagnostics();
-                      setShowDiag(false);
-                    }}
-                  >
-                    Clear Log
-                  </button>
-                )}
-              </div>
-            )}
+            {showDiag && <DiagnosticsLog onCleared={() => setShowDiag(false)} />}
           </div>
         </div>
       </div>
