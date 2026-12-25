@@ -1215,6 +1215,13 @@ export function NoteEditor({
       flushWetResizeRef.current = null;
       workerRef.current?.terminate();
       workerRef.current = null;
+      if (fallbackWetCtxRef.current) {
+        // WebKit keeps a removed canvas's backing store until GC and counts it against the
+        // page's canvas memory limit
+        fallbackWetCtxRef.current = null;
+        wetCanvas.width = 1;
+        wetCanvas.height = 1;
+      }
       governor.dispose();
     };
   }, []);
