@@ -197,6 +197,17 @@ export interface PageLayoutOffsets {
   centers: Float64Array;
 }
 
+// NoteEditor asks for the offsets on every render (playback ticks, page changes), nearly always
+// with the inputs of the previous call. Results are read-only, so that call's can be shared.
+let lastLayout: {
+  pages: PageDescriptor[];
+  zoom: number;
+  direction: ScrollDirection;
+  gapPx: number;
+  leadingPadPx: number;
+  offsets: PageLayoutOffsets;
+} | null = null;
+
 export function computePageLayoutOffsets(
   pages: PageDescriptor[],
   zoom: number,
@@ -204,6 +215,17 @@ export function computePageLayoutOffsets(
   gapPx = 22,
   leadingPadPx = 28
 ): PageLayoutOffsets {
+  if (
+    lastLayout !== null &&
+    lastLayout.pages === pages &&
+    lastLayout.zoom === zoom &&
+    lastLayout.direction === direction &&
+    lastLayout.gapPx === gapPx &&
+    lastLayout.leadingPadPx === leadingPadPx
+  ) {
+    return lastLayout.offsets;
+  }
+
   const n = pages.length;
   const starts = new Float64Array(n);
   const ends = new Float64Array(n);
@@ -221,7 +243,9 @@ export function computePageLayoutOffsets(
     cursor += dim + gapPx;
   }
 
-  return { starts, ends, centers };
+  const offsets = { starts, ends, centers };
+  lastLayout = { pages, zoom, direction, gapPx, leadingPadPx, offsets };
+  return offsets;
 }
 
 export function findActivePageIndexBinary(

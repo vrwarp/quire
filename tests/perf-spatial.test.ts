@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest';
-import type { BBox, NoteDocument, VectorStroke } from '../src/types';
+import type { BBox, NoteDocument, PageDescriptor, VectorStroke } from '../src/types';
 import { decodeLatestWalFrame, decodePageQbin, encodePageQbin, encodeWalFrame } from '../src/engine/qbin';
-import { PageSpatialIndex } from '../src/engine/spatialIndex';
+import { PageSpatialIndex, computePageLayoutOffsets } from '../src/engine/spatialIndex';
 import { mergeNoteVersions } from '../src/engine/syncEngine';
 
 /** Deterministic PRNG so failures reproduce. */
@@ -197,5 +197,23 @@ describe('mergeNoteVersions conflict detection', () => {
     // Same device: never a conflict, newest wins
     const sameDevice = { ...remote, hlc: { ...remote.hlc, deviceId: 'A' } };
     expect(mergeNoteVersions(local, sameDevice)).toEqual({ merged: sameDevice, conflictCopy: null });
+  });
+});
+
+describe('computePageLayoutOffsets', () => {
+  it('reuses the previous result only while every input is unchanged', () => {
+    const pages = [
+      { widthPt: 100, heightPt: 200 },
+      { widthPt: 300, heightPt: 400 },
+    ] as PageDescriptor[];
+    const first = computePageLayoutOffsets(pages, 1, 'vertical');
+    expect(computePageLayoutOffsets(pages, 1, 'vertical')).toBe(first);
+    expect([...first.starts]).toEqual([28, 250]);
+
+    expect([...computePageLayoutOffsets(pages, 2, 'vertical').starts]).toEqual([28, 450]);
+    expect([...computePageLayoutOffsets(pages, 2, 'horizontal').starts]).toEqual([28, 250]);
+    expect([...computePageLayoutOffsets(pages, 2, 'horizontal', 0).starts]).toEqual([28, 228]);
+    expect([...computePageLayoutOffsets(pages, 2, 'horizontal', 0, 0).starts]).toEqual([0, 200]);
+    expect([...computePageLayoutOffsets([pages[1]], 2, 'horizontal', 0, 0).ends]).toEqual([600]);
   });
 });
