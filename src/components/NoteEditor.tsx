@@ -1528,6 +1528,18 @@ export function NoteEditor({
     sendToWetWorker({ type: 'clear' });
   };
 
+  // Zoom changed under a live stroke (rotation, Split View resize refitting the width): re-measure
+  // the cached page origin, or every further sample maps to the wrong spot on the page.
+  useLayoutEffect(() => {
+    const active = activeStrokeRef.current;
+    if (!active || !stageWrapperRef.current) return;
+    const { offsetX, offsetY, pRect } = getPageOffsets(active.pageEl);
+    active.pageLeft = pRect.left;
+    active.pageTop = pRect.top;
+    active.offsetX = offsetX;
+    active.offsetY = offsetY;
+  }, [zoom]);
+
   // Suspending or leaving the note mid-stroke: iPadOS may never deliver the pointerup, so settle the
   // stroke now. Window capture runs ahead of App's own hidden/pagehide listeners, which flush saves.
   const settleInterruptedStrokeRef = useRef(settleInterruptedStroke);
