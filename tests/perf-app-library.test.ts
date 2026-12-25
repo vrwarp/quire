@@ -93,4 +93,32 @@ describe('NoteCardList', () => {
     expect(root.querySelectorAll('.note-meta-title')[2].textContent).toBe('Renamed');
     act(() => render(null, root));
   });
+
+  it('mounts a large library in bounded steps that end with every card in order', () => {
+    vi.useFakeTimers();
+    try {
+      const notes = Array.from({ length: 300 }, (_, i) => summary(String(i)));
+      const root = document.createElement('div');
+      const count = () => root.querySelectorAll('.note-card').length;
+      act(() => render(h(NoteCardList, { ...base, notes }), root));
+      let prev = count();
+      expect(prev).toBeLessThan(100);
+      while (prev < notes.length) {
+        act(() => vi.advanceTimersByTime(16));
+        expect(count()).toBeGreaterThan(prev);
+        expect(count() - prev).toBeLessThan(100);
+        prev = count();
+      }
+      expect([...root.querySelectorAll('.note-meta-title')].map((el) => el.textContent)).toEqual(
+        notes.map((n) => n.title)
+      );
+
+      // Once complete, adding a note shows it immediately
+      act(() => render(h(NoteCardList, { ...base, notes: [...notes, summary('new')] }), root));
+      expect(count()).toBe(301);
+      act(() => render(null, root));
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

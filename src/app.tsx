@@ -1498,6 +1498,9 @@ interface NoteCardAppearance {
   actions: NoteCardActions;
 }
 
+const FIRST_CARDS = 48;
+const CARDS_PER_STEP = 96;
+
 /** Memoised apart from App so toasts, recording ticks and dialogs never diff the note cards. */
 export const NoteCardList = memo(function NoteCardList({
   notes,
@@ -1512,9 +1515,25 @@ export const NoteCardList = memo(function NoteCardList({
   folders: Folder[];
 }) {
   const hasFolders = folders.length > 0;
+
+  // Mounting thousands of cards in one go blocks the return to the library, so mount a screenful
+  // first and append the rest between frames. The end state is the full list.
+  const limitRef = useRef(FIRST_CARDS);
+  limitRef.current = Math.max(FIRST_CARDS, Math.min(limitRef.current, notes.length + CARDS_PER_STEP));
+  const limit = limitRef.current;
+  const [, setStep] = useState(0);
+  useEffect(() => {
+    if (limit >= notes.length) return;
+    const id = window.setTimeout(() => {
+      limitRef.current = limit + CARDS_PER_STEP;
+      setStep((c) => c + 1);
+    }, 16);
+    return () => window.clearTimeout(id);
+  }, [limit, notes]);
+
   return (
     <div class={appearance.viewMode === 'grid' ? 'notes-grid' : 'notes-list'}>
-      {notes.map((n) => (
+      {(limit < notes.length ? notes.slice(0, limit) : notes).map((n) => (
         <NoteCard
           key={n.id}
           note={n}
