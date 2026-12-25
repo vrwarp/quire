@@ -153,6 +153,8 @@ function ensureOpenDoc(
 }
 
 function saveUnlockedCopy(mod: WrappedPdfiumModule, docPtr: number): Uint8Array | null {
+  // SaveAsCopy keeps the original security handler unless encryption is removed first
+  if (!mod.EPDF_RemoveEncryption(docPtr)) return null;
   const writerPtr = mod.PDFiumExt_OpenFileWriter();
   if (!writerPtr) return null;
   try {
@@ -164,6 +166,10 @@ function saveUnlockedCopy(mod: WrappedPdfiumModule, docPtr: number): Uint8Array 
     if (!outPtr) return null;
     try {
       mod.PDFiumExt_GetFileWriterData(writerPtr, outPtr, size);
+      // Only trust the copy if it really opens without the password
+      const checkPtr = mod.FPDF_LoadMemDocument(outPtr, size, '');
+      if (!checkPtr) return null;
+      mod.FPDF_CloseDocument(checkPtr);
       return new Uint8Array(getHeapU8(mod).subarray(outPtr, outPtr + size));
     } finally {
       mod.pdfium.wasmExports.free(outPtr);
@@ -218,6 +224,10 @@ async function handleRequest(
       let unlockedBytes: Uint8Array | null = null;
       if (password) {
         unlockedBytes = saveUnlockedCopy(mod, docPtr);
+        // Never fall back to storing the still-encrypted file: it could not be opened again
+        if (!unlockedBytes) {
+          throw new Error('This protected PDF could not be unlocked for offline use.');
+        }
       }
 
       const transfer: Transferable[] = [];
