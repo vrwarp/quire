@@ -253,3 +253,24 @@ describe('wet ink worker failure', () => {
     expect(host.querySelector('#stage-scroller')).not.toBeNull();
   });
 });
+
+describe('layout changes under the pen', () => {
+  it('keeps a stroke on the page spot under the pen when the page moves mid-stroke', () => {
+    draw();
+    let left = 0;
+    vi.spyOn(pageEl(), 'getBoundingClientRect').mockImplementation(
+      () => new DOMRect(left, 0, 600, 800)
+    );
+    pointer('pointerdown', 100, 100);
+    pointer('pointermove', 110, 100);
+    // Sidebar slides in / split view resizes: the page shifts right under the pen.
+    left = 200;
+    act(() => resizeCallbacks.forEach((cb) => cb()));
+    pointer('pointermove', 320, 100);
+    pointer('pointerup', 320, 100);
+
+    const points = firstPageStrokes()[0].points;
+    const zoom = parseFloat(pageEl().style.width) / 600;
+    expect(points[points.length - 1].x).toBeCloseTo((320 - 200) / zoom, 1);
+  });
+});

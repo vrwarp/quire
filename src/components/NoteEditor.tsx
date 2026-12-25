@@ -422,6 +422,28 @@ export function NoteEditor({
     }
   }, []);
 
+  /**
+   * Re-measures the page under a stroke in progress. handlePointerMove maps points with this cached
+   * geometry, so any scroll, resize or zoom mid-stroke must refresh it or the rest of the stroke
+   * is stored in the wrong place. Returns false when nothing is being drawn.
+   */
+  const syncActiveStrokeGeometry = useCallback(() => {
+    const active = activeStrokeRef.current;
+    const wrapper = stageWrapperRef.current;
+    if (!active || !wrapper) return false;
+    const wrapRect = wrapper.getBoundingClientRect();
+    const pRect = active.pageEl.getBoundingClientRect();
+    active.pageLeft = pRect.left;
+    active.pageTop = pRect.top;
+    active.offsetX = pRect.left - wrapRect.left;
+    active.offsetY = pRect.top - wrapRect.top;
+    return true;
+  }, []);
+
+  useLayoutEffect(() => {
+    syncActiveStrokeGeometry();
+  }, [zoom, syncActiveStrokeGeometry]);
+
   // 1. Mount ProMotion 120 Hz Governor + O(1) Dirty-Rect 2D OffscreenCanvas Worker + 120 Hz Scroll Bus
   useEffect(() => {
     const wrapper = stageWrapperRef.current;
@@ -534,6 +556,7 @@ export function NoteEditor({
         fallbackCanvas.width = Math.max(1, Math.round(r.width * curDpr));
         fallbackCanvas.height = Math.max(1, Math.round(r.height * curDpr));
       }
+      syncActiveStrokeGeometry();
       if (fitWidthModeRef.current) {
         const page = noteRef.current.pages[activePageIndexRef.current] ?? noteRef.current.pages[0];
         const pageW = page?.widthPt ?? 612;
@@ -549,16 +572,7 @@ export function NoteEditor({
       read: () => ({ left: scroller.scrollLeft, top: scroller.scrollTop }),
       onReading: () => {
         governor.wake();
-        const active = activeStrokeRef.current;
-        if (active) {
-          const wrapRect = wrapper.getBoundingClientRect();
-          const pRect = active.pageEl.getBoundingClientRect();
-          active.pageLeft = pRect.left;
-          active.pageTop = pRect.top;
-          active.offsetX = pRect.left - wrapRect.left;
-          active.offsetY = pRect.top - wrapRect.top;
-          return;
-        }
+        if (syncActiveStrokeGeometry()) return;
         const dir = noteRef.current.scrollDirection;
         const viewportMidPx =
           dir === 'vertical'
