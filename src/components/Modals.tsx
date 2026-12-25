@@ -1,4 +1,4 @@
-import { memo } from 'preact/compat';
+import { memo } from './memo';
 import { useEffect, useRef, useState } from 'preact/hooks';
 import {
   ArrowDown,
@@ -936,7 +936,7 @@ function LookaheadSlider({
   };
 
   useEffect(() => {
-    // Native listener: preact/compat rewrites onChange on range inputs to fire on every input.
+    // Fires once, when the slider is released
     const el = inputRef.current;
     el?.addEventListener('change', commit);
     return () => {

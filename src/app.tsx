@@ -11,7 +11,7 @@ import {
   Star,
   Trash2,
 } from 'lucide-preact';
-import { memo } from 'preact/compat';
+import { memo } from './components/memo';
 import type {
   AppSettings,
   Folder,

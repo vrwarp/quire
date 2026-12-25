@@ -1,5 +1,5 @@
 import type { RefObject } from 'preact';
-import { memo } from 'preact/compat';
+import { memo } from './memo';
 import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
 import {
   Check,
@@ -454,8 +454,7 @@ const PresetPopover = memo(function PresetPopover({
                 const hex = (e.target as HTMLInputElement).value.toLowerCase();
                 actionsRef.current.queueCustomColor(preset.id, hex);
               }}
-              // Not onChange: preact/compat turns that into a second input handler
-              onChangeCapture={() => actionsRef.current.flushCustomColor()}
+              onChange={() => actionsRef.current.flushCustomColor()}
             />
           </label>
         </div>

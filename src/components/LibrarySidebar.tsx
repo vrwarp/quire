@@ -1,5 +1,5 @@
 import type { ComponentChildren } from 'preact';
-import { memo } from 'preact/compat';
+import { memo } from './memo';
 import { useMemo, useRef, useState } from 'preact/hooks';
 import {
   Clock,
