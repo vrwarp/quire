@@ -128,6 +128,129 @@ export function drawVectorStroke(
   ctx.restore();
 }
 
+interface PxBounds {
+  minX: number;
+  minY: number;
+  maxX: number;
+  maxY: number;
+}
+
+/** Tessellated geometry of a committed pen stroke, in page points. */
+interface PenGeometry extends PxBounds {
+  width: number;
+  pointCount: number;
+  /** Closed ribbon polygon as x,y pairs (Canvas path coordinates are float32 anyway); null for a dot. */
+  outline: Float32Array | null;
+  startX: number;
+  startY: number;
+  startR: number;
+  endX: number;
+  endY: number;
+  endR: number;
+}
+
+// Committed strokes are immutable (edits always build a new points array), so their outline is reused
+// across redraws. Two WeakMap generations bound the memory: once the young one holds ~10 MB it becomes
+// the old one, and entries not drawn again before the next rotation are dropped.
+const PEN_GEOMETRY_GENERATION_FLOATS = 2_500_000;
+let youngPenGeometry = new WeakMap<StrokePoint[], PenGeometry>();
+let oldPenGeometry = new WeakMap<StrokePoint[], PenGeometry>();
+let youngPenGeometryFloats = 0;
+
+function buildPenGeometry(pts: StrokePoint[], width: number): PenGeometry {
+  const first = pts[0];
+  const last = pts[pts.length - 1];
+  const geom: PenGeometry = {
+    width,
+    pointCount: pts.length,
+    outline: null,
+    startX: first.x,
+    startY: first.y,
+    startR: Math.max(0.75, width * 0.45),
+    endX: last.x,
+    endY: last.y,
+    endR: 0,
+    minX: 0,
+    minY: 0,
+    maxX: 0,
+    maxY: 0,
+  };
+  if (pts.length > 1) {
+    const { left, right } = buildStrokeOutline(pts, width, false);
+    const n = left.length;
+    const outline = new Float32Array((n + right.length) * 2);
+    let o = 0;
+    for (let i = 0; i < n; i++) {
+      outline[o++] = left[i].x;
+      outline[o++] = left[i].y;
+    }
+    for (let i = right.length - 1; i >= 0; i--) {
+      outline[o++] = right[i].x;
+      outline[o++] = right[i].y;
+    }
+    const e = n - 1;
+    geom.outline = outline;
+    geom.startR = Math.max(0.5, Math.hypot(left[0].x - right[0].x, left[0].y - right[0].y) * 0.5);
+    geom.endR = Math.max(0.5, Math.hypot(left[e].x - right[e].x, left[e].y - right[e].y) * 0.5);
+  }
+  geom.minX = Math.min(first.x - geom.startR, last.x - geom.endR);
+  geom.minY = Math.min(first.y - geom.startR, last.y - geom.endR);
+  geom.maxX = Math.max(first.x + geom.startR, last.x + geom.endR);
+  geom.maxY = Math.max(first.y + geom.startR, last.y + geom.endR);
+  if (geom.outline) {
+    for (let i = 0; i < geom.outline.length; i += 2) {
+      const x = geom.outline[i];
+      const y = geom.outline[i + 1];
+      if (x < geom.minX) geom.minX = x;
+      if (x > geom.maxX) geom.maxX = x;
+      if (y < geom.minY) geom.minY = y;
+      if (y > geom.maxY) geom.maxY = y;
+    }
+  }
+  return geom;
+}
+
+/** Cached geometry of a committed pen stroke with at least one point. Never pass an in-progress stroke. */
+function getPenGeometry(stroke: VectorStroke): PenGeometry {
+  const pts = stroke.points;
+  let geom = youngPenGeometry.get(pts);
+  if (geom && geom.width === stroke.width && geom.pointCount === pts.length) return geom;
+  geom = oldPenGeometry.get(pts);
+  if (!geom || geom.width !== stroke.width || geom.pointCount !== pts.length) {
+    geom = buildPenGeometry(pts, stroke.width);
+  }
+  youngPenGeometry.set(pts, geom);
+  youngPenGeometryFloats += (geom.outline?.length ?? 0) + 32;
+  if (youngPenGeometryFloats > PEN_GEOMETRY_GENERATION_FLOATS) {
+    oldPenGeometry = youngPenGeometry;
+    youngPenGeometry = new WeakMap();
+    youngPenGeometryFloats = 0;
+  }
+  return geom;
+}
+
+function fillPenGeometry(ctx: CanvasRenderingContext2D, geom: PenGeometry): void {
+  const outline = geom.outline;
+  ctx.beginPath();
+  if (!outline) {
+    ctx.arc(geom.startX, geom.startY, geom.startR, 0, Math.PI * 2);
+    ctx.fill();
+    return;
+  }
+  ctx.moveTo(outline[0], outline[1]);
+  for (let i = 2; i < outline.length; i += 2) {
+    ctx.lineTo(outline[i], outline[i + 1]);
+  }
+  ctx.closePath();
+  ctx.fill();
+
+  // Smooth round endcaps
+  ctx.beginPath();
+  ctx.arc(geom.startX, geom.startY, geom.startR, 0, Math.PI * 2);
+  ctx.arc(geom.endX, geom.endY, geom.endR, 0, Math.PI * 2);
+  ctx.fill();
+}
+
 let sharedHighlighterScratch: HTMLCanvasElement | null = null;
 
 function getHighlighterScratch(pxW: number, pxH: number): HTMLCanvasElement {
@@ -245,9 +368,32 @@ export function appendDryPenStroke(
   if (!ctx) return false;
   ctx.save();
   ctx.scale(scale, scale);
-  drawVectorStroke(ctx, stroke, paperTheme);
+  if (stroke.points.length > 0) {
+    ctx.fillStyle = resolveStrokeColor(stroke.color, paperTheme, 'pen');
+    fillPenGeometry(ctx, getPenGeometry(stroke));
+  }
   ctx.restore();
   return true;
+}
+
+/**
+ * Strokes not yet finished at the replay position are ghosted; the active one's progress is
+ * animated at 120 FPS on the Wet OffscreenCanvas.
+ */
+function dryPenOpacity(
+  stroke: VectorStroke,
+  replaySessionId: string | null | undefined,
+  replayTimeMs = 0
+): number {
+  if (
+    !replaySessionId ||
+    stroke.audioSessionId !== replaySessionId ||
+    stroke.startAudioMs === undefined
+  ) {
+    return 1;
+  }
+  if (replayTimeMs < stroke.startAudioMs) return 0.22;
+  return stroke.endAudioMs !== undefined && replayTimeMs <= stroke.endAudioMs ? 0.22 : 1;
 }
 
 /**
@@ -291,24 +437,21 @@ export function renderDryPenLayer(
 
   ctx.save();
   ctx.scale(scale, scale);
+  // Canvas state only changes when the colour or opacity does, not once per stroke
+  let color: string | null = null;
+  let alpha = 1;
   for (const stroke of penStrokes) {
-    if (
-      options?.replaySessionId &&
-      stroke.audioSessionId === options.replaySessionId &&
-      stroke.startAudioMs !== undefined
-    ) {
-      const t = options.replayTimeMs ?? 0;
-      if (t < stroke.startAudioMs) {
-        drawVectorStroke(ctx, stroke, paperTheme, { opacityMultiplier: 0.22 });
-      } else if (stroke.endAudioMs !== undefined && t <= stroke.endAudioMs) {
-        // Ghost full stroke; active progress is animated at 120 FPS on the Wet OffscreenCanvas
-        drawVectorStroke(ctx, stroke, paperTheme, { opacityMultiplier: 0.22 });
-      } else {
-        drawVectorStroke(ctx, stroke, paperTheme, { opacityMultiplier: 1 });
-      }
-    } else {
-      drawVectorStroke(ctx, stroke, paperTheme);
+    if (stroke.points.length === 0) continue;
+    if (stroke.color !== color) {
+      color = stroke.color;
+      ctx.fillStyle = resolveStrokeColor(color, paperTheme, 'pen');
     }
+    const strokeAlpha = dryPenOpacity(stroke, options?.replaySessionId, options?.replayTimeMs);
+    if (strokeAlpha !== alpha) {
+      alpha = strokeAlpha;
+      ctx.globalAlpha = alpha;
+    }
+    fillPenGeometry(ctx, getPenGeometry(stroke));
   }
   ctx.restore();
 }
