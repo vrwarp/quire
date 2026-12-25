@@ -1,5 +1,7 @@
+import { memo } from 'preact/compat';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
 import type {
+  BBox,
   ImageItem,
   PageDescriptor,
   PaperTheme,
@@ -22,6 +24,9 @@ import { pdfEngine, type PdfLinkAnnotation } from '../engine/pdfEngine';
 import { quireStorage } from '../engine/storage';
 import { inputTraceRecorder } from '../engine/inputRecorder';
 import { ArbitrationDecision, InputTypeCode } from '../engine/inputRecorderProtocol';
+import { bboxesIntersect } from '../engine/inkMath';
+
+const NO_STROKES: VectorStroke[] = [];
 
 function sameStrokeRefs(a: VectorStroke[], b: VectorStroke[]): boolean {
   if (a === b) return true;
@@ -29,6 +34,203 @@ function sameStrokeRefs(a: VectorStroke[], b: VectorStroke[]): boolean {
   for (let i = 0; i < a.length; i++) {
     if (a[i] !== b[i]) return false;
   }
+  return true;
+}
+
+/** Mirrors renderDryPenLayer: whether a stroke is drawn as a not-yet-replayed ghost at time `t`. */
+function isReplayGhost(s: VectorStroke, sessionId: string | null, t: number): boolean {
+  if (!sessionId || s.audioSessionId !== sessionId || s.startAudioMs === undefined) return false;
+  return t < s.startAudioMs || (s.endAudioMs !== undefined && t <= s.endAudioMs);
+}
+
+/**
+ * Playback advances the clock on every display frame, but the dry layer only changes when a stroke
+ * crosses between ghost and full ink. Holds the last time that made a visible difference.
+ */
+function useHeldReplayTime(strokes: VectorStroke[], sessionId: string | null, timeMs: number): number {
+  const heldRef = useRef(timeMs);
+  if (!sessionId) return 0;
+  const held = heldRef.current;
+  if (
+    held !== timeMs &&
+    strokes.some((s) => isReplayGhost(s, sessionId, held) !== isReplayGhost(s, sessionId, timeMs))
+  ) {
+    heldRef.current = timeMs;
+  }
+  return heldRef.current;
+}
+
+/**
+ * Canvas ref that drops the backing store on unmount. WebKit otherwise keeps it until the next GC, and
+ * scrolling a long PDF piles up ~18 MB layers against iPad Safari's total canvas memory limit.
+ */
+function useCanvasRef() {
+  const ref = useRef<HTMLCanvasElement | null>(null);
+  const attach = useCallback((el: HTMLCanvasElement | null) => {
+    if (!el && ref.current) {
+      ref.current.width = 0;
+      ref.current.height = 0;
+    }
+    ref.current = el;
+  }, []);
+  return [ref, attach] as const;
+}
+
+const inkBoundsCache = new WeakMap<VectorStroke, BBox>();
+
+/** Conservative painted extent of a stroke in page points (ribbon miters, caps and spline bulge). */
+function strokeInkBounds(stroke: VectorStroke): BBox {
+  const cached = inkBoundsCache.get(stroke);
+  if (cached) return cached;
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  let maxSegSq = 0;
+  const pts = stroke.points;
+  for (let i = 0; i < pts.length; i++) {
+    const { x, y } = pts[i];
+    if (x < minX) minX = x;
+    if (x > maxX) maxX = x;
+    if (y < minY) minY = y;
+    if (y > maxY) maxY = y;
+    if (i > 0) {
+      const dx = x - pts[i - 1].x;
+      const dy = y - pts[i - 1].y;
+      const d = dx * dx + dy * dy;
+      if (d > maxSegSq) maxSegSq = d;
+    }
+  }
+  // Miters reach width * 0.5 / 0.65; a centripetal Catmull-Rom arc leaves its chord by < 0.6 * length
+  const pad = stroke.width * 0.8 + 1 + Math.sqrt(maxSegSq) * 0.6;
+  const bounds = { minX: minX - pad, minY: minY - pad, maxX: maxX + pad, maxY: maxY + pad };
+  inkBoundsCache.set(stroke, bounds);
+  return bounds;
+}
+
+interface StrokeDiff {
+  /** Strokes added, removed or drawn differently. */
+  damaged: VectorStroke[];
+  /** True when every change is a stroke added on top of all existing ones. */
+  appendOnly: boolean;
+}
+
+/** Compares two z-ordered stroke lists by reference; null when surviving strokes changed order. */
+function diffStrokes(
+  prev: VectorStroke[],
+  next: VectorStroke[],
+  drawnDifferently?: (s: VectorStroke) => boolean
+): StrokeDiff | null {
+  const damaged: VectorStroke[] = [];
+  let appendOnly = true;
+  let prevSet: Set<VectorStroke> | null = null;
+  let nextSet: Set<VectorStroke> | null = null;
+  let i = 0;
+  let j = 0;
+  while (i < prev.length && j < next.length) {
+    const a = prev[i];
+    const b = next[j];
+    if (a === b) {
+      if (drawnDifferently?.(a)) {
+        damaged.push(a);
+        appendOnly = false;
+      }
+      i++;
+      j++;
+      continue;
+    }
+    appendOnly = false;
+    prevSet ??= new Set(prev);
+    nextSet ??= new Set(next);
+    const removed = !nextSet.has(a);
+    const added = !prevSet.has(b);
+    if (!removed && !added) return null;
+    if (removed) {
+      damaged.push(a);
+      i++;
+    }
+    if (added) {
+      damaged.push(b);
+      j++;
+    }
+  }
+  if (i < prev.length) appendOnly = false;
+  for (; i < prev.length; i++) damaged.push(prev[i]);
+  for (; j < next.length; j++) damaged.push(next[j]);
+  return { damaged, appendOnly };
+}
+
+/** Highlighter colors composite in order of first use; that order decides how overlaps blend. */
+function highlighterColorOrder(strokes: VectorStroke[]): string[] {
+  return [...new Set(strokes.map((s) => s.color))];
+}
+
+/** True when the colors both lists share still composite in the same order. */
+function sameColorOrder(prev: string[], next: string[]): boolean {
+  const kept = prev.filter((c) => next.includes(c));
+  const shared = next.filter((c) => prev.includes(c));
+  return kept.every((c, i) => c === shared[i]);
+}
+
+/** Whole-pixel canvas rect covering `damaged`, or null when it lies outside the canvas. */
+function damagedPixelRect(
+  canvas: HTMLCanvasElement,
+  scaleX: number,
+  scaleY: number,
+  damaged: VectorStroke[]
+): { x0: number; y0: number; x1: number; y1: number } | null {
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (const s of damaged) {
+    const b = strokeInkBounds(s);
+    minX = Math.min(minX, b.minX);
+    minY = Math.min(minY, b.minY);
+    maxX = Math.max(maxX, b.maxX);
+    maxY = Math.max(maxY, b.maxY);
+  }
+  const x0 = Math.max(0, Math.floor(minX * scaleX) - 1);
+  const y0 = Math.max(0, Math.floor(minY * scaleY) - 1);
+  const x1 = Math.min(canvas.width, Math.ceil(maxX * scaleX) + 1);
+  const y1 = Math.min(canvas.height, Math.ceil(maxY * scaleY) + 1);
+  if (!(x1 > x0 && y1 > y0)) return null;
+  return { x0, y0, x1, y1 };
+}
+
+/**
+ * Repaints only the part of a stroke layer covered by `damaged`, passing the strokes that touch it to
+ * `paint`. The clip sits on whole device pixels, so the result matches a full redraw exactly.
+ */
+function repaintDamage(
+  canvas: HTMLCanvasElement,
+  page: PageDescriptor,
+  scale: number,
+  damaged: VectorStroke[],
+  strokes: VectorStroke[],
+  paint: (touching: VectorStroke[]) => void
+): boolean {
+  if (
+    canvas.width !== Math.max(1, Math.round(page.widthPt * scale)) ||
+    canvas.height !== Math.max(1, Math.round(page.heightPt * scale))
+  ) {
+    return false;
+  }
+  const ctx = canvas.getContext('2d');
+  if (!ctx) return false;
+  const rect = damagedPixelRect(canvas, scale, scale, damaged);
+  if (!rect) return true;
+  const { x0, y0, x1, y1 } = rect;
+
+  const region = { minX: x0 / scale, minY: y0 / scale, maxX: x1 / scale, maxY: y1 / scale };
+  const touching = strokes.filter((s) => bboxesIntersect(strokeInkBounds(s), region));
+  ctx.save();
+  ctx.beginPath();
+  ctx.rect(x0, y0, x1 - x0, y1 - y0);
+  ctx.clip();
+  if (touching.length === 0) ctx.clearRect(x0, y0, x1 - x0, y1 - y0);
+  else paint(touching);
+  ctx.restore();
   return true;
 }
 
@@ -62,7 +264,34 @@ interface PageSlotProps {
   onDropFile: (file: File, pageId: string, xPt: number, yPt: number) => void;
 }
 
-export function PageSlot({
+/**
+ * Narrows the editor-wide props (tool, selection) to what this page actually shows, so a tool or
+ * selection change does not re-render every slot of a 300-page note.
+ */
+export const PageSlot = memo(function PageSlot(props: PageSlotProps) {
+  const { isVisible, activeTool, fingerDrawMode, textBoxes, images, selectedTextBoxId, selectedImageId } =
+    props;
+  const drawingActive = activeTool !== 'pan' && activeTool !== 'text' && fingerDrawMode;
+  const ownsTextBox =
+    isVisible && selectedTextBoxId !== null && textBoxes.some((b) => b.id === selectedTextBoxId);
+  const replaySessionId = isVisible ? props.replaySessionId : null;
+  const replayTimeMs = useHeldReplayTime(props.strokes, replaySessionId, props.replayTimeMs);
+  const ownsImage = isVisible && selectedImageId !== null && images.some((i) => i.id === selectedImageId);
+
+  return (
+    <PageSlotBody
+      {...props}
+      // Off-window slots only depend on whether touches draw, not on which tool draws
+      activeTool={isVisible ? activeTool : drawingActive ? 'pen' : 'pan'}
+      selectedTextBoxId={ownsTextBox ? selectedTextBoxId : null}
+      selectedImageId={ownsImage ? selectedImageId : null}
+      replaySessionId={replaySessionId}
+      replayTimeMs={replayTimeMs}
+    />
+  );
+});
+
+const PageSlotBody = memo(function PageSlotBody({
   page,
   pageIndex,
   zoom,
@@ -92,11 +321,18 @@ export function PageSlot({
   onDropFile,
 }: PageSlotProps) {
   const slotRef = useRef<HTMLDivElement>(null);
-  const pdfCanvasRef = useRef<HTMLCanvasElement>(null);
-  const pdfSubTileCanvasRef = useRef<HTMLCanvasElement>(null);
-  const hlCanvasRef = useRef<HTMLCanvasElement>(null);
-  const penCanvasRef = useRef<HTMLCanvasElement>(null);
+  const [pdfCanvasRef, attachPdfCanvas] = useCanvasRef();
+  const [pdfSubTileCanvasRef, attachPdfSubTileCanvas] = useCanvasRef();
+  const [hlCanvasRef, attachHlCanvas] = useCanvasRef();
+  const [penCanvasRef, attachPenCanvas] = useCanvasRef();
   const pdfBitmapRef = useRef<ImageBitmap | null>(null);
+  // What pdfCanvas currently shows, so an identical full-page composite can be skipped
+  const pdfShownRef = useRef<{
+    canvas: HTMLCanvasElement;
+    bitmap: ImageBitmap;
+    withHighlighters: boolean;
+  } | null>(null);
+  const [tileEpoch, setTileEpoch] = useState(0);
 
   const prevHlStateRef = useRef<{
     strokes: VectorStroke[];
@@ -118,7 +354,8 @@ export function PageSlot({
   } | null>(null);
 
   const [pdfLinks, setPdfLinks] = useState<PdfLinkAnnotation[]>([]);
-  const [imageUrls, setImageUrls] = useState<Record<string, string>>({});
+  const imageUrlsRef = useRef(new Map<string, string>());
+  const [, setImageUrlsEpoch] = useState(0);
 
   const paperTheme: PaperTheme = effectivePaperTheme;
   const paperClass =
@@ -133,81 +370,155 @@ export function PageSlot({
   const palette = PAPER_THEME_PALETTE[paperTheme];
 
   const templateSvgSpec = useMemo(() => {
-    if (page.source.kind !== 'template' || page.source.template === 'blank') {
+    if (!isVisible || page.source.kind !== 'template' || page.source.template === 'blank') {
       return null;
     }
     return buildPaperTemplateSvgPaths(page.source.template, page.widthPt, page.heightPt);
-  }, [page.source, page.widthPt, page.heightPt]);
+  }, [isVisible, page.source, page.widthPt, page.heightPt]);
 
   const offscreenTemplateBg =
     !isVisible && page.source.kind === 'template' && page.source.template !== 'blank'
       ? getPaperTemplateSvgDataUri(page.source.template, paperTheme, page.widthPt, page.heightPt)
       : undefined;
 
+  // Off-window slots have no ink canvases: skip scanning (and retaining) every page's strokes
   const visibleHlStrokes = useMemo(
     () =>
-      strokes.filter(
-        (s) => s.tool === 'highlighter' && (hiddenStrokeIds.size === 0 || !hiddenStrokeIds.has(s.id))
-      ),
-    [strokes, hiddenStrokeIds]
+      isVisible
+        ? strokes.filter(
+            (s) => s.tool === 'highlighter' && (hiddenStrokeIds.size === 0 || !hiddenStrokeIds.has(s.id))
+          )
+        : NO_STROKES,
+    [isVisible, strokes, hiddenStrokeIds]
   );
 
   const visiblePenStrokes = useMemo(
     () =>
-      strokes.filter(
-        (s) => s.tool === 'pen' && (hiddenStrokeIds.size === 0 || !hiddenStrokeIds.has(s.id))
-      ),
-    [strokes, hiddenStrokeIds]
+      isVisible
+        ? strokes.filter(
+            (s) => s.tool === 'pen' && (hiddenStrokeIds.size === 0 || !hiddenStrokeIds.has(s.id))
+          )
+        : NO_STROKES,
+    [isVisible, strokes, hiddenStrokeIds]
   );
 
-  const compositePdfWithHighlighters = useCallback((hasHighlighters: boolean, shouldInvert: boolean) => {
+  const compositePdfWithHighlighters = useCallback((
+    hasHighlighters: boolean,
+    shouldInvert: boolean,
+    damage?: { strokes: VectorStroke[]; widthPt: number; heightPt: number }
+  ) => {
     const pdfCanvas = pdfCanvasRef.current;
     const bitmap = pdfBitmapRef.current;
     if (!pdfCanvas || !bitmap) return;
+    if (bitmap.width === 0) {
+      // The tile LRU closed this bitmap (eviction or background trim): keep the canvas, fetch it again
+      pdfBitmapRef.current = null;
+      setTileEpoch((n) => n + 1);
+      return;
+    }
+    // In Night Canvas PDF mode, keep highlighters on the separate un-inverted hlCanvasRef layer
+    // so CSS invert() on pdfCanvasRef does not invert highlighter hues.
+    const hlCanvas = hlCanvasRef.current;
+    const withHighlighters =
+      !shouldInvert && hasHighlighters && hlCanvas !== null && hlCanvas.width > 1;
+    const shown = pdfShownRef.current;
+    if (
+      !withHighlighters &&
+      shown &&
+      !shown.withHighlighters &&
+      shown.canvas === pdfCanvas &&
+      shown.bitmap === bitmap
+    ) {
+      return;
+    }
     if (pdfCanvas.width !== bitmap.width || pdfCanvas.height !== bitmap.height) {
       pdfCanvas.width = bitmap.width;
       pdfCanvas.height = bitmap.height;
     }
     const ctx = pdfCanvas.getContext('2d');
     if (!ctx) return;
+    ctx.save();
+    if (
+      damage &&
+      withHighlighters &&
+      shown?.withHighlighters &&
+      shown.canvas === pdfCanvas &&
+      shown.bitmap === bitmap
+    ) {
+      const { width, height } = pdfCanvas;
+      const rect = damagedPixelRect(pdfCanvas, width / damage.widthPt, height / damage.heightPt, damage.strokes);
+      if (rect) {
+        // Extra margin for the filtering that scales the highlighter layer onto the tile
+        const m = 2 + 3 * Math.ceil(width / hlCanvas.width);
+        ctx.beginPath();
+        ctx.rect(rect.x0 - m, rect.y0 - m, rect.x1 - rect.x0 + 2 * m, rect.y1 - rect.y0 + 2 * m);
+        ctx.clip();
+      }
+    }
     ctx.globalCompositeOperation = 'source-over';
     ctx.drawImage(bitmap, 0, 0);
-    // In Night Canvas PDF mode, keep highlighters on the separate un-inverted hlCanvasRef layer
-    // so CSS invert() on pdfCanvasRef does not invert highlighter hues.
-    if (!shouldInvert && hasHighlighters && hlCanvasRef.current && hlCanvasRef.current.width > 1) {
-      ctx.save();
+    if (withHighlighters) {
       ctx.globalCompositeOperation = 'multiply';
-      ctx.drawImage(hlCanvasRef.current, 0, 0, pdfCanvas.width, pdfCanvas.height);
-      ctx.restore();
+      ctx.drawImage(hlCanvas, 0, 0, pdfCanvas.width, pdfCanvas.height);
     }
+    ctx.restore();
+    pdfShownRef.current = { canvas: pdfCanvas, bitmap, withHighlighters };
   }, []);
+
+  // Quantized like pdfEngine's tile cache key, so small zoom steps and pages already at the 2400px cap
+  // keep the tile they have
+  let pdfTileScale = 0;
+  if (isVisible && page.source.kind === 'pdf') {
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const maxScaleForPage = Math.min(
+      2400 / Math.max(1, page.widthPt),
+      2400 / Math.max(1, page.heightPt)
+    );
+    pdfTileScale = Math.round(Math.max(1, Math.min(zoom * dpr, maxScaleForPage)) * 4) / 4;
+  }
 
   // Render lazy PDF tile only when page is inside the visible ±2 virtualization window
   useEffect(() => {
     if (!isVisible || page.source.kind !== 'pdf') {
       pdfBitmapRef.current = null;
+      pdfShownRef.current = null;
       return;
     }
+    let cancelled = false;
+    const { blobKey, pdfPageNumber, rotation } = page.source;
+    void pdfEngine.renderPageTile(blobKey, pdfPageNumber, pdfTileScale, rotation).then((bitmap) => {
+      if (cancelled || !bitmap || !pdfCanvasRef.current) return;
+      pdfBitmapRef.current = bitmap;
+      const hl = prevHlStateRef.current;
+      compositePdfWithHighlighters((hl?.strokes.length ?? 0) > 0, hl?.invertPdf ?? false);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [isVisible, page.source, pdfTileScale, tileEpoch, compositePdfWithHighlighters]);
+
+  // Link rects are in page points, so zoom and theme changes never need another worker round-trip
+  useEffect(() => {
+    if (!isVisible || page.source.kind !== 'pdf') return;
+    let cancelled = false;
+    void pdfEngine.getPageLinks(page.source.blobKey, page.source.pdfPageNumber).then((links) => {
+      if (!cancelled) setPdfLinks((prev) => (prev.length === 0 && links.length === 0 ? prev : links));
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [isVisible, page.source]);
+
+  // High-zoom crisp viewport sub-tile pass when zoom*dpr exceeds the 2400px full-page cap
+  useEffect(() => {
+    if (!isVisible || page.source.kind !== 'pdf') return;
     let cancelled = false;
     const dpr = Math.min(2, window.devicePixelRatio || 1);
     const maxScaleForPage = Math.min(
       2400 / Math.max(1, page.widthPt),
       2400 / Math.max(1, page.heightPt)
     );
-    const renderScale = Math.max(1, Math.min(zoom * dpr, maxScaleForPage));
     const { blobKey, pdfPageNumber, rotation } = page.source;
-
-    void pdfEngine.renderPageTile(blobKey, pdfPageNumber, renderScale, rotation).then((bitmap) => {
-      if (cancelled || !bitmap || !pdfCanvasRef.current) return;
-      pdfBitmapRef.current = bitmap;
-      compositePdfWithHighlighters((prevHlStateRef.current?.strokes.length ?? 0) > 0, invertPdf);
-    });
-
-    void pdfEngine.getPageLinks(blobKey, pdfPageNumber).then((links) => {
-      if (!cancelled) setPdfLinks(links);
-    });
-
-    // High-zoom crisp viewport sub-tile pass when zoom*dpr exceeds the 2400px full-page cap
     const subCanvas = pdfSubTileCanvasRef.current;
     if (subCanvas) {
       if (zoom * dpr <= maxScaleForPage + 0.15) {
@@ -266,7 +577,7 @@ export function PageSlot({
     return () => {
       cancelled = true;
     };
-  }, [isVisible, page.source, page.widthPt, page.heightPt, zoom, invertPdf, compositePdfWithHighlighters]);
+  }, [isVisible, page.source, page.widthPt, page.heightPt, zoom]);
 
   // Synchronously commit Dry Highlighter + Dry Pen updates BEFORE the next browser paint frame
   // (avoids Preact useEffect's rAF + setTimeout 2-frame blink and skips untouched layers in O(1))
@@ -295,14 +606,29 @@ export function PageSlot({
         sameStrokeRefs(prevHl.strokes, visibleHlStrokes);
 
       if (!hlUnchanged) {
-        renderDryHighlighterLayer(
-          hlCanvasRef.current,
-          visibleHlStrokes,
-          page.widthPt,
-          page.heightPt,
-          scale,
-          paperTheme
-        );
+        const hlCanvas = hlCanvasRef.current;
+        const paintHl = (hlStrokes: VectorStroke[]) =>
+          renderDryHighlighterLayer(hlCanvas, hlStrokes, page.widthPt, page.heightPt, scale, paperTheme);
+        const colors = highlighterColorOrder(visibleHlStrokes);
+        // An empty layer is a 1x1 canvas, so it always goes through the full path
+        const hlDiff =
+          prevHl !== null &&
+          prevHl.widthPt === page.widthPt &&
+          prevHl.heightPt === page.heightPt &&
+          prevHl.scale === scale &&
+          prevHl.paperTheme === paperTheme &&
+          prevHl.strokes.length > 0 &&
+          visibleHlStrokes.length > 0 &&
+          sameColorOrder(highlighterColorOrder(prevHl.strokes), colors)
+            ? diffStrokes(prevHl.strokes, visibleHlStrokes)
+            : null;
+        const repainted =
+          hlDiff !== null &&
+          (hlDiff.damaged.length === 0 ||
+            repaintDamage(hlCanvas, page, scale, hlDiff.damaged, visibleHlStrokes, (touching) =>
+              paintHl(touching.sort((a, b) => colors.indexOf(a.color) - colors.indexOf(b.color)))
+            ));
+        if (!repainted) paintHl(visibleHlStrokes);
         prevHlStateRef.current = {
           strokes: visibleHlStrokes,
           widthPt: page.widthPt,
@@ -312,7 +638,13 @@ export function PageSlot({
           invertPdf,
         };
         if (page.source.kind === 'pdf') {
-          compositePdfWithHighlighters(visibleHlStrokes.length > 0, invertPdf);
+          compositePdfWithHighlighters(
+            visibleHlStrokes.length > 0,
+            invertPdf,
+            repainted
+              ? { strokes: hlDiff.damaged, widthPt: page.widthPt, heightPt: page.heightPt }
+              : undefined
+          );
         }
       }
     }
@@ -325,70 +657,54 @@ export function PageSlot({
         prevPen.heightPt === page.heightPt &&
         prevPen.scale === scale &&
         prevPen.paperTheme === paperTheme;
-      const noReplay = !replaySessionId && !prevPen?.replaySessionId;
-
-      if (geometrySame && noReplay && prevPen && sameStrokeRefs(prevPen.strokes, visiblePenStrokes)) {
-        // Zero pen changes (e.g. Highlighter stroke or unrelated state): skip Dry Pen redraw completely
-      } else {
-        let didIncrementalAppend = false;
-        if (
-          geometrySame &&
-          noReplay &&
-          prevPen &&
-          visiblePenStrokes.length === prevPen.strokes.length + 1
-        ) {
-          let prefixMatches = true;
-          for (let i = 0; i < prevPen.strokes.length; i++) {
-            if (prevPen.strokes[i] !== visiblePenStrokes[i]) {
-              prefixMatches = false;
-              break;
-            }
-          }
-          if (prefixMatches) {
-            didIncrementalAppend = appendDryPenStroke(
-              penCanvasRef.current,
-              visiblePenStrokes[visiblePenStrokes.length - 1],
-              page.widthPt,
-              page.heightPt,
-              scale,
-              paperTheme
-            );
-          }
-        }
-
-        if (!didIncrementalAppend) {
-          renderDryPenLayer(
-            penCanvasRef.current,
-            visiblePenStrokes,
-            page.widthPt,
-            page.heightPt,
-            scale,
-            paperTheme,
-            {
-              replaySessionId,
-              replayTimeMs,
-            }
-          );
-        }
-
-        prevPenStateRef.current = {
-          strokes: visiblePenStrokes,
-          widthPt: page.widthPt,
-          heightPt: page.heightPt,
-          scale,
-          paperTheme,
+      const penCanvas = penCanvasRef.current;
+      const paintPen = (penStrokes: VectorStroke[]) =>
+        renderDryPenLayer(penCanvas, penStrokes, page.widthPt, page.heightPt, scale, paperTheme, {
           replaySessionId,
-          replayTimeMs: replaySessionId ? replayTimeMs : 0,
-        };
+          replayTimeMs,
+        });
+
+      // An empty layer is a 1x1 canvas, so it always goes through the full path
+      const diff =
+        geometrySame && prevPen && prevPen.strokes.length > 0 && visiblePenStrokes.length > 0
+          ? diffStrokes(
+              prevPen.strokes,
+              visiblePenStrokes,
+              replaySessionId || prevPen.replaySessionId
+                ? (s) =>
+                    isReplayGhost(s, prevPen.replaySessionId, prevPen.replayTimeMs) !==
+                    isReplayGhost(s, replaySessionId, replayTimeMs)
+                : undefined
+            )
+          : null;
+      const bothEmpty = geometrySame && prevPen?.strokes.length === 0 && visiblePenStrokes.length === 0;
+
+      let upToDate = bothEmpty || diff?.damaged.length === 0;
+      if (!upToDate && diff) {
+        upToDate =
+          diff.appendOnly && !replaySessionId
+            ? diff.damaged.every((s) =>
+                appendDryPenStroke(penCanvas, s, page.widthPt, page.heightPt, scale, paperTheme)
+              )
+            : repaintDamage(penCanvas, page, scale, diff.damaged, visiblePenStrokes, paintPen);
       }
+      if (!upToDate) paintPen(visiblePenStrokes);
+
+      prevPenStateRef.current = {
+        strokes: visiblePenStrokes,
+        widthPt: page.widthPt,
+        heightPt: page.heightPt,
+        scale,
+        paperTheme,
+        replaySessionId,
+        replayTimeMs: replaySessionId ? replayTimeMs : 0,
+      };
     }
   }, [
     isVisible,
     visibleHlStrokes,
     visiblePenStrokes,
-    page.widthPt,
-    page.heightPt,
-    page.source.kind,
+    page,
     zoom,
     paperTheme,
     invertPdf,
@@ -397,30 +713,45 @@ export function PageSlot({
     compositePdfWithHighlighters,
   ]);
 
-  // Load object URLs for embedded images
+  // Load object URLs for embedded images, once per blob: cropping or adding an image must not re-read
+  // and re-decode the others
   useEffect(() => {
-    if (!isVisible || images.length === 0) return;
+    const urls = imageUrlsRef.current;
+    const wanted = new Set(isVisible ? images.map((img) => img.blobKey) : []);
+    for (const [key, url] of urls) {
+      if (!wanted.has(key)) {
+        URL.revokeObjectURL(url);
+        urls.delete(key);
+      }
+    }
+    const missing = [...wanted].filter((key) => !urls.has(key));
+    if (missing.length === 0) return;
     let active = true;
-    const created: string[] = [];
 
     void (async () => {
-      const next: Record<string, string> = {};
-      for (const img of images) {
-        const bytes = await quireStorage.loadBlob(img.blobKey);
-        if (bytes && active) {
-          const url = URL.createObjectURL(new Blob([new Uint8Array(bytes)]));
-          created.push(url);
-          next[img.id] = url;
-        }
+      for (const key of missing) {
+        const bytes = await quireStorage.loadBlob(key);
+        if (!active) return;
+        if (!bytes) continue;
+        urls.set(key, URL.createObjectURL(new Blob([bytes as Uint8Array<ArrayBuffer>])));
+        setImageUrlsEpoch((n) => n + 1);
       }
-      if (active) setImageUrls(next);
     })();
 
     return () => {
       active = false;
-      created.forEach((u) => URL.revokeObjectURL(u));
     };
   }, [isVisible, images]);
+
+  useEffect(() => {
+    const urls = imageUrlsRef.current;
+    return () => {
+      urls.forEach((url) => URL.revokeObjectURL(url));
+      urls.clear();
+    };
+  }, []);
+
+  const drawingActive = activeTool !== 'pan' && activeTool !== 'text' && fingerDrawMode;
 
   // Suppress iPadOS Scribble on stylus touchstart while keeping single-finger pan & 120 Hz touchmove asynchronous
   useEffect(() => {
@@ -444,15 +775,13 @@ export function PageSlot({
         }
       }
       if (e.targetTouches.length >= 2) return;
-      if (fingerDrawMode && activeTool !== 'pan' && activeTool !== 'text') {
+      if (drawingActive) {
         e.preventDefault();
       }
     };
     el.addEventListener('touchstart', onTouchStart, { passive: false });
     return () => el.removeEventListener('touchstart', onTouchStart);
-  }, [activeTool, fingerDrawMode]);
-
-  const drawingActive = activeTool !== 'pan' && activeTool !== 'text' && fingerDrawMode;
+  }, [drawingActive]);
 
   return (
     <div
@@ -487,9 +816,9 @@ export function PageSlot({
         <>
           {page.source.kind === 'pdf' && (
             <>
-              <canvas ref={pdfCanvasRef} class="page-layer pdf-canvas-layer" />
+              <canvas ref={attachPdfCanvas} class="page-layer pdf-canvas-layer" />
               <canvas
-                ref={pdfSubTileCanvasRef}
+                ref={attachPdfSubTileCanvas}
                 class="page-layer pdf-canvas-layer"
                 style={{ display: 'none', position: 'absolute', pointerEvents: 'none' }}
               />
@@ -498,7 +827,7 @@ export function PageSlot({
 
           {/* Embedded Croppable Images (FR-PDF-03) */}
           {images.map((img) => {
-            const url = imageUrls[img.id];
+            const url = imageUrlsRef.current.get(img.blobKey);
             const isSel = selectedImageId === img.id;
             const cropW = Math.max(0.1, img.crop.w);
             const cropH = Math.max(0.1, img.crop.h);
@@ -579,7 +908,7 @@ export function PageSlot({
 
           {/* Single-Layer Non-Darkening Highlighter Canvas (Always BELOW Paper Rules & Pen Ink!) */}
           <canvas
-            ref={hlCanvasRef}
+            ref={attachHlCanvas}
             class="page-layer highlighter-layer"
             style={page.source.kind === 'pdf' && !invertPdf ? { display: 'none' } : undefined}
           />
@@ -656,7 +985,7 @@ export function PageSlot({
           )}
 
           {/* Crisp Vector Dry Pen Canvas */}
-          <canvas ref={penCanvasRef} class="page-layer" />
+          <canvas ref={attachPenCanvas} class="page-layer" />
 
           {/* Typed Text Boxes (FR-INK-06) */}
           {textBoxes.map((box) => {
@@ -803,4 +1132,4 @@ export function PageSlot({
       <span class="page-number-badge">Page {pageIndex + 1}</span>
     </div>
   );
-}
+});
