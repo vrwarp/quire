@@ -115,22 +115,35 @@ let wetMaxY = -Infinity;
 let lastDirtyRect: DirtyRect | null = null;
 let fullSurfaceDirty = false;
 
-const presentTimestamps: number[] = [];
+/** Present times of the last second as a ring (240 Hz worst case fits comfortably). */
+const PRESENT_RING = 512;
+const TELEMETRY_EVERY = 12;
+const presentTimes = new Float64Array(PRESENT_RING);
+let presentHead = 0;
+let presentCount = 0;
+let presentsUntilTelemetry = 0;
 
 function recordPresent(startAt: number) {
   const now = performance.now();
-  presentTimestamps.push(now);
-  while (presentTimestamps.length > 0 && now - presentTimestamps[0] > 1000) {
-    presentTimestamps.shift();
+  presentTimes[(presentHead + presentCount) % PRESENT_RING] = now;
+  if (presentCount < PRESENT_RING) presentCount++;
+  else presentHead = (presentHead + 1) % PRESENT_RING;
+  while (presentCount > 0 && now - presentTimes[presentHead] > 1000) {
+    presentHead = (presentHead + 1) % PRESENT_RING;
+    presentCount--;
   }
-  const latencyMs = Math.max(0.1, now - startAt);
-  if (presentTimestamps.length % 12 === 1) {
-    self.postMessage({
-      type: 'telemetry',
-      fps: presentTimestamps.length,
-      renderMs: Number(latencyMs.toFixed(2)),
-    });
+  // Count presents, not the window length: at a steady rate the length stops changing, so a
+  // test on it reports either never or on every single frame.
+  if (presentsUntilTelemetry > 0) {
+    presentsUntilTelemetry--;
+    return;
   }
+  presentsUntilTelemetry = TELEMETRY_EVERY - 1;
+  self.postMessage({
+    type: 'telemetry',
+    fps: presentCount,
+    renderMs: Number(Math.max(0.1, now - startAt).toFixed(2)),
+  });
 }
 
 function resizeBackingStore(w: number, h: number, nextDpr: number) {
