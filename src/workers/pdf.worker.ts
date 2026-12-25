@@ -173,6 +173,83 @@ function saveUnlockedCopy(mod: WrappedPdfiumModule, docPtr: number): Uint8Array 
   }
 }
 
+function extractPageLinks(
+  mod: WrappedPdfiumModule,
+  docPtr: number,
+  pagePtr: number
+): PdfWorkerLink[] {
+  const links: PdfWorkerLink[] = [];
+  const startPosPtr = mod.pdfium.wasmExports.malloc(4);
+  const linkAnnotPtr = mod.pdfium.wasmExports.malloc(4);
+  const rectPtr = mod.pdfium.wasmExports.malloc(16); // FS_RECTF: left, top, right, bottom (4 floats)
+
+  try {
+    const pageH = mod.FPDF_GetPageHeightF(pagePtr) || 792;
+    mod.pdfium.setValue(startPosPtr, 0, 'i32');
+
+    while (mod.FPDFLink_Enumerate(pagePtr, startPosPtr, linkAnnotPtr)) {
+      const annot = mod.pdfium.getValue(linkAnnotPtr, 'i32');
+      if (!annot) continue;
+      if (!mod.FPDFLink_GetAnnotRect(annot, rectPtr)) continue;
+
+      const left = mod.pdfium.getValue(rectPtr, 'float');
+      const topPdf = mod.pdfium.getValue(rectPtr + 4, 'float');
+      const right = mod.pdfium.getValue(rectPtr + 8, 'float');
+      const bottomPdf = mod.pdfium.getValue(rectPtr + 12, 'float');
+
+      // Convert PDF bottom-left coordinates to viewport top-left
+      const x = Math.min(left, right);
+      const yTop = pageH - Math.max(topPdf, bottomPdf);
+      const w = Math.abs(right - left);
+      const h = Math.abs(topPdf - bottomPdf);
+
+      const destPtr = mod.FPDFLink_GetDest(docPtr, annot);
+      if (destPtr) {
+        const destIdx = mod.FPDFDest_GetDestPageIndex(docPtr, destPtr);
+        if (destIdx >= 0) {
+          links.push({ rectPt: [x, yTop, w, h], destPageNumber: destIdx + 1 });
+          continue;
+        }
+      }
+
+      const actionPtr = mod.FPDFLink_GetAction(annot);
+      if (actionPtr) {
+        const actionType = mod.FPDFAction_GetType(actionPtr);
+        if (actionType === PDFACTION_GOTO) {
+          const actDest = mod.FPDFAction_GetDest(docPtr, actionPtr);
+          if (actDest) {
+            const destIdx = mod.FPDFDest_GetDestPageIndex(docPtr, actDest);
+            if (destIdx >= 0) {
+              links.push({ rectPt: [x, yTop, w, h], destPageNumber: destIdx + 1 });
+            }
+          }
+        } else if (actionType === PDFACTION_URI) {
+          const uriLen = mod.FPDFAction_GetURIPath(docPtr, actionPtr, 0, 0);
+          if (uriLen > 1) {
+            const uriBuf = mod.pdfium.wasmExports.malloc(uriLen);
+            if (uriBuf) {
+              try {
+                mod.FPDFAction_GetURIPath(docPtr, actionPtr, uriBuf, uriLen);
+                const url = mod.pdfium.UTF8ToString(uriBuf);
+                if (url) {
+                  links.push({ rectPt: [x, yTop, w, h], url });
+                }
+              } finally {
+                mod.pdfium.wasmExports.free(uriBuf);
+              }
+            }
+          }
+        }
+      }
+    }
+    return links;
+  } finally {
+    mod.pdfium.wasmExports.free(startPosPtr);
+    mod.pdfium.wasmExports.free(linkAnnotPtr);
+    mod.pdfium.wasmExports.free(rectPtr);
+  }
+}
+
 async function handleRequest(
   method: PdfWorkerRequest['method'],
   params: Record<string, unknown> = {}
@@ -256,6 +333,7 @@ async function handleRequest(
     if (!pagePtr) return { result: null, transfer: [] };
 
     let imageData: ImageData;
+    let links: PdfWorkerLink[] | undefined;
     try {
       const pageW = mod.FPDF_GetPageWidthF(pagePtr) || 612;
       const pageH = mod.FPDF_GetPageHeightF(pagePtr) || 792;
@@ -302,6 +380,14 @@ async function handleRequest(
       } finally {
         mod.pdfium.wasmExports.free(bufPtr);
       }
+      if (params.includeLinks) {
+        // The parsed page is at hand; a separate getPageLinks would load it all over again
+        try {
+          links = extractPageLinks(mod, entry.docPtr, pagePtr);
+        } catch {
+          // The tile must not fail because of its links; getPageLinks can still be asked for them
+        }
+      }
     } finally {
       mod.FPDF_ClosePage(pagePtr);
     }
@@ -310,7 +396,7 @@ async function handleRequest(
     // await, and each would otherwise stack another multi-MB buffer on a heap that never shrinks.
     const bitmap = await createImageBitmap(imageData);
     return {
-      result: { bitmap, width: imageData.width, height: imageData.height },
+      result: { bitmap, width: imageData.width, height: imageData.height, links },
       transfer: [bitmap],
     };
   }
@@ -328,75 +414,12 @@ async function handleRequest(
     const pagePtr = mod.FPDF_LoadPage(entry.docPtr, pageNumber - 1);
     if (!pagePtr) return { result: { links: [] }, transfer: [] };
 
-    const links: PdfWorkerLink[] = [];
-    const startPosPtr = mod.pdfium.wasmExports.malloc(4);
-    const linkAnnotPtr = mod.pdfium.wasmExports.malloc(4);
-    const rectPtr = mod.pdfium.wasmExports.malloc(16); // FS_RECTF: left, top, right, bottom (4 floats)
-
     try {
-      const pageH = mod.FPDF_GetPageHeightF(pagePtr) || 792;
-      mod.pdfium.setValue(startPosPtr, 0, 'i32');
-
-      while (mod.FPDFLink_Enumerate(pagePtr, startPosPtr, linkAnnotPtr)) {
-        const annot = mod.pdfium.getValue(linkAnnotPtr, 'i32');
-        if (!annot) continue;
-        if (!mod.FPDFLink_GetAnnotRect(annot, rectPtr)) continue;
-
-        const left = mod.pdfium.getValue(rectPtr, 'float');
-        const topPdf = mod.pdfium.getValue(rectPtr + 4, 'float');
-        const right = mod.pdfium.getValue(rectPtr + 8, 'float');
-        const bottomPdf = mod.pdfium.getValue(rectPtr + 12, 'float');
-
-        // Convert PDF bottom-left coordinates to viewport top-left
-        const x = Math.min(left, right);
-        const yTop = pageH - Math.max(topPdf, bottomPdf);
-        const w = Math.abs(right - left);
-        const h = Math.abs(topPdf - bottomPdf);
-
-        const destPtr = mod.FPDFLink_GetDest(entry.docPtr, annot);
-        if (destPtr) {
-          const destIdx = mod.FPDFDest_GetDestPageIndex(entry.docPtr, destPtr);
-          if (destIdx >= 0) {
-            links.push({ rectPt: [x, yTop, w, h], destPageNumber: destIdx + 1 });
-            continue;
-          }
-        }
-
-        const actionPtr = mod.FPDFLink_GetAction(annot);
-        if (actionPtr) {
-          const actionType = mod.FPDFAction_GetType(actionPtr);
-          if (actionType === PDFACTION_GOTO) {
-            const actDest = mod.FPDFAction_GetDest(entry.docPtr, actionPtr);
-            if (actDest) {
-              const destIdx = mod.FPDFDest_GetDestPageIndex(entry.docPtr, actDest);
-              if (destIdx >= 0) {
-                links.push({ rectPt: [x, yTop, w, h], destPageNumber: destIdx + 1 });
-              }
-            }
-          } else if (actionType === PDFACTION_URI) {
-            const uriLen = mod.FPDFAction_GetURIPath(entry.docPtr, actionPtr, 0, 0);
-            if (uriLen > 1) {
-              const uriBuf = mod.pdfium.wasmExports.malloc(uriLen);
-              if (uriBuf) {
-                try {
-                  mod.FPDFAction_GetURIPath(entry.docPtr, actionPtr, uriBuf, uriLen);
-                  const url = mod.pdfium.UTF8ToString(uriBuf);
-                  if (url) {
-                    links.push({ rectPt: [x, yTop, w, h], url });
-                  }
-                } finally {
-                  mod.pdfium.wasmExports.free(uriBuf);
-                }
-              }
-            }
-          }
-        }
-      }
-      return { result: { links }, transfer: [] };
+      return {
+        result: { links: extractPageLinks(mod, entry.docPtr, pagePtr) },
+        transfer: [],
+      };
     } finally {
-      mod.pdfium.wasmExports.free(startPosPtr);
-      mod.pdfium.wasmExports.free(linkAnnotPtr);
-      mod.pdfium.wasmExports.free(rectPtr);
       mod.FPDF_ClosePage(pagePtr);
     }
   }

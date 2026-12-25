@@ -48,6 +48,12 @@ class PdfEngine {
   private tileCache = new Map<string, CachedTile>();
   private inFlightTiles = new Map<string, Promise<ImageBitmap | null>>();
   private readonly maxCachedTiles = 16;
+  // Links of a stored PDF page never change (each import gets a fresh blob key), while callers ask
+  // again on every zoom step.
+  private linkCache = new Map<string, PdfLinkAnnotation[]>();
+  private inFlightLinks = new Map<string, Promise<PdfLinkAnnotation[]>>();
+  private inFlightTileByPage = new Map<string, Promise<ImageBitmap | null>>();
+  private readonly maxCachedLinkPages = 1000;
   private visibilityAttached = false;
 
   get cachedTileCount(): number {
@@ -199,19 +205,27 @@ class PdfEngine {
     const inFlight = this.inFlightTiles.get(cacheKey);
     if (inFlight) return inFlight;
 
+    const pageKey = `${blobKey}:${pdfPageNumber}`;
+    const includeLinks = !this.linkCache.has(pageKey);
     const promise = (async (): Promise<ImageBitmap | null> => {
       try {
         const slot = this.pickSlot(blobKey);
-        let res = await this.callSlot<{ bitmap?: ImageBitmap; needsBytes?: boolean } | null>(
-          slot,
-          'renderTile',
-          { blobKey, pageNumber: pdfPageNumber, scale: quantizedScale, rotation }
-        );
+        let res = await this.callSlot<{
+          bitmap?: ImageBitmap;
+          links?: PdfLinkAnnotation[];
+          needsBytes?: boolean;
+        } | null>(slot, 'renderTile', {
+          blobKey,
+          pageNumber: pdfPageNumber,
+          scale: quantizedScale,
+          rotation,
+          includeLinks,
+        });
         if (res && res.needsBytes) {
           const bytes = await quireStorage.loadBlob(blobKey);
           if (!bytes) return null;
           const transferCopy = new Uint8Array(bytes);
-          res = await this.callSlot<{ bitmap?: ImageBitmap } | null>(
+          res = await this.callSlot<{ bitmap?: ImageBitmap; links?: PdfLinkAnnotation[] } | null>(
             slot,
             'renderTile',
             {
@@ -220,11 +234,13 @@ class PdfEngine {
               pageNumber: pdfPageNumber,
               scale: quantizedScale,
               rotation,
+              includeLinks,
             },
             [transferCopy.buffer]
           );
           slot.knownBlobs.add(blobKey);
         }
+        if (res?.links) this.rememberLinks(pageKey, res.links);
         const bitmap = res?.bitmap ?? null;
         if (bitmap) {
           this.tileCache.set(cacheKey, { bitmap, lastUsed: Date.now() });
@@ -234,12 +250,15 @@ class PdfEngine {
       } catch (err) {
         logDiagnostic('warn', 'pdfEngine', `Tile render failed p.${pdfPageNumber}`, err);
         return null;
-      } finally {
-        this.inFlightTiles.delete(cacheKey);
       }
     })();
 
     this.inFlightTiles.set(cacheKey, promise);
+    if (includeLinks) this.inFlightTileByPage.set(pageKey, promise);
+    void promise.then(() => {
+      this.inFlightTiles.delete(cacheKey);
+      if (this.inFlightTileByPage.get(pageKey) === promise) this.inFlightTileByPage.delete(pageKey);
+    });
     return promise;
   }
 
@@ -278,7 +297,36 @@ class PdfEngine {
     }
   }
 
+  private rememberLinks(pageKey: string, links: PdfLinkAnnotation[]): void {
+    this.linkCache.set(pageKey, links);
+    if (this.linkCache.size > this.maxCachedLinkPages) {
+      const oldest = this.linkCache.keys().next().value;
+      if (oldest !== undefined) this.linkCache.delete(oldest);
+    }
+  }
+
   async getPageLinks(blobKey: string, pdfPageNumber: number): Promise<PdfLinkAnnotation[]> {
+    const pageKey = `${blobKey}:${pdfPageNumber}`;
+    // A tile render in flight for this page brings the links along
+    const tile = this.inFlightTileByPage.get(pageKey);
+    if (tile && !this.linkCache.has(pageKey)) await tile;
+    const cached = this.linkCache.get(pageKey);
+    if (cached) return cached;
+
+    let request = this.inFlightLinks.get(pageKey);
+    if (!request) {
+      request = this.requestPageLinks(blobKey, pdfPageNumber).finally(() => {
+        this.inFlightLinks.delete(pageKey);
+      });
+      this.inFlightLinks.set(pageKey, request);
+    }
+    return request;
+  }
+
+  private async requestPageLinks(
+    blobKey: string,
+    pdfPageNumber: number
+  ): Promise<PdfLinkAnnotation[]> {
     try {
       const slot = this.pickSlot(blobKey);
       let res = await this.callSlot<{ links?: PdfLinkAnnotation[]; needsBytes?: boolean }>(
@@ -298,7 +346,9 @@ class PdfEngine {
         );
         slot.knownBlobs.add(blobKey);
       }
-      return res.links ?? [];
+      const links = res.links ?? [];
+      this.rememberLinks(`${blobKey}:${pdfPageNumber}`, links);
+      return links;
     } catch {
       return [];
     }
