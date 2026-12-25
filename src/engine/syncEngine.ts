@@ -73,8 +73,10 @@ export function mergeNoteVersions(local: NoteDocument, remote: NoteDocument): Sy
     month: 'short',
     day: 'numeric',
   });
+  // Shares page data with `remote`: notes are immutable, and deep-cloning every ink point here
+  // stalled the main thread right before saveNote clones it again for the worker.
   const conflictCopy: NoteDocument = {
-    ...structuredClone(remote),
+    ...remote,
     id: createId('note'),
     title: `${remote.title} — Conflict Copy [${remote.hlc.deviceId.slice(0, 8)}, ${dateLabel}]`,
     updatedAt: Date.now(),
