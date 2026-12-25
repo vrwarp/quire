@@ -1547,6 +1547,13 @@ export const NoteCardList = memo(function NoteCardList({
   );
 });
 
+// Skips layout and paint of off-screen cards. The heights are a card's content box, used only until
+// the browser has measured the real one.
+const OFFSCREEN_SKIP_STYLE = {
+  grid: { contentVisibility: 'auto', containIntrinsicHeight: 'auto 210px' },
+  list: { contentVisibility: 'auto', containIntrinsicHeight: 'auto 34px' },
+} as const;
+
 const NoteCard = memo(function NoteCard({
   note: n,
   viewMode,
@@ -1585,6 +1592,8 @@ const NoteCard = memo(function NoteCard({
   return (
     <article
       class={`note-card ${viewMode === 'list' ? 'list-row' : ''}`}
+      // The open move menu can be wider than its card, which paint containment would clip
+      style={moveMenuFolders ? undefined : OFFSCREEN_SKIP_STYLE[viewMode]}
       draggable={!isTrash}
       onDragStart={(e) => {
         e.dataTransfer?.setData('text/quire-note-id', n.id);

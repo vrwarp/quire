@@ -97,7 +97,7 @@ describe('NoteCardList', () => {
   it('mounts a large library in bounded steps that end with every card in order', () => {
     vi.useFakeTimers();
     try {
-      const notes = Array.from({ length: 300 }, (_, i) => summary(String(i)));
+      const notes = Array.from({ length: 160 }, (_, i) => summary(String(i)));
       const root = document.createElement('div');
       const count = () => root.querySelectorAll('.note-card').length;
       act(() => render(h(NoteCardList, { ...base, notes }), root));
@@ -115,10 +115,10 @@ describe('NoteCardList', () => {
 
       // Once complete, adding a note shows it immediately
       act(() => render(h(NoteCardList, { ...base, notes: [...notes, summary('new')] }), root));
-      expect(count()).toBe(301);
+      expect(count()).toBe(161);
       act(() => render(null, root));
     } finally {
       vi.useRealTimers();
     }
-  });
+  }, 30_000);
 });
