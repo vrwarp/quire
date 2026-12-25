@@ -203,6 +203,33 @@ describe('.quire import never destroys local ink', () => {
     expect((await quireStorage.loadNote(note.id))!.deletedAt).toBeNull();
     expect(await strokeIds(note.id)).toEqual(['ink']);
   });
+
+  it('restores a copy when the local version of the note is unreadable', async () => {
+    const damaged = createNewNote(DEFAULT_SETTINGS, null, 'Damaged');
+    const other = createNewNote(DEFAULT_SETTINGS, null, 'Other');
+    const pid = damaged.pages[0].pageId;
+    damaged.strokesByPage[pid] = [stroke('ink', pid)];
+    await quireStorage.saveNote(damaged);
+    fake.unreadableNotes.add(damaged.id);
+    const res = await importQuireArchive(archive({ kind: 'quire-library-backup', notes: [damaged, other] }));
+    expect(res.importedNotes.map((n) => n.title)).toEqual(['Damaged — Restored Copy', 'Other']);
+    expect(await strokeIds(res.importedNotes[0].id)).toEqual(['ink']);
+  });
+
+  it('keeps a page added offline here when a newer version from another device replaces the note', async () => {
+    const local = createNewNote(DEFAULT_SETTINGS, null, 'Shared');
+    const remote = structuredClone(local);
+    remote.title = 'Renamed';
+    remote.hlc = { ts: local.hlc.ts + 5000, counter: 0, deviceId: 'other' };
+    local.pages.push({ ...local.pages[0], pageId: 'pg_offline' });
+    local.strokesByPage.pg_offline = [stroke('offline-ink', 'pg_offline')];
+    await quireStorage.saveNote(local);
+
+    const res = await importQuireArchive(archive({ kind: 'quire-note', note: remote }));
+    expect((await quireStorage.loadNote(local.id))!.title).toBe('Renamed');
+    expect(res.conflictCopies).toHaveLength(1);
+    expect(await strokeIds(res.conflictCopies[0].id)).toEqual(['offline-ink']);
+  });
 });
 
 describe('.quire import of damaged archives', () => {

@@ -448,6 +448,16 @@ function withFreshPageIds(note: NoteDocument, mustRename: (pageId: string) => bo
   return { ...note, pages, strokesByPage, textBoxesByPage, imagesByPage };
 }
 
+/** True when `local` holds strokes, text or images that do not exist in `winner`. */
+function hasContentMissingFrom(local: NoteDocument, winner: NoteDocument): boolean {
+  const itemIds = (n: NoteDocument): string[] =>
+    [n.strokesByPage, n.textBoxesByPage, n.imagesByPage].flatMap((byPage) =>
+      Object.values(byPage as Record<string, Array<{ id: string }>>).flatMap((items) => items.map((i) => i.id))
+    );
+  const kept = new Set(itemIds(winner));
+  return itemIds(local).some((id) => !kept.has(id));
+}
+
 type Loose = Record<string, unknown>;
 const isObj = (v: unknown): v is Loose => typeof v === 'object' && v !== null && !Array.isArray(v);
 const objs = (v: unknown): Loose[] => (Array.isArray(v) ? v.filter(isObj) : []);
@@ -686,14 +696,48 @@ export async function importQuireArchive(
       (pageId) => (pageOwner.get(pageId) ?? archived.id) !== archived.id
     );
     for (const p of incoming.pages) pageOwner.set(p.pageId, incoming.id);
-    const existing = await quireStorage.loadNote(incoming.id);
+    let existing: NoteDocument | null;
+    try {
+      existing = await quireStorage.loadNote(incoming.id);
+    } catch (err) {
+      // The local note is damaged, probably why this backup is being restored: bring the archived
+      // version in next to it instead of failing the import or overwriting what is still there
+      logDiagnostic('error', 'import', `Local note ${incoming.id} is unreadable; restoring a copy`, err);
+      const copy = withFreshPageIds(
+        { ...incoming, id: createId('note'), title: `${incoming.title} — Restored Copy` },
+        () => true
+      );
+      await quireStorage.saveNote(copy);
+      importedNotes.push(copy);
+      continue;
+    }
     if (!existing) {
       await quireStorage.saveNote(incoming);
       importedNotes.push(incoming);
     } else {
-      const { merged: winner, conflictCopy: divergent } = mergeNoteVersions(existing, incoming);
-      let merged = winner;
+      const result = mergeNoteVersions(existing, incoming);
+      let merged = result.merged;
+      let divergent = result.conflictCopy;
+      if (
+        !divergent &&
+        merged !== existing &&
+        merged.hlc.deviceId !== existing.hlc.deviceId &&
+        hasContentMissingFrom(existing, merged)
+      ) {
+        // Another device's newer version replaces ours. Ink or pages it lacks may have been added
+        // here offline (indistinguishable from erased there), so keep the local version as a copy
+        divergent = {
+          ...existing,
+          id: createId('note'),
+          title: `${existing.title} — Conflict Copy [this device]`,
+          hlc: tickHLC(existing.hlc),
+        };
+      }
       const conflictCopy = divergent && withFreshPageIds(divergent, () => true);
+      if (conflictCopy) {
+        await quireStorage.saveNote(conflictCopy);
+        conflictCopies.push(conflictCopy);
+      }
       if (merged !== existing) {
         await quireStorage.saveNote(merged);
         // saveNote only writes non-empty pages: clear ink the newer version erased
@@ -719,10 +763,6 @@ export async function importQuireArchive(
       // Otherwise the local version won and is already stored: writing this snapshot back
       // could overwrite an autosave that landed since it was loaded.
       importedNotes.push(merged);
-      if (conflictCopy) {
-        await quireStorage.saveNote(conflictCopy);
-        conflictCopies.push(conflictCopy);
-      }
     }
   }
 
