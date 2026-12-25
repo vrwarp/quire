@@ -126,21 +126,23 @@ describe('PageSlot dry layer redraw bounds', () => {
     expect(calls.pen).toEqual([]);
   });
 
-  it('repaints only strokes touching an erased, moved or hidden stroke, in z-order', () => {
+  // The renderer diffs against what it last painted on the canvas: a partial list would make it
+  // forget strokes that are still on screen and leave them behind when they are erased later.
+  it('hands the renderer the complete visible list after an erase, move or hide', () => {
     const a = stroke('a', 50, 50);
     const near = stroke('near', 52, 51);
     const far = stroke('far', 400, 600);
     const top = stroke('top', 51, 50);
     update({ strokes: [a, near, far, top] });
     update({ strokes: [near, far, top] });
-    expect(calls.pen).toEqual([['near', 'top']]);
+    expect(calls.pen).toEqual([['near', 'far', 'top']]);
 
     const nearMoved = stroke('near', 400, 100);
     update({ strokes: [nearMoved, far, top] });
-    expect(calls.pen).toEqual([['near', 'top']]);
+    expect(calls.pen).toEqual([['near', 'far', 'top']]);
 
     update({ strokes: [nearMoved, far, top], hiddenStrokeIds: new Set(['far']) });
-    expect(calls.pen).toEqual([]);
+    expect(calls.pen).toEqual([['near', 'top']]);
   });
 
   it('falls back to a full redraw when strokes are reordered or the zoom changes', () => {
@@ -168,9 +170,9 @@ describe('PageSlot dry layer redraw bounds', () => {
       expect(calls.pen).toEqual([]);
     }
     update({ strokes, replaySessionId: 'rec', replayTimeMs: 2016 });
-    expect(calls.pen).toEqual([['s1']]);
+    expect(calls.pen).toEqual([['s1', 's2', 'plain']]);
     update({ strokes, replaySessionId: 'rec', replayTimeMs: 500 });
-    expect(calls.pen).toEqual([['s1']]);
+    expect(calls.pen).toEqual([['s1', 's2', 'plain']]);
   });
 
   it('loads each embedded image blob once across crop edits and revokes its URL when hidden', async () => {
@@ -208,7 +210,7 @@ describe('PageSlot dry layer redraw bounds', () => {
     expect(calls.pen).toEqual([['a']]);
   });
 
-  it('repaints only touching highlighters and keeps the page-wide color blend order', () => {
+  it('hands the renderer every highlighter in page order', () => {
     const hl = (id: string, x: number, y: number, color: string) =>
       stroke(id, x, y, { tool: 'highlighter', color, width: 10 });
     const far = hl('far', 400, 600, 'yellow');
@@ -218,8 +220,7 @@ describe('PageSlot dry layer redraw bounds', () => {
     expect(calls.hl).toEqual([['far', 'pink', 'yellow']]);
     const added = hl('added', 51, 52, 'pink');
     update({ strokes: [far, pink, yellow, added] });
-    expect(calls.hl).toEqual([['yellow', 'pink', 'added']]);
-    // Without `far`, pink composites before yellow everywhere: needs the full redraw
+    expect(calls.hl).toEqual([['far', 'pink', 'yellow', 'added']]);
     update({ strokes: [pink, yellow, added] });
     expect(calls.hl).toEqual([['pink', 'yellow', 'added']]);
   });

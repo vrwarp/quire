@@ -1,4 +1,4 @@
-import { memo } from 'preact/compat';
+import { memo } from './memo';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
 import type {
   BBox,
@@ -24,7 +24,6 @@ import { pdfEngine, type PdfLinkAnnotation } from '../engine/pdfEngine';
 import { quireStorage } from '../engine/storage';
 import { inputTraceRecorder } from '../engine/inputRecorder';
 import { ArbitrationDecision, InputTypeCode } from '../engine/inputRecorderProtocol';
-import { bboxesIntersect } from '../engine/inkMath';
 
 const NO_STROKES: VectorStroke[] = [];
 
@@ -196,42 +195,6 @@ function damagedPixelRect(
   const y1 = Math.min(canvas.height, Math.ceil(maxY * scaleY) + 1);
   if (!(x1 > x0 && y1 > y0)) return null;
   return { x0, y0, x1, y1 };
-}
-
-/**
- * Repaints only the part of a stroke layer covered by `damaged`, passing the strokes that touch it to
- * `paint`. The clip sits on whole device pixels, so the result matches a full redraw exactly.
- */
-function repaintDamage(
-  canvas: HTMLCanvasElement,
-  page: PageDescriptor,
-  scale: number,
-  damaged: VectorStroke[],
-  strokes: VectorStroke[],
-  paint: (touching: VectorStroke[]) => void
-): boolean {
-  if (
-    canvas.width !== Math.max(1, Math.round(page.widthPt * scale)) ||
-    canvas.height !== Math.max(1, Math.round(page.heightPt * scale))
-  ) {
-    return false;
-  }
-  const ctx = canvas.getContext('2d');
-  if (!ctx) return false;
-  const rect = damagedPixelRect(canvas, scale, scale, damaged);
-  if (!rect) return true;
-  const { x0, y0, x1, y1 } = rect;
-
-  const region = { minX: x0 / scale, minY: y0 / scale, maxX: x1 / scale, maxY: y1 / scale };
-  const touching = strokes.filter((s) => bboxesIntersect(strokeInkBounds(s), region));
-  ctx.save();
-  ctx.beginPath();
-  ctx.rect(x0, y0, x1 - x0, y1 - y0);
-  ctx.clip();
-  if (touching.length === 0) ctx.clearRect(x0, y0, x1 - x0, y1 - y0);
-  else paint(touching);
-  ctx.restore();
-  return true;
 }
 
 interface PageSlotProps {
@@ -606,11 +569,7 @@ const PageSlotBody = memo(function PageSlotBody({
         sameStrokeRefs(prevHl.strokes, visibleHlStrokes);
 
       if (!hlUnchanged) {
-        const hlCanvas = hlCanvasRef.current;
-        const paintHl = (hlStrokes: VectorStroke[]) =>
-          renderDryHighlighterLayer(hlCanvas, hlStrokes, page.widthPt, page.heightPt, scale, paperTheme);
-        const colors = highlighterColorOrder(visibleHlStrokes);
-        // An empty layer is a 1x1 canvas, so it always goes through the full path
+        // What changed since the last paint, so the PDF composite below can be limited to that area
         const hlDiff =
           prevHl !== null &&
           prevHl.widthPt === page.widthPt &&
@@ -619,16 +578,21 @@ const PageSlotBody = memo(function PageSlotBody({
           prevHl.paperTheme === paperTheme &&
           prevHl.strokes.length > 0 &&
           visibleHlStrokes.length > 0 &&
-          sameColorOrder(highlighterColorOrder(prevHl.strokes), colors)
+          sameColorOrder(highlighterColorOrder(prevHl.strokes), highlighterColorOrder(visibleHlStrokes))
             ? diffStrokes(prevHl.strokes, visibleHlStrokes)
             : null;
-        const repainted =
-          hlDiff !== null &&
-          (hlDiff.damaged.length === 0 ||
-            repaintDamage(hlCanvas, page, scale, hlDiff.damaged, visibleHlStrokes, (touching) =>
-              paintHl(touching.sort((a, b) => colors.indexOf(a.color) - colors.indexOf(b.color)))
-            ));
-        if (!repainted) paintHl(visibleHlStrokes);
+        // The renderer remembers what each canvas shows and repaints only the difference, so it must
+        // always be given the complete list
+        if (hlDiff?.damaged.length !== 0) {
+          renderDryHighlighterLayer(
+            hlCanvasRef.current,
+            visibleHlStrokes,
+            page.widthPt,
+            page.heightPt,
+            scale,
+            paperTheme
+          );
+        }
         prevHlStateRef.current = {
           strokes: visibleHlStrokes,
           widthPt: page.widthPt,
@@ -641,7 +605,7 @@ const PageSlotBody = memo(function PageSlotBody({
           compositePdfWithHighlighters(
             visibleHlStrokes.length > 0,
             invertPdf,
-            repainted
+            hlDiff
               ? { strokes: hlDiff.damaged, widthPt: page.widthPt, heightPt: page.heightPt }
               : undefined
           );
@@ -658,12 +622,6 @@ const PageSlotBody = memo(function PageSlotBody({
         prevPen.scale === scale &&
         prevPen.paperTheme === paperTheme;
       const penCanvas = penCanvasRef.current;
-      const paintPen = (penStrokes: VectorStroke[]) =>
-        renderDryPenLayer(penCanvas, penStrokes, page.widthPt, page.heightPt, scale, paperTheme, {
-          replaySessionId,
-          replayTimeMs,
-        });
-
       // An empty layer is a 1x1 canvas, so it always goes through the full path
       const diff =
         geometrySame && prevPen && prevPen.strokes.length > 0 && visiblePenStrokes.length > 0
@@ -680,15 +638,22 @@ const PageSlotBody = memo(function PageSlotBody({
       const bothEmpty = geometrySame && prevPen?.strokes.length === 0 && visiblePenStrokes.length === 0;
 
       let upToDate = bothEmpty || diff?.damaged.length === 0;
-      if (!upToDate && diff) {
-        upToDate =
-          diff.appendOnly && !replaySessionId
-            ? diff.damaged.every((s) =>
-                appendDryPenStroke(penCanvas, s, page.widthPt, page.heightPt, scale, paperTheme)
-              )
-            : repaintDamage(penCanvas, page, scale, diff.damaged, visiblePenStrokes, paintPen);
+      if (!upToDate && diff?.appendOnly && !replaySessionId) {
+        upToDate = diff.damaged.every((s) =>
+          appendDryPenStroke(penCanvas, s, page.widthPt, page.heightPt, scale, paperTheme)
+        );
       }
-      if (!upToDate) paintPen(visiblePenStrokes);
+      if (!upToDate) {
+        renderDryPenLayer(
+          penCanvas,
+          visiblePenStrokes,
+          page.widthPt,
+          page.heightPt,
+          scale,
+          paperTheme,
+          { replaySessionId, replayTimeMs }
+        );
+      }
 
       prevPenStateRef.current = {
         strokes: visiblePenStrokes,
