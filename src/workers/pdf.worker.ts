@@ -67,6 +67,10 @@ async function getPdfium(): Promise<WrappedPdfiumModule> {
       mod.PDFiumExt_Init();
       return mod;
     })();
+    // A failed init (e.g. the WASM fetch while offline) must not be cached, so the next request retries
+    pdfiumPromise.catch(() => {
+      pdfiumPromise = null;
+    });
   }
   return pdfiumPromise;
 }
