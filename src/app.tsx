@@ -389,11 +389,17 @@ export function App() {
       return;
     }
     let cancelled = false;
-    void quireStorage.searchNoteIds(q).then((ids) => {
-      if (!cancelled) {
-        setFtsMatchedIds(ids ? new Set(ids) : null);
-      }
-    });
+    void quireStorage
+      .searchNoteIds(q)
+      .catch((err) => {
+        logDiagnostic('warn', 'storage', 'Full-text search failed; matching titles and tags only', err);
+        return null;
+      })
+      .then((ids) => {
+        if (!cancelled) {
+          setFtsMatchedIds(ids ? new Set(ids) : null);
+        }
+      });
     return () => {
       cancelled = true;
     };
