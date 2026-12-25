@@ -15,7 +15,14 @@ export default defineConfig({
       manifest: false,
       injectManifest: {
         globPatterns: ['**/*.{html,js,css,svg,png,webmanifest,wasm}'],
-        globIgnores: ['**/pdfium*.wasm', '**/fonts/**'],
+        // sqlite3-worker1 / opfs-async-proxy are emitted by the sqlite-wasm package but never loaded:
+        // storage.worker uses the SAH-pool VFS, and the proxy VFS needs COOP/COEP headers.
+        globIgnores: [
+          '**/pdfium*.wasm',
+          '**/fonts/**',
+          '**/sqlite3-worker1-*.js',
+          '**/sqlite3-opfs-async-proxy-*.js',
+        ],
         maximumFileSizeToCacheInBytes: 6 * 1024 * 1024,
       },
     }),
