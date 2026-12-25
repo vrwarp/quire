@@ -2,6 +2,8 @@ import {
   PDFArray,
   PDFDocument,
   PDFName,
+  PDFOperator,
+  PDFOperatorNames,
   PDFPage,
   BlendMode,
   ParseSpeeds,
@@ -42,28 +44,61 @@ function hexToRgb(hex: string): { r: number; g: number; b: number } {
   };
 }
 
+// Two decimals for ink paths, four for tiny shapes. Rounding (not toFixed) also drops trailing zeros.
+const n2 = (n: number): string => String(Math.round(n * 100) / 100);
+const n4 = (n: number): string => String(Math.round(n * 10000) / 10000);
+
 /**
- * Converts a polyline into smooth SVG cubic-Bézier (`C`) path commands via Catmull-Rom tangents.
+ * Converts a polyline into smooth cubic-Bezier (`c`) path operators via Catmull-Rom tangents.
  */
-function appendSmoothCubicSvg(d: string[], pts: Array<{ x: number; y: number }>): void {
-  if (pts.length < 2) return;
-  if (pts.length === 2) {
-    d.push(`L ${pts[1].x.toFixed(2)} ${pts[1].y.toFixed(2)}`);
+function appendSmoothCubic(ops: string[], pts: Array<{ x: number; y: number }>): void {
+  const last = pts.length - 1;
+  if (last < 1) return;
+  if (last === 1) {
+    ops.push(`${n2(pts[1].x)} ${n2(pts[1].y)} l`);
     return;
   }
-  for (let i = 0; i < pts.length - 1; i++) {
-    const p0 = pts[Math.max(0, i - 1)];
+  for (let i = 0; i < last; i++) {
+    const p0 = pts[i > 0 ? i - 1 : 0];
     const p1 = pts[i];
     const p2 = pts[i + 1];
-    const p3 = pts[Math.min(pts.length - 1, i + 2)];
+    const p3 = pts[i + 2 < last ? i + 2 : last];
     const c1x = p1.x + (p2.x - p0.x) / 6;
     const c1y = p1.y + (p2.y - p0.y) / 6;
     const c2x = p2.x - (p3.x - p1.x) / 6;
     const c2y = p2.y - (p3.y - p1.y) / 6;
-    d.push(
-      `C ${c1x.toFixed(2)} ${c1y.toFixed(2)} ${c2x.toFixed(2)} ${c2y.toFixed(2)} ${p2.x.toFixed(2)} ${p2.y.toFixed(2)}`
-    );
+    ops.push(`${n2(c1x)} ${n2(c1y)} ${n2(c2x)} ${n2(c2y)} ${n2(p2.x)} ${n2(p2.y)} c`);
   }
+}
+
+const KAPPA = (4 * (Math.SQRT2 - 1)) / 3;
+
+function appendFilledCircle(ops: string[], cx: number, cy: number, radius: number): void {
+  const k = radius * KAPPA;
+  const x0 = n4(cx - radius);
+  const x1 = n4(cx + radius);
+  const y0 = n4(cy - radius);
+  const y1 = n4(cy + radius);
+  const x = n4(cx);
+  const y = n4(cy);
+  ops.push(
+    `${x0} ${y} m`,
+    `${x0} ${n4(cy - k)} ${n4(cx - k)} ${y0} ${x} ${y0} c`,
+    `${n4(cx + k)} ${y0} ${x1} ${n4(cy - k)} ${x1} ${y} c`,
+    `${x1} ${n4(cy + k)} ${n4(cx + k)} ${y1} ${x} ${y1} c`,
+    `${n4(cx - k)} ${y1} ${x0} ${n4(cy + k)} ${x0} ${y} c`,
+    'f'
+  );
+}
+
+/**
+ * Appends ready-made content operators to a page, isolated in q/Q. Going through one string keeps
+ * a dense page from allocating an operator plus six number objects for every ink point.
+ */
+function pushIsolatedOps(page: PDFPage, ops: string[]): void {
+  page.pushOperators(
+    PDFOperator.of(PDFOperatorNames.PopGraphicsState, [`q\n${ops.join('\n')}\n`])
+  );
 }
 
 function drawPaperTemplatePdf(page: PDFPage, desc: PageDescriptor): void {
@@ -449,34 +484,18 @@ export async function buildVectorPdfBytes(input: VectorPdfBuildInput): Promise<U
       if (stroke.tool !== 'pen' || stroke.points.length === 0) continue;
       const resolved = resolveStrokeColor(stroke.color, paperTheme, 'pen');
       const c = hexToRgb(resolved);
-      const fillColor = rgb(c.r, c.g, c.b);
+      // Ink space is y-down, PDF space is y-up.
+      const ops = [`1 0 0 -1 0 ${pageHeight} cm`, `${c.r} ${c.g} ${c.b} rg`];
 
       if (stroke.points.length === 1) {
         const r = Math.max(0.75, stroke.width * 0.45);
-        pdfPage.drawCircle({
-          x: stroke.points[0].x,
-          y: pageHeight - stroke.points[0].y,
-          size: r,
-          color: fillColor,
-        });
+        appendFilledCircle(ops, stroke.points[0].x, stroke.points[0].y, r);
+        pushIsolatedOps(pdfPage, ops);
         continue;
       }
 
       const { left, right } = buildStrokeOutline(stroke.points, stroke.width, false);
       if (left.length === 0) continue;
-
-      const d: string[] = [`M ${left[0].x.toFixed(2)} ${left[0].y.toFixed(2)}`];
-      appendSmoothCubicSvg(d, left);
-      const rightRev = right.slice().reverse();
-      d.push(`L ${rightRev[0].x.toFixed(2)} ${rightRev[0].y.toFixed(2)}`);
-      appendSmoothCubicSvg(d, rightRev);
-      d.push('Z');
-
-      pdfPage.drawSvgPath(d.join(' '), {
-        x: 0,
-        y: pageHeight,
-        color: fillColor,
-      });
 
       const startR = Math.max(
         0.5,
@@ -487,20 +506,19 @@ export async function buildVectorPdfBytes(input: VectorPdfBuildInput): Promise<U
         0.5,
         Math.hypot(left[endIdx].x - right[endIdx].x, left[endIdx].y - right[endIdx].y) * 0.5
       );
+
+      ops.push(`${n2(left[0].x)} ${n2(left[0].y)} m`);
+      appendSmoothCubic(ops, left);
+      right.reverse();
+      ops.push(`${n2(right[0].x)} ${n2(right[0].y)} l`);
+      appendSmoothCubic(ops, right);
+      ops.push('h', 'f');
+
       const firstPt = stroke.points[0];
       const lastPt = stroke.points[stroke.points.length - 1];
-      pdfPage.drawCircle({
-        x: firstPt.x,
-        y: pageHeight - firstPt.y,
-        size: startR,
-        color: fillColor,
-      });
-      pdfPage.drawCircle({
-        x: lastPt.x,
-        y: pageHeight - lastPt.y,
-        size: endR,
-        color: fillColor,
-      });
+      appendFilledCircle(ops, firstPt.x, firstPt.y, startR);
+      appendFilledCircle(ops, lastPt.x, lastPt.y, endR);
+      pushIsolatedOps(pdfPage, ops);
     }
 
     // 4. Typed text boxes (Unicode font + automatic 3x PNG fallback for CJK/emoji)
