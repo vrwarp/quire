@@ -2,7 +2,7 @@ import { h, render } from 'preact';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { NoteEditor } from '../src/components/NoteEditor';
 import { DEFAULT_SETTINGS, createNewNote, quireStorage } from '../src/engine/storage';
-import type { AudioSession, NoteDocument, NoteSummary } from '../src/types';
+import type { AudioSession, NoteDocument } from '../src/types';
 
 /** Stand-in for the one <audio> element the editor owns (jsdom implements no playback). */
 class FakeAudio {
@@ -55,6 +55,11 @@ let updates: NoteDocument[];
 let props: Record<string, unknown>;
 
 const draw = () => render(h(NoteEditor as never, { ...props, note } as never), host);
+/** First render, then past Preact's 100 ms frame timeout so that mount effects have run. */
+const mount = async () => {
+  draw();
+  await tick(130);
+};
 const button = (label: string) =>
   host.querySelector<HTMLButtonElement>(`button[aria-label="${label}"]`)!;
 
@@ -71,7 +76,9 @@ beforeEach(() => {
     }
   );
   vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null);
-  URL.createObjectURL = vi.fn(() => `blob:${Math.random()}`);
+  Element.prototype.scrollTo = () => {};
+  Element.prototype.scrollIntoView = () => {};
+  URL.createObjectURL = vi.fn(() => 'blob:x');
   URL.revokeObjectURL = vi.fn();
   FakeAudio.last = null;
   FakeAudio.nextPlayError = null;
@@ -120,7 +127,7 @@ afterEach(() => {
 describe('audio playback state', () => {
   it('does not report playing when play() is rejected', async () => {
     FakeAudio.nextPlayError = Object.assign(new Error('no gesture'), { name: 'NotAllowedError' });
-    draw();
+    await mount();
     button('Play audio').click();
     await tick();
     expect(button('Play audio')).toBeTruthy();
@@ -129,12 +136,39 @@ describe('audio playback state', () => {
   });
 
   it('follows a pause that the system triggered', async () => {
-    draw();
+    await mount();
     button('Play audio').click();
     await tick();
     expect(button('Pause audio')).toBeTruthy();
     FakeAudio.last!.pause();
     await tick();
     expect(button('Play audio')).toBeTruthy();
+  });
+
+  it('never starts audio that finishes loading after the note was closed', async () => {
+    let finish!: (bytes: Uint8Array) => void;
+    vi.mocked(quireStorage.loadBlob).mockReturnValue(new Promise((r) => (finish = r)));
+    await mount();
+    button('Play audio').click();
+    await tick();
+    render(null, host);
+    finish(new Uint8Array([1]));
+    await tick();
+    expect(FakeAudio.last!.paused).toBe(true);
+    expect(URL.createObjectURL).not.toHaveBeenCalled();
+  });
+
+  it('never plays a recording that was deleted while it was loading', async () => {
+    let finish!: (bytes: Uint8Array) => void;
+    vi.mocked(quireStorage.loadBlob).mockReturnValue(new Promise((r) => (finish = r)));
+    await mount();
+    button('Play audio').click();
+    await tick();
+    button('Delete audio recording').click();
+    await tick();
+    finish(new Uint8Array([1]));
+    await tick();
+    expect(FakeAudio.last!.paused).toBe(true);
+    expect(FakeAudio.last!.src).toBe('');
   });
 });

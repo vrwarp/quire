@@ -2280,6 +2280,19 @@ export function NoteEditor({
   /* ============================================================================
      Audio Recording & Playback Controls (FR-AUD-01..04)
      ============================================================================ */
+  // Bumped whenever an audio load still in flight must not touch the player any more: a newer
+  // load, a recording that was switched, deleted or started, or the editor unmounting.
+  const audioLoadSeqRef = useRef(0);
+  const unmountedRef = useRef(false);
+  // Layout effect: Preact defers useEffect cleanups until after the next paint.
+  useLayoutEffect(() => {
+    unmountedRef.current = false;
+    return () => {
+      unmountedRef.current = true;
+      audioLoadSeqRef.current += 1;
+    };
+  }, []);
+
   const toggleRecording = async () => {
     const startedSessionId = await onToggleRecording(note.id);
     if (startedSessionId) {
@@ -2309,6 +2322,7 @@ export function NoteEditor({
   const handleDeleteAudioSession = async (sessionId: string) => {
     const target = noteRef.current.audioSessions.find((s) => s.id === sessionId);
     if (!target) return;
+    audioLoadSeqRef.current += 1;
     if (audioElRef.current && audioElRef.current.dataset.sessionId === sessionId) {
       audioElRef.current.pause();
       audioElRef.current.src = '';
@@ -2360,8 +2374,11 @@ export function NoteEditor({
       audioElRef.current = created;
     }
     const el = audioElRef.current;
+    const seq = ++audioLoadSeqRef.current;
     if (el.dataset.sessionId !== sessionId) {
+      el.pause();
       const bytes = await quireStorage.loadBlob(session.blobKey);
+      if (seq !== audioLoadSeqRef.current) return null;
       if (!bytes) return null;
       if (audioObjectUrlRef.current) {
         URL.revokeObjectURL(audioObjectUrlRef.current);
