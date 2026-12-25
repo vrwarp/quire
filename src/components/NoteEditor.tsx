@@ -448,14 +448,33 @@ export function NoteEditor({
     const dpr = computeWetDpr(rect.width, rect.height);
     wetDprRef.current = dpr;
 
+    // Main-thread 2D ink. A transferred canvas can never be sized or drawn from this thread again
+    // (both throw), so losing the worker after the transfer needs a fresh canvas in its place.
+    let fallbackCanvas = wetCanvas;
+    let canvasTransferred = false;
+    const startMainThreadInk = (width: number, height: number, inkDpr: number) => {
+      workerRef.current?.terminate();
+      workerRef.current = null;
+      if (canvasTransferred) {
+        fallbackCanvas = document.createElement('canvas');
+        fallbackCanvas.className = wetCanvas.className;
+        wetCanvas.style.display = 'none';
+        wetCanvas.after(fallbackCanvas);
+        wetCanvasRef.current = fallbackCanvas;
+      }
+      fallbackCanvas.width = Math.max(1, Math.round(width * inkDpr));
+      fallbackCanvas.height = Math.max(1, Math.round(height * inkDpr));
+      fallbackWetCtxRef.current = fallbackCanvas.getContext('2d');
+    };
+
     // Transfer wet canvas to Dedicated OffscreenCanvas Worker (120 Hz AsyncSetLayerContents path)
     if (
       typeof OffscreenCanvas !== 'undefined' &&
       typeof wetCanvas.transferControlToOffscreen === 'function'
     ) {
+      let worker: Worker | null = null;
       try {
-        const offscreen = wetCanvas.transferControlToOffscreen();
-        const worker = new Worker(new URL('../workers/ink.worker.ts', import.meta.url), {
+        worker = new Worker(new URL('../workers/ink.worker.ts', import.meta.url), {
           type: 'module',
           name: 'quire-ink-worker',
         });
@@ -477,20 +496,32 @@ export function NoteEditor({
             }
           }
         };
+        // Script failed to load (stale deploy, offline cache miss) or a draw threw and left the
+        // worker's canvas state unbalanced: live ink would stay invisible or misplaced.
+        worker.onerror = (ev) => {
+          console.warn('Ink worker failed; drawing live ink on the main thread:', ev.message);
+          if (worker !== workerRef.current) return;
+          const r = wrapper.getBoundingClientRect();
+          startMainThreadInk(r.width, r.height, wetDprRef.current);
+          setTelemetry((prev) => ({
+            ...prev,
+            offscreenCanvasActive: false,
+            rendererBackend: '2d-main',
+          }));
+        };
+        const offscreen = wetCanvas.transferControlToOffscreen();
+        canvasTransferred = true;
         worker.postMessage(
           { type: 'init', canvas: offscreen, width: rect.width, height: rect.height, dpr },
           [offscreen]
         );
         workerRef.current = worker;
       } catch {
-        wetCanvas.width = Math.max(1, Math.round(rect.width * dpr));
-        wetCanvas.height = Math.max(1, Math.round(rect.height * dpr));
-        fallbackWetCtxRef.current = wetCanvas.getContext('2d');
+        worker?.terminate();
+        startMainThreadInk(rect.width, rect.height, dpr);
       }
     } else {
-      wetCanvas.width = Math.max(1, Math.round(rect.width * dpr));
-      wetCanvas.height = Math.max(1, Math.round(rect.height * dpr));
-      fallbackWetCtxRef.current = wetCanvas.getContext('2d');
+      startMainThreadInk(rect.width, rect.height, dpr);
     }
 
     const resizeObs = new ResizeObserver(() => {
@@ -500,8 +531,8 @@ export function NoteEditor({
       if (workerRef.current) {
         workerRef.current.postMessage({ type: 'resize', width: r.width, height: r.height, dpr: curDpr });
       } else {
-        wetCanvas.width = Math.max(1, Math.round(r.width * curDpr));
-        wetCanvas.height = Math.max(1, Math.round(r.height * curDpr));
+        fallbackCanvas.width = Math.max(1, Math.round(r.width * curDpr));
+        fallbackCanvas.height = Math.max(1, Math.round(r.height * curDpr));
       }
       if (fitWidthModeRef.current) {
         const page = noteRef.current.pages[activePageIndexRef.current] ?? noteRef.current.pages[0];
@@ -1152,6 +1183,7 @@ export function NoteEditor({
       resizeObs.disconnect();
       workerRef.current?.terminate();
       workerRef.current = null;
+      if (fallbackCanvas !== wetCanvas) fallbackCanvas.remove();
       governor.dispose();
     };
   }, []);

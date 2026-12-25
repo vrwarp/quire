@@ -210,3 +210,46 @@ describe('editor suspend / resume', () => {
     expect(track().style.transform).toBe('');
   });
 });
+
+describe('wet ink worker failure', () => {
+  const inkWorker = () => FakeInkWorker.all.find((w) => w.posted.some((m) => m.type === 'init'))!;
+
+  it('moves live ink to a fresh main-thread canvas when the ink worker dies', () => {
+    draw();
+    const worker = inkWorker();
+    const transferred = host.querySelector<HTMLCanvasElement>('.wet-canvas-overlay')!;
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+    act(() => worker.onerror?.(new ErrorEvent('error', { message: 'load failed' })));
+
+    expect(worker.terminated).toBe(true);
+    const canvases = [...host.querySelectorAll<HTMLCanvasElement>('.wet-canvas-overlay')];
+    expect(canvases).toHaveLength(2);
+    expect(canvases[0]).toBe(transferred);
+    expect(transferred.style.display).toBe('none');
+    act(() => render(null, host));
+    expect(host.querySelectorAll('canvas')).toHaveLength(0);
+  });
+
+  it('opens the note when the ink worker cannot be started after the canvas was transferred', () => {
+    // What browsers do: sizing a canvas whose control was transferred throws.
+    let transferred = false;
+    Object.assign(HTMLCanvasElement.prototype, {
+      transferControlToOffscreen: () => {
+        transferred = true;
+        return {};
+      },
+    });
+    vi.spyOn(HTMLCanvasElement.prototype, 'width', 'set').mockImplementation(function (
+      this: HTMLCanvasElement
+    ) {
+      if (transferred && this === host.querySelector('.wet-canvas-overlay')) {
+        throw new DOMException('transferred', 'InvalidStateError');
+      }
+    });
+    vi.spyOn(FakeInkWorker.prototype, 'postMessage').mockImplementation(() => {
+      throw new DOMException('cannot clone', 'DataCloneError');
+    });
+    expect(() => draw()).not.toThrow();
+    expect(host.querySelector('#stage-scroller')).not.toBeNull();
+  });
+});
