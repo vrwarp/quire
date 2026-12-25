@@ -372,4 +372,22 @@ describe('App library stability', () => {
     expect(editor.props!.note.id).toBe(note.id);
     expect([...db.values()].some((n) => n.title === 'slow')).toBe(true);
   });
+
+  it('keeps the Page Manager target page in range after pages are deleted', async () => {
+    const note = makeNote('A', 3);
+    window.history.replaceState(null, '', `#/note/${note.id}`);
+    await mount();
+    editor.props!.onOpenPageManager(2);
+    await settle();
+    for (const label of ['Delete page 3', 'Delete page 2']) {
+      button(label).click();
+      await settle();
+      (root.querySelector('#btn-confirm-action') as HTMLButtonElement).click();
+      await settle();
+    }
+    expect(root.querySelector('#btn-pm-insert-page')!.textContent).toContain('Insert After Page 1');
+    (root.querySelector('#btn-pm-apply-current') as HTMLButtonElement).click();
+    await settle();
+    expect(db.get(note.id)!.pages[0].source).toMatchObject({ template: 'lined', theme: 'cream' });
+  });
 });

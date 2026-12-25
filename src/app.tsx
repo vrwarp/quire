@@ -1619,7 +1619,7 @@ export function App() {
       {activeNote && pageManagerPageIdx !== null && (
         <PageManagerModal
           note={activeNote}
-          activePageIndex={pageManagerPageIdx}
+          activePageIndex={Math.min(pageManagerPageIdx, activeNote.pages.length - 1)}
           onClose={() => setPageManagerPageIdx(null)}
           onJumpToPage={(idx) => setJumpToPageRequest(idx)}
           onInsertPageAfter={handleInsertPageAfter}
@@ -1633,7 +1633,7 @@ export function App() {
       {activeNote && exportPageIdx !== null && (
         <ExportModal
           note={activeNote}
-          activePageIndex={exportPageIdx}
+          activePageIndex={Math.min(exportPageIdx, activeNote.pages.length - 1)}
           onClose={() => setExportPageIdx(null)}
           onToast={showToast}
         />
