@@ -85,6 +85,7 @@ import {
   type PageLayoutOffsets,
 } from '../engine/spatialIndex';
 import { generateAndCacheThumbnail } from '../engine/thumbnails';
+import { logDiagnostic } from '../engine/diagnostics';
 import type { InkWorkerMessage } from '../workers/ink.worker';
 import { FloatingToolbar } from './FloatingToolbar';
 import { PageSlot } from './PageSlot';
@@ -180,7 +181,6 @@ export function NoteEditor({
   const audioElRef = useRef<HTMLAudioElement | null>(null);
   const audioObjectUrlRef = useRef<string | null>(null);
   const spatialIndexMapRef = useRef<Map<string, PageSpatialIndex>>(new Map());
-  const thumbTimerRef = useRef<number>(0);
   const undoStackRef = useRef<UndoCommand[]>([]);
   const redoStackRef = useRef<UndoCommand[]>([]);
 
@@ -1204,10 +1204,20 @@ export function NoteEditor({
     onClearJumpRequest();
   }, [jumpToPageRequest, onClearJumpRequest]);
 
-  // Clean up playback audio ObjectURL & thumbnail debounce timer on unmount
+  // Debounced thumbnail refreshes by page id (editing page 2 must not cancel page 1's)
+  const pendingThumbsRef = useRef(new Map<string, { timer: number; run: () => void }>());
+
+  // Clean up playback audio ObjectURL & flush debounced thumbnail refreshes on unmount
   useEffect(() => {
     return () => {
-      window.clearTimeout(thumbTimerRef.current);
+      // Leaving within the debounce window must not drop the refresh: the library card would
+      // keep showing the page as it was before the last edits.
+      const pending = [...pendingThumbsRef.current.values()];
+      pendingThumbsRef.current.clear();
+      for (const { timer, run } of pending) {
+        window.clearTimeout(timer);
+        run();
+      }
       if (audioElRef.current) {
         audioElRef.current.pause();
         audioElRef.current.src = '';
@@ -1395,14 +1405,20 @@ export function NoteEditor({
         // Schedule debounced OPFS thumbnail refresh for the modified page
         const targetPageDesc = nextPages.find((p) => p.pageId === pageId);
         if (targetPageDesc) {
-          window.clearTimeout(thumbTimerRef.current);
-          thumbTimerRef.current = window.setTimeout(() => {
-            void generateAndCacheThumbnail(
+          const pendingThumbs = pendingThumbsRef.current;
+          window.clearTimeout(pendingThumbs.get(pageId)?.timer);
+          const run = () => {
+            pendingThumbs.delete(pageId);
+            generateAndCacheThumbnail(
               targetPageDesc,
               nextStrokesByPage[pageId] ?? [],
               nextTextBoxesByPage[pageId] ?? []
-            );
-          }, 900);
+            ).catch((err) => {
+              // Only a preview cache, redrawn on the next edit; the ink is saved separately
+              logDiagnostic('warn', 'thumbnails', 'Thumbnail refresh failed', err);
+            });
+          };
+          pendingThumbs.set(pageId, { timer: window.setTimeout(run, 900), run });
         }
       };
       apply(after);
