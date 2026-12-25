@@ -121,6 +121,7 @@ export function App() {
   const audioRecorderRef = useRef<AudioSyncRecorder | null>(null);
   const recordingStartingRef = useRef(false);
   const stoppingRecordingRef = useRef<Promise<void> | null>(null);
+  const stopRecordingRef = useRef<() => Promise<void>>(async () => {});
   const [recordingState, setRecordingState] = useState<RecordingState>('idle');
   const [recordingNoteId, setRecordingNoteId] = useState<string | null>(null);
   const [recordingSessionId, setRecordingSessionId] = useState<string | null>(null);
@@ -244,6 +245,10 @@ export function App() {
       onYieldLock: async () => {
         lockTurn++;
         if (mounted) setPausedByOtherTab(true);
+        // Audio chunks cannot be written while paused: finish the recording while storage is ours
+        await stopRecordingRef.current().catch((err: unknown) => {
+          logDiagnostic('error', 'audio', 'Failed to stop recording before window handoff', err);
+        });
         // The worker rejects writes once paused, and the pause request would overtake un-awaited saves
         await flushPendingSaves();
         saveQueue.suspend();
@@ -608,6 +613,10 @@ export function App() {
     });
     return stoppingRecordingRef.current;
   }, [persistNote, showToast, loadLatestNote]);
+  stopRecordingRef.current = handleStopRecording;
+
+  // Leaving the app shell (e.g. the error boundary took over) must not leave the microphone open
+  useEffect(() => () => void stopRecordingRef.current().catch(() => {}), []);
 
   const activeNotes = useMemo(() => noteSummaries.filter((n) => !n.deletedAt), [noteSummaries]);
 
