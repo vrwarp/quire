@@ -93,6 +93,7 @@ export function streamZipFiles(
       const stream = new ZipDeflate(entry.path, { level: isAlreadyCompressed ? 1 : 6 });
       zip.add(stream);
       stream.push(entry.data, true);
+      entry.data = new Uint8Array(0); // Free each blob once packed instead of holding all of them
     }
 
     zip.end();
@@ -175,10 +176,13 @@ self.onmessage = async (ev: MessageEvent<ExportWorkerRequest>) => {
       const manifest = params.manifest as Record<string, unknown>;
       const blobs = params.blobs as Record<string, Uint8Array>;
       const entries: Array<{ path: string; data: Uint8Array }> = [
-        { path: 'manifest.json', data: strToU8(JSON.stringify(manifest, null, 2)) },
+        // Compact on purpose: indenting every ink point triples the string, which exceeds the
+        // engine's maximum string length (or memory) for large libraries
+        { path: 'manifest.json', data: strToU8(JSON.stringify(manifest)) },
       ];
       for (const [key, data] of Object.entries(blobs)) {
         entries.push({ path: `blobs/${key}`, data });
+        delete blobs[key];
       }
       const archiveBytes = await streamZipFiles(entries, emitProgress);
       self.postMessage({ id, ok: true, result: archiveBytes } satisfies ExportWorkerResponse, [

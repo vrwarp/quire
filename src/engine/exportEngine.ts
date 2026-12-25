@@ -147,6 +147,16 @@ async function collectBlobsForNotes(notes: NoteDocument[]): Promise<Record<strin
   return blobs;
 }
 
+/**
+ * `loadBlob` hands out a fresh buffer per call, so exports transfer it to the worker as is.
+ * Copying first held every PDF and recording in memory twice, enough to crash the tab on iPad.
+ */
+function blobBuffers(blobs: Record<string, Uint8Array>): Transferable[] {
+  return Object.values(blobs)
+    .filter((b) => b.byteLength > 0)
+    .map((b) => b.buffer);
+}
+
 let skippedBackupNotes: string[] = [];
 
 /** Titles of notes the most recent full-library backup had to leave out because they are unreadable. */
@@ -191,23 +201,16 @@ export async function exportNoteToVectorPdf(
   const blobs = await collectBlobsForNotes([note]);
 
   if (typeof Worker !== 'undefined') {
-    const transfer: Transferable[] = [];
-    const clonedBlobs: Record<string, Uint8Array> = {};
-    for (const [k, v] of Object.entries(blobs)) {
-      const copy = new Uint8Array(v);
-      clonedBlobs[k] = copy;
-      if (copy.byteLength > 0) transfer.push(copy.buffer);
-    }
     return await callExportWorker<Uint8Array>(
       'exportVectorPdf',
       {
         note,
-        blobs: clonedBlobs,
+        blobs,
         includeBackground: options.includeBackground,
         pageIndices: options.pageIndices,
         fontUrl: getUnicodeFontUrl(),
       },
-      transfer,
+      blobBuffers(blobs),
       options.onProgress
     );
   }
@@ -362,23 +365,16 @@ export async function exportNoteToQuireBundle(
   };
 
   if (typeof Worker !== 'undefined') {
-    const transfer: Transferable[] = [];
-    const cloned: Record<string, Uint8Array> = {};
-    for (const [k, v] of Object.entries(blobs)) {
-      const copy = new Uint8Array(v);
-      cloned[k] = copy;
-      if (copy.byteLength > 0) transfer.push(copy.buffer);
-    }
     return await callExportWorker<Uint8Array>(
       'packArchive',
-      { manifest, blobs: cloned },
-      transfer,
+      { manifest, blobs },
+      blobBuffers(blobs),
       onProgress
     );
   }
 
   const files: Record<string, Uint8Array> = {
-    'manifest.json': strToU8(JSON.stringify(manifest, null, 2)),
+    'manifest.json': strToU8(JSON.stringify(manifest)),
   };
   for (const [k, v] of Object.entries(blobs)) files[`blobs/${k}`] = v;
   return zipSync(files, { level: 6 });
@@ -408,23 +404,16 @@ export async function exportFullLibraryBackup(
   };
 
   if (typeof Worker !== 'undefined') {
-    const transfer: Transferable[] = [];
-    const cloned: Record<string, Uint8Array> = {};
-    for (const [k, v] of Object.entries(blobs)) {
-      const copy = new Uint8Array(v);
-      cloned[k] = copy;
-      if (copy.byteLength > 0) transfer.push(copy.buffer);
-    }
     return await callExportWorker<Uint8Array>(
       'packArchive',
-      { manifest, blobs: cloned },
-      transfer,
+      { manifest, blobs },
+      blobBuffers(blobs),
       onProgress
     );
   }
 
   const files: Record<string, Uint8Array> = {
-    'manifest.json': strToU8(JSON.stringify(manifest, null, 2)),
+    'manifest.json': strToU8(JSON.stringify(manifest)),
   };
   for (const [k, v] of Object.entries(blobs)) files[`blobs/${k}`] = v;
   return zipSync(files, { level: 6 });
@@ -743,7 +732,7 @@ export async function importQuireBundle(bytes: Uint8Array): Promise<NoteDocument
 }
 
 export function triggerFileDownload(data: Uint8Array | Blob, fileName: string, mimeType: string): void {
-  const blob = data instanceof Blob ? data : new Blob([new Uint8Array(data)], { type: mimeType });
+  const blob = data instanceof Blob ? data : new Blob([data as Uint8Array<ArrayBuffer>], { type: mimeType });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
@@ -764,7 +753,7 @@ export async function shareOrDownloadFile(
   mimeType: string,
   preferShareSheet = false
 ): Promise<'shared' | 'downloaded'> {
-  const blob = data instanceof Blob ? data : new Blob([new Uint8Array(data)], { type: mimeType });
+  const blob = data instanceof Blob ? data : new Blob([data as Uint8Array<ArrayBuffer>], { type: mimeType });
   if (preferShareSheet && typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
     try {
       const file = new File([blob], fileName, { type: mimeType });
