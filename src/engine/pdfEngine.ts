@@ -21,6 +21,7 @@ export interface PdfImportResult {
 
 interface CachedTile {
   bitmap: ImageBitmap;
+  /** performance.now(): with wall time, a clock set back would evict (close) each new tile at once. */
   lastUsed: number;
 }
 
@@ -255,7 +256,7 @@ class PdfEngine {
     const cacheKey = `${blobKey}:${pdfPageNumber}:${quantizedScale}:${rotation}`;
     const existing = this.tileCache.get(cacheKey);
     if (existing) {
-      existing.lastUsed = Date.now();
+      existing.lastUsed = performance.now();
       return existing.bitmap;
     }
 
@@ -271,7 +272,7 @@ class PdfEngine {
         });
         const bitmap = res?.bitmap ?? null;
         if (bitmap) {
-          this.tileCache.set(cacheKey, { bitmap, lastUsed: Date.now() });
+          this.tileCache.set(cacheKey, { bitmap, lastUsed: performance.now() });
           this.evictTilesIfNeeded();
         }
         return bitmap;
