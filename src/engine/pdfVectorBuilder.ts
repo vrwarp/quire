@@ -264,7 +264,7 @@ function canFontEncode(font: PDFFont, text: string): boolean {
  * Transparency Group (`/I true /K true`) composited with Multiply/Screen at constant opacity
  * so overlapping passes never darken in PDF viewers (TDD §7.4).
  */
-async function drawKnockoutHighlighterGroup(
+function drawKnockoutHighlighterGroup(
   outPdf: PDFDocument,
   targetPage: PDFPage,
   colorHex: string,
@@ -273,56 +273,41 @@ async function drawKnockoutHighlighterGroup(
   pageHeight: number,
   opacity: number,
   blendMode: BlendMode
-): Promise<void> {
-  const scratchDoc = await PDFDocument.create();
-  const scratchPage = scratchDoc.addPage([pageWidth, pageHeight]);
+): void {
   const c = hexToRgb(colorHex);
-  const pdfColor = rgb(c.r, c.g, c.b);
+  const color = `${c.r} ${c.g} ${c.b}`;
+  // Built directly as a form XObject: a scratch PDFDocument per color would cost a full
+  // document setup plus a second pass over every operator.
+  const ops = ['q', `1 0 0 -1 0 ${pageHeight} cm`, `${color} rg`, `${color} RG`];
 
   for (const stroke of strokes) {
-    if (stroke.points.length === 0) continue;
-    if (stroke.points.length === 1) {
-      scratchPage.drawCircle({
-        x: stroke.points[0].x,
-        y: pageHeight - stroke.points[0].y,
-        size: stroke.width * 0.5,
-        color: pdfColor,
-      });
+    const pts = stroke.points;
+    if (pts.length === 0) continue;
+    if (pts.length === 1) {
+      appendFilledCircle(ops, pts[0].x, pts[0].y, stroke.width * 0.5);
       continue;
     }
-    const pathParts = [`M ${stroke.points[0].x.toFixed(2)} ${stroke.points[0].y.toFixed(2)}`];
-    for (let i = 1; i < stroke.points.length; i++) {
-      pathParts.push(`L ${stroke.points[i].x.toFixed(2)} ${stroke.points[i].y.toFixed(2)}`);
-    }
-    scratchPage.drawSvgPath(pathParts.join(' '), {
-      x: 0,
-      y: pageHeight,
-      borderColor: pdfColor,
-      borderWidth: stroke.width,
-    });
+    ops.push(`${stroke.width || 1} w`, `${n2(pts[0].x)} ${n2(pts[0].y)} m`);
+    for (let i = 1; i < pts.length; i++) ops.push(`${n2(pts[i].x)} ${n2(pts[i].y)} l`);
+    ops.push('S');
   }
+  ops.push('Q');
 
-  const [embedded] = await outPdf.embedPages([scratchPage]);
-  await embedded.embed();
-  const xObjStream = outPdf.context.lookup(embedded.ref) as { dict?: { set: (k: PDFName, v: unknown) => void } } | undefined;
-  if (xObjStream?.dict) {
-    const groupDict = outPdf.context.obj({
-      Type: PDFName.of('Group'),
-      S: PDFName.of('Transparency'),
-      I: true,
-      K: true,
-    });
-    xObjStream.dict.set(PDFName.of('Group'), groupDict);
-  }
-
-  targetPage.drawPage(embedded, {
-    x: 0,
-    y: 0,
-    width: pageWidth,
-    height: pageHeight,
-    opacity,
-    blendMode,
+  const { context } = outPdf;
+  const form = context.flateStream(ops.join('\n'), {
+    Type: 'XObject',
+    Subtype: 'Form',
+    FormType: 1,
+    BBox: [0, 0, pageWidth, pageHeight],
+    Resources: {},
+    Group: { Type: 'Group', S: 'Transparency', I: true, K: true },
   });
+  const formName = targetPage.node.newXObject('Highlighter', context.register(form));
+  const gsName = targetPage.node.newExtGState(
+    'GS',
+    context.obj({ Type: 'ExtGState', ca: opacity, BM: blendMode })
+  );
+  pushIsolatedOps(targetPage, [`${gsName} gs`, `${formName} Do`]);
 }
 
 /**
@@ -486,7 +471,7 @@ export async function buildVectorPdfBytes(input: VectorPdfBuildInput): Promise<U
       hlByColor.set(stroke.color, group);
     }
     for (const [colorHex, group] of hlByColor.entries()) {
-      await drawKnockoutHighlighterGroup(
+      drawKnockoutHighlighterGroup(
         outPdf,
         pdfPage,
         colorHex,
