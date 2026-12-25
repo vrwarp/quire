@@ -302,40 +302,54 @@ export function App() {
     lockCoordinatorRef.current = coordinator;
 
     void (async () => {
+      const hashNoteId = parseNoteIdFromHash();
+      // Needs no window lock, so don't leave it to run after the claim's wait.
+      void quireStorage.ensurePersistentStorage();
       await coordinator.claimOwnership();
       await quireStorage.init();
-      const [loadedSettings, loadedSummaries, loadedFolders, health] = await Promise.all([
-        quireStorage.loadSettings(),
+      const settingsLoad = quireStorage.loadSettings();
+      // Restore note from URL hash or lastOpenedNoteId, alongside the library load so the full
+      // library is not rendered only to be replaced by the editor.
+      const noteLoad = settingsLoad
+        .then((s) => {
+          const targetId = hashNoteId ?? (s.hasCompletedOnboarding ? s.lastOpenedNoteId : null);
+          return targetId ? quireStorage.loadNote(targetId) : null;
+        })
+        .catch((err) => {
+          logDiagnostic('error', 'storage', 'Failed to restore last opened note', err);
+          return null;
+        });
+      const [loadedSettings, loadedSummaries, loadedFolders, doc] = await Promise.all([
+        settingsLoad,
         quireStorage.loadNoteSummaries(),
         quireStorage.loadAllFolders(),
-        quireStorage.getStorageHealth(),
+        noteLoad,
       ]);
       if (!mounted) return;
       setSettings(loadedSettings);
       setNoteSummaries(loadedSummaries);
       setFolders(loadedFolders);
-      setStorageHealth(health);
-      setHydrated(true);
-
-      // Restore note from URL hash or lastOpenedNoteId
-      const hashNoteId = parseNoteIdFromHash();
-      const targetId = hashNoteId ?? (loadedSettings.hasCompletedOnboarding ? loadedSettings.lastOpenedNoteId : null);
-      if (targetId && loadedSummaries.some((n) => n.id === targetId && !n.deletedAt)) {
-        const doc = await quireStorage.loadNote(targetId);
-        if (mounted && doc && !doc.deletedAt) {
-          setSaveBaseline(doc);
-          setActiveNoteId(doc.id);
-          setActiveNote(doc);
-          setSidebarCollapsed(true);
-        }
+      const isRestorable =
+        doc &&
+        !doc.deletedAt &&
+        loadedSummaries.some((n) => n.id === doc.id && !n.deletedAt) &&
+        parseNoteIdFromHash() === hashNoteId; // else a popstate navigated away meanwhile
+      if (isRestorable) {
+        setSaveBaseline(doc);
+        setActiveNoteId(doc.id);
+        setActiveNote(doc);
+        setSidebarCollapsed(true);
       }
+      setHydrated(true);
+      // Quota estimates can be slow on a large OPFS store; nothing on the first screen needs them.
+      void refreshStorageHealth();
     })();
 
     return () => {
       mounted = false;
       coordinator.dispose();
     };
-  }, [flushPendingSaves, setSaveBaseline]);
+  }, [flushPendingSaves, setSaveBaseline, refreshStorageHealth]);
 
   // History popstate listener (supports iPadOS swipe-back & browser Back/Forward)
   useEffect(() => {
