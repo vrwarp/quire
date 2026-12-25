@@ -1807,6 +1807,8 @@ export function NoteEditor({
         const { offsetX: ox, offsetY: oy, pRect: pr } = getLassoPageOffsets(pageEl);
         const curZoom = zoomRef.current;
         const pt = { x: (we.clientX - pr.left) / curZoom, y: (we.clientY - pr.top) / curZoom };
+        const last = lassoPolygonRef.current[lassoPolygonRef.current.length - 1];
+        if (last && last.x === pt.x && last.y === pt.y) return;
         lassoPolygonRef.current.push(pt);
         sendToWetWorker({
           type: 'lasso-overlay',
@@ -1942,11 +1944,13 @@ export function NoteEditor({
     if (tool === 'lasso') {
       // Hovering (Pencil or mouse) with no drag or marquee in progress: nothing to measure.
       if (!lassoDragRef.current.active && !lassoDrawingRef.current) return;
+      const pageMayHaveMoved = lassoGeomRef.current === null;
       const { offsetX, offsetY, pRect } = getLassoPageOffsets(pageEl);
       const pt = { x: (e.clientX - pRect.left) / zoom, y: (e.clientY - pRect.top) / zoom };
       const paperTheme: PaperTheme = getEffectivePaperTheme(page);
       if (lassoDragRef.current.active) {
         if (lassoDragRef.current.pointerId !== e.pointerId) return;
+        const { dx: sentDx, dy: sentDy, scale: sentScale } = lassoDragRef.current;
         if (lassoDragRef.current.mode === 'resize') {
           const curDist = Math.max(
             8,
@@ -1962,6 +1966,15 @@ export function NoteEditor({
           lassoDragRef.current.dx = pt.x - lassoDragRef.current.startX;
           lassoDragRef.current.dy = pt.y - lassoDragRef.current.startY;
           lassoDragRef.current.scale = 1;
+        }
+        // Pressure/tilt-only moves would re-send and redraw the identical overlay.
+        if (
+          !pageMayHaveMoved &&
+          lassoDragRef.current.dx === sentDx &&
+          lassoDragRef.current.dy === sentDy &&
+          lassoDragRef.current.scale === sentScale
+        ) {
+          return;
         }
         const lifted = getLassoLiftedStrokes(page.pageId);
         sendToWetWorker({
@@ -1987,6 +2000,9 @@ export function NoteEditor({
         lassoPointerIdRef.current === e.pointerId &&
         lassoPolygonRef.current.length > 0
       ) {
+        // A Pencil held still keeps firing pressure/tilt moves: they add nothing to the outline.
+        const last = lassoPolygonRef.current[lassoPolygonRef.current.length - 1];
+        if (last.x === pt.x && last.y === pt.y) return;
         lassoPolygonRef.current.push(pt);
         sendToWetWorker({
           type: 'lasso-overlay',
