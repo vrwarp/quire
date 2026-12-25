@@ -91,6 +91,25 @@ describe('ExportModal', () => {
     await vi.waitFor(() => expect(engine.exportNoteToVectorPdf).toHaveBeenCalledTimes(1));
     expect(engine.exportNoteToVectorPdf.mock.calls[0][1].pageIndices).toEqual([1, 2]);
   });
+
+  it('does not close a sheet opened after the one that started the export', async () => {
+    const job = deferred<Uint8Array>();
+    engine.exportNoteToVectorPdf.mockReturnValue(job.promise);
+    const onClose = vi.fn();
+    const onToast = vi.fn();
+    const modal = () =>
+      h(ExportModal, { note: makeNote(1), activePageIndex: 0, onClose, onToast });
+    mount(modal());
+    await settle();
+    byId('btn-export-vector-pdf').click();
+    await vi.waitFor(() => expect(engine.exportNoteToVectorPdf).toHaveBeenCalledTimes(1));
+    mount(null);
+    mount(modal());
+    job.resolve(new Uint8Array(8));
+    await settle();
+    expect(onToast).toHaveBeenCalledTimes(1);
+    expect(onClose).not.toHaveBeenCalled();
+  });
 });
 
 describe('PasswordModal', () => {

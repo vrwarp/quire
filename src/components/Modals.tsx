@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'preact/hooks';
+import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
 import {
   ArrowDown,
   ArrowUp,
@@ -413,6 +413,9 @@ export function ExportModal({
   const [customRange, setCustomRange] = useState(`1-${note.pages.length}`);
   const [busy, setBusy] = useState(false);
   const [progress, setProgress] = useState<{ pct: number; label: string } | null>(null);
+  // Exports keep running after the sheet closes; a finished one must not close a sheet opened since.
+  const openRef = useRef(true);
+  useLayoutEffect(() => () => void (openRef.current = false), []);
   const canShareFiles =
     typeof navigator !== 'undefined' && typeof navigator.share === 'function';
 
@@ -451,7 +454,7 @@ export function ExportModal({
       });
       await shareOrDownloadFile(bytes, `${safeName}.pdf`, 'application/pdf', preferShare);
       onToast(`Exported crisp Vector PDF (${(bytes.byteLength / 1024).toFixed(1)} KB)`);
-      onClose();
+      if (openRef.current) onClose();
     } catch (err) {
       onToast(`PDF export failed: ${(err as Error).message}`);
     } finally {
@@ -468,7 +471,7 @@ export function ExportModal({
       const blob = await exportPageToPng(note, activePageIndex, includeBg);
       await shareOrDownloadFile(blob, `${safeName}_page_${activePageIndex + 1}.png`, 'image/png', preferShare);
       onToast(`Exported Page ${activePageIndex + 1} as 2x PNG`);
-      onClose();
+      if (openRef.current) onClose();
     } catch (err) {
       onToast(`PNG export failed: ${(err as Error).message}`);
     } finally {
@@ -485,7 +488,7 @@ export function ExportModal({
       const bytes = await exportNoteToQuireBundle(note, (pct, label) => setProgress({ pct, label }));
       await shareOrDownloadFile(bytes, `${safeName}.quire`, 'application/zip', preferShare);
       onToast(`Exported lossless .quire archive (${(bytes.byteLength / 1024).toFixed(1)} KB)`);
-      onClose();
+      if (openRef.current) onClose();
     } catch (err) {
       onToast(`.quire export failed: ${(err as Error).message}`);
     } finally {
