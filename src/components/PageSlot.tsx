@@ -672,8 +672,9 @@ export function PageSlot({
           {images.map((img) => {
             const url = imageUrls[img.id];
             const isSel = selectedImageId === img.id;
-            const cropW = Math.max(0.1, img.crop.w);
-            const cropH = Math.max(0.1, img.crop.h);
+            const crop = img.crop ?? { x: 0, y: 0, w: 1, h: 1 }; // absent in damaged imports
+            const cropW = Math.max(0.1, crop.w);
+            const cropH = Math.max(0.1, crop.h);
             return (
               <div
                 key={img.id}
@@ -697,8 +698,8 @@ export function PageSlot({
                     alt="Inserted media"
                     style={{
                       position: 'absolute',
-                      left: `${-(img.crop.x / cropW) * 100}%`,
-                      top: `${-(img.crop.y / cropH) * 100}%`,
+                      left: `${-(crop.x / cropW) * 100}%`,
+                      top: `${-(crop.y / cropH) * 100}%`,
                       width: `${100 / cropW}%`,
                       height: `${100 / cropH}%`,
                       objectFit: 'cover',
@@ -724,13 +725,13 @@ export function PageSlot({
                         onUpdateImage(page.pageId, {
                           ...img,
                           crop:
-                            img.crop.w < 0.95
+                            crop.w < 0.95
                               ? { x: 0, y: 0, w: 1, h: 1 }
                               : { x: 0.12, y: 0.12, w: 0.76, h: 0.76 },
                         });
                       }}
                     >
-                      {img.crop.w < 0.95 ? 'Uncrop' : 'Crop'}
+                      {crop.w < 0.95 ? 'Uncrop' : 'Crop'}
                     </button>
                     <button
                       type="button"
@@ -837,6 +838,7 @@ export function PageSlot({
           {/* Typed Text Boxes (FR-INK-06) */}
           {textBoxes.map((box) => {
             const isSel = selectedTextBoxId === box.id;
+            const plainText = box.plainText ?? ''; // absent in damaged imports
             const fontMap = {
               sans: 'var(--font-sans)',
               serif: 'var(--font-serif)',
@@ -928,10 +930,10 @@ export function PageSlot({
                   </div>
                 )}
                 <textarea
-                  value={box.plainText}
+                  value={plainText}
                   placeholder="Type notes..."
                   aria-label="Typed text box"
-                  rows={Math.max(2, box.plainText.split('\n').length)}
+                  rows={Math.max(2, plainText.split('\n').length)}
                   style={{
                     fontFamily: fontMap[box.fontFamily],
                     fontSize: `${box.fontSize * zoom}px`,

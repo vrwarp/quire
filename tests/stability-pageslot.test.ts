@@ -1,7 +1,7 @@
 import { h, render } from 'preact';
 import { act } from 'preact/test-utils';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { ImageItem, PageDescriptor, VectorStroke } from '../src/types';
+import type { ImageItem, PageDescriptor, TextBoxItem, VectorStroke } from '../src/types';
 
 const { pdfEngine, quireStorage } = vi.hoisted(() => ({
   pdfEngine: {
@@ -321,5 +321,20 @@ describe('PageSlot embedded images', () => {
     quireStorage.loadBlob.mockReturnValue(new Promise(() => {}));
     await show({ page: templatePage, images });
     for (const img of host.querySelectorAll('img')) expect(revoked.has(img.src)).toBe(false);
+  });
+});
+
+describe('PageSlot with damaged imported content', () => {
+  it('renders text boxes, images and ink that lack optional-looking fields', async () => {
+    const box = { id: 't', pageId: 'pg', x: 0, y: 0, width: 100, height: 40, fontSize: 14 };
+    const image = { id: 'i', pageId: 'pg', blobKey: 'b', x: 0, y: 0, width: 10, height: 10 };
+    await show({
+      page: templatePage,
+      textBoxes: [box as unknown as TextBoxItem],
+      images: [image as unknown as ImageItem],
+      strokes: [{ ...stroke('p1', 'pen'), color: undefined as unknown as string }],
+    });
+    expect(host.querySelector('textarea')?.value).toBe('');
+    expect(host.querySelectorAll('.canvas-image-box')).toHaveLength(1);
   });
 });

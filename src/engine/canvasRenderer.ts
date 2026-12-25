@@ -12,6 +12,8 @@ export function resolveStrokeColor(
   tool: 'pen' | 'highlighter'
 ): string {
   if (tool === 'highlighter') return color;
+  // Imported archives are not validated: ink without a color must not take the renderer down
+  if (typeof color !== 'string') return paperTheme === 'dark' ? '#f2efe9' : '#18181b';
   const normalized = color.toLowerCase();
   if (paperTheme === 'dark') {
     if (normalized === '#18181b' || normalized === '#111827' || normalized === '#000000' || normalized === '#1e2430') {
@@ -61,7 +63,7 @@ export function drawVectorStroke(
     if (pts.length === 1) {
       ctx.fillStyle = resolvedColor;
       ctx.beginPath();
-      ctx.arc(pts[0].x, pts[0].y, stroke.width * 0.5, 0, Math.PI * 2);
+      ctx.arc(pts[0].x, pts[0].y, Math.max(0, stroke.width * 0.5), 0, Math.PI * 2);
       ctx.fill();
       ctx.restore();
       return;
@@ -203,7 +205,7 @@ export function renderDryHighlighterLayer(
       if (stroke.points.length === 0) continue;
       if (stroke.points.length === 1) {
         sctx.beginPath();
-        sctx.arc(stroke.points[0].x, stroke.points[0].y, stroke.width * 0.5, 0, Math.PI * 2);
+        sctx.arc(stroke.points[0].x, stroke.points[0].y, Math.max(0, stroke.width * 0.5), 0, Math.PI * 2);
         sctx.fill();
         continue;
       }
