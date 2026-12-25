@@ -31,7 +31,7 @@ import {
   quireStorage,
   searchNotes,
 } from './engine/storage';
-import { diffDirtyPageIds, mergeDirtyPages } from './engine/notePersistence';
+import { diffDirtyPageIds, differsOnlyInClock, mergeDirtyPages } from './engine/notePersistence';
 import { generateOrderKey } from './engine/inkMath';
 import { pdfEngine } from './engine/pdfEngine';
 import { getPaperTemplateSvgDataUri } from './engine/paperTemplate';
@@ -199,11 +199,28 @@ export function App() {
     saveBaselinesRef.current.delete(noteId);
   }, []);
 
+  // While a note is open, strokes only move its updatedAt/hlc in the hidden library list. Hold
+  // those back until the note closes instead of re-filtering and re-sorting the library per stroke.
+  const deferredClocksRef = useRef<Map<string, Pick<NoteSummary, 'updatedAt' | 'hlc'>>>(new Map());
+
+  const commitDeferredClocks = useCallback(() => {
+    if (deferredClocksRef.current.size === 0) return;
+    const clocks = deferredClocksRef.current;
+    deferredClocksRef.current = new Map();
+    setNoteSummaries((prev) =>
+      prev.map((n) => {
+        const clock = clocks.get(n.id);
+        return clock ? { ...n, ...clock } : n;
+      })
+    );
+  }, []);
+
   const openNoteById = useCallback(
     async (noteId: string | null, pushHistory = true) => {
       flushPendingSaves();
       if (!noteId) {
         saveBaselinesRef.current.clear();
+        commitDeferredClocks();
         setActiveNoteId(null);
         setActiveNote(null);
         setSidebarCollapsed(false);
@@ -220,6 +237,7 @@ export function App() {
 
       const loaded = await quireStorage.loadNote(noteId);
       if (!loaded || loaded.deletedAt) {
+        commitDeferredClocks();
         setActiveNoteId(null);
         setActiveNote(null);
         return;
@@ -240,8 +258,11 @@ export function App() {
         void quireStorage.saveSettings(nextSettings);
       }
     },
-    [flushPendingSaves, setSaveBaseline]
+    [flushPendingSaves, setSaveBaseline, commitDeferredClocks]
   );
+
+  // Covers the paths that switch notes without openNoteById (new note, imports, onboarding).
+  useLayoutEffect(() => commitDeferredClocks, [activeNoteId, commitDeferredClocks]);
 
   // Hydrate SQLite/OPFS StorageSyncWorker + WindowLockCoordinator on cold launch
   useEffect(() => {
@@ -261,6 +282,7 @@ export function App() {
         ]);
         if (!mounted) return;
         setSettings(loadedSettings);
+        deferredClocksRef.current.clear();
         setNoteSummaries(loadedSummaries);
         setFolders(loadedFolders);
         if (activeNoteRef.current) {
@@ -423,11 +445,21 @@ export function App() {
         hlc: tickHLC(updated.hlc),
       };
       const summary = noteToSummary(withHlc);
-      setNoteSummaries((prev) => {
-        const exists = prev.some((n) => n.id === summary.id);
-        return exists ? prev.map((n) => (n.id === summary.id ? summary : n)) : [summary, ...prev];
-      });
-      if (activeNoteRef.current?.id === withHlc.id) {
+      const isActive = activeNoteRef.current?.id === withHlc.id;
+      const listed = isActive && noteSummariesRef.current.find((n) => n.id === summary.id);
+      if (listed && differsOnlyInClock(listed, summary)) {
+        deferredClocksRef.current.set(summary.id, {
+          updatedAt: summary.updatedAt,
+          hlc: summary.hlc,
+        });
+      } else {
+        deferredClocksRef.current.delete(summary.id);
+        setNoteSummaries((prev) => {
+          const exists = prev.some((n) => n.id === summary.id);
+          return exists ? prev.map((n) => (n.id === summary.id ? summary : n)) : [summary, ...prev];
+        });
+      }
+      if (isActive) {
         setActiveNote(withHlc);
       }
 
@@ -462,7 +494,13 @@ export function App() {
   );
 
   const persistSummaryOnly = useCallback((summary: NoteSummary) => {
-    const withHlc: NoteSummary = { ...summary, hlc: tickHLC(summary.hlc) };
+    const clock = deferredClocksRef.current.get(summary.id);
+    deferredClocksRef.current.delete(summary.id);
+    const withHlc: NoteSummary = {
+      ...summary,
+      updatedAt: Math.max(summary.updatedAt, clock?.updatedAt ?? 0),
+      hlc: tickHLC(clock?.hlc ?? summary.hlc),
+    };
     setNoteSummaries((prev) => prev.map((n) => (n.id === withHlc.id ? withHlc : n)));
     if (activeNoteRef.current?.id === withHlc.id) {
       setActiveNote((prev) => (prev ? { ...prev, ...withHlc } : prev));
@@ -680,6 +718,7 @@ export function App() {
             quireStorage.loadNoteSummaries(),
             quireStorage.loadAllFolders(),
           ]);
+          deferredClocksRef.current.clear();
           setNoteSummaries(loadedSummaries);
           setFolders(loadedFolders);
           const first = summary.importedNotes[0];
