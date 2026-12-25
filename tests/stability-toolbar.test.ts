@@ -4,6 +4,7 @@ import { useState } from 'preact/hooks';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { FloatingToolbar } from '../src/components/FloatingToolbar';
 import { normalizeLoadedSettings } from '../src/engine/storage';
+import { sanitizeToolPresets } from '../src/engine/toolPresets';
 import type { AppSettings, ToolKind } from '../src/types';
 
 let host: HTMLDivElement;
@@ -109,5 +110,19 @@ describe('FloatingToolbar gesture stability', () => {
     dragOutAndHold();
     fire(slots()[0], 'pointerup', 20, 300);
     expect(order()).toEqual(before.slice(1));
+  });
+});
+
+describe('corrupted persisted presets', () => {
+  it('always yields unique ids, even when a de-duplicated id collides with a stored one', () => {
+    const entry = { tool: 'pen', color: '#18181b', width: 1.8 };
+    const out = sanitizeToolPresets([
+      { ...entry, id: 'a-3' },
+      { ...entry, id: 'a' },
+      { ...entry, id: 'a' },
+      { ...entry, id: 'a' },
+    ]);
+    expect(out).toHaveLength(4);
+    expect(new Set(out.map((p) => p.id)).size).toBe(4);
   });
 });
