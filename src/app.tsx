@@ -679,6 +679,8 @@ export function App() {
           undefined,
           true
         );
+        // Don't keep a background note's full document in memory after its metadata write.
+        if (activeNoteRef.current?.id !== nid) saveBaselinesRef.current.delete(nid);
       }
     }
     showToast(`Saved audio recording (${formatDuration(durationMs)})`);
