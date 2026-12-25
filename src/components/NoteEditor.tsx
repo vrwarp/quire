@@ -1219,10 +1219,21 @@ export function NoteEditor({
     };
   }, []);
 
+  // Wipes replayed ink off the wet surface, which live strokes and the lasso share
+  const clearReplaySurface = useCallback(() => {
+    // An unconditional clear drops the worker's points of a stroke being drawn right now, and
+    // the rest of that stroke would stay invisible until pen-up. Its next sample repaints anyway.
+    if (activeStrokeRef.current) return;
+    // A selection's strokes are hidden on the page and shown only by the overlay wiped here,
+    // so it has to be dropped with it or the selected ink vanishes.
+    if (lassoBBoxRef.current) clearLasso();
+    else sendToWetWorker({ type: 'clear' });
+  }, [sendToWetWorker]);
+
   // 120 FPS Audio-Synced Progressive Ink Replay Loop (FR-AUD-03)
   useEffect(() => {
     if (!isPlaying || !playbackSessionId) {
-      sendToWetWorker({ type: 'clear' });
+      clearReplaySurface();
       return;
     }
     governorRef.current?.setPinned(true);
@@ -1280,9 +1291,9 @@ export function NoteEditor({
       ch.port1.close();
       ch.port2.close();
       governorRef.current?.setPinned(false);
-      sendToWetWorker({ type: 'clear' });
+      clearReplaySurface();
     };
-  }, [isPlaying, playbackSessionId, activePageIndex, zoom, sendToWetWorker]);
+  }, [isPlaying, playbackSessionId, activePageIndex, zoom, sendToWetWorker, clearReplaySurface]);
 
   // Undo / Redo helpers (50+ steps per session, CUJ 2)
   const pushCommand = useCallback((cmd: UndoCommand) => {
