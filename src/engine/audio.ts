@@ -43,6 +43,7 @@ export class AudioSyncRecorder {
   /** Settles on the recorder's `stop` event, i.e. after its final `dataavailable` was delivered. */
   private recorderStopped: Promise<void> = Promise.resolve();
   private isStopping = false;
+  private stopPromise: Promise<{ durationMs: number; segments: AudioSegment[] }> | null = null;
 
   constructor(options?: {
     onInterruption?: (reason: string) => void;
@@ -235,7 +236,7 @@ export class AudioSyncRecorder {
   }
 
   resume(): void {
-    if (this.state !== 'paused' || !this.mediaRecorder) return;
+    if (this.state !== 'paused' || !this.mediaRecorder || this.isStopping) return;
     const track = this.stream?.getAudioTracks()[0];
     if (this.mediaRecorder.state === 'inactive' || track?.readyState === 'ended') {
       // A stopped recorder cannot be restarted into the same file. Deferred so that the caller's
@@ -251,14 +252,23 @@ export class AudioSyncRecorder {
     void this.acquireWakeLock();
   }
 
-  async stop(): Promise<{ durationMs: number; segments: AudioSegment[] }> {
+  stop(): Promise<{ durationMs: number; segments: AudioSegment[] }> {
+    // A second Stop tap joins the stop in progress instead of finalizing underneath it
+    this.stopPromise ??= this.stopOnce().finally(() => {
+      this.stopPromise = null;
+    });
+    return this.stopPromise;
+  }
+
+  private async stopOnce(): Promise<{ durationMs: number; segments: AudioSegment[] }> {
     if (!this.mediaRecorder) {
       return { durationMs: Math.round(this.accumulatedMs), segments: [...this.segments] };
     }
     if (this.state === 'recording') {
-      const segStart = Math.round(this.accumulatedMs);
-      this.accumulatedMs += performance.now() - this.segmentStartPerf;
-      this.segments.push({ startMs: segStart, endMs: Math.round(this.accumulatedMs) });
+      this.closeActiveSegment();
+      // Freeze the clock now: the final chunk's checkpoint, or the app being hidden while we wait
+      // for storage, would otherwise count this segment a second time.
+      this.state = 'paused';
     }
 
     const recorder = this.mediaRecorder;

@@ -120,3 +120,21 @@ describe('AudioSyncRecorder capture loss', () => {
     expect(written).toEqual(['4', 'finalize']);
   });
 });
+
+describe('AudioSyncRecorder stop()', () => {
+  it('joins concurrent stops and does not double count the last segment', async () => {
+    const onCheckpoint = vi.fn();
+    const rec = new AudioSyncRecorder({ onCheckpoint });
+    await rec.start(0, 'n1');
+    await wait(20);
+    const first = rec.stop();
+    const second = rec.stop();
+    rec.pause(); // visibilitychange -> hidden while stopping
+    const [a, b] = await Promise.all([first, second]);
+    expect(a).toEqual(b);
+    expect(a.segments).toHaveLength(1);
+    expect(written).toEqual(['4', 'finalize']);
+    expect(onCheckpoint).toHaveBeenCalledTimes(1);
+    expect(onCheckpoint.mock.calls[0][1]).toHaveLength(1);
+  });
+});
