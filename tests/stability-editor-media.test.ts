@@ -313,3 +313,21 @@ describe('repeated taps on the recording controls', () => {
     expect(onToggleRecording).toHaveBeenCalledTimes(2);
   });
 });
+
+describe('dim curtain', () => {
+  it('says so when the recording was interrupted behind it', async () => {
+    props = { ...props, recordingState: 'recording', recordingNoteId: note.id };
+    await mount();
+    button('Dim screen while recording').click();
+    await tick();
+    const curtain = () => host.querySelector('.oled-dim-curtain');
+    expect(curtain()!.textContent).toContain('Recording audio safely');
+    props = { ...props, recordingState: 'paused' };
+    draw();
+    expect(curtain()!.textContent).not.toContain('safely');
+    expect(curtain()!.textContent).toContain('PAUSED');
+    props = { ...props, recordingState: 'idle', recordingNoteId: null };
+    draw();
+    expect(curtain()).toBeNull();
+  });
+});

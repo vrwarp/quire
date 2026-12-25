@@ -3192,19 +3192,22 @@ export function NoteEditor({
       )}
 
       {/* OLED Battery-Saver Dim Curtain while Wake Lock Recording is Active */}
-      {dimCurtain && (
+      {dimCurtain && isRecordingThisNote && (
         <div
           class="oled-dim-curtain"
           onPointerDown={() => setDimCurtain(false)}
           role="button"
           tabIndex={0}
         >
-          <span class="rec-dot" />
+          {recordingState === 'recording' && <span class="rec-dot" />}
           <div style={{ fontFamily: 'var(--font-mono)', fontSize: '26px' }}>
             {formatDuration(recordingElapsedMs)}
           </div>
           <div style={{ fontSize: '13px', opacity: 0.72 }}>
-            Recording audio safely (10s OPFS flush). Tap or touch Pencil anywhere to wake.
+            {/* The curtain covers the toast that announces an interruption */}
+            {recordingState === 'recording'
+              ? 'Recording audio safely (10s OPFS flush). Tap or touch Pencil anywhere to wake.'
+              : 'Recording is PAUSED. Tap anywhere to wake, then tap Resume.'}
           </div>
         </div>
       )}
