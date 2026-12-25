@@ -678,6 +678,15 @@ async function handleRpc(method: string, params: Record<string, unknown> = {}): 
       const note = params.note as NoteDocument;
       const dirtyPageIds = params.dirtyPageIds as string[] | undefined;
       await handleRpc('saveNoteMetadata', { summary: note });
+      // Pages with stored content (page_index only keeps rows of non-empty pages). A full save must
+      // also write those that are empty now, or erased ink comes back on the next load.
+      const storedPageIds = new Set(
+        (
+          db.selectObjects('SELECT page_id FROM page_index WHERE note_id = ?', [note.id]) as Array<{
+            page_id: string;
+          }>
+        ).map((r) => r.page_id)
+      );
       const targetPages =
         dirtyPageIds && dirtyPageIds.length > 0
           ? note.pages.filter((p) => dirtyPageIds.includes(p.pageId))
@@ -685,7 +694,8 @@ async function handleRpc(method: string, params: Record<string, unknown> = {}): 
               (p) =>
                 (note.strokesByPage[p.pageId]?.length ?? 0) > 0 ||
                 (note.textBoxesByPage[p.pageId]?.length ?? 0) > 0 ||
-                (note.imagesByPage[p.pageId]?.length ?? 0) > 0
+                (note.imagesByPage[p.pageId]?.length ?? 0) > 0 ||
+                (note.strokesByPage[p.pageId] !== undefined && storedPageIds.has(p.pageId))
             );
       for (const p of targetPages) {
         await savePagePayload(

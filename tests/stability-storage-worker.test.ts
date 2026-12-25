@@ -274,3 +274,12 @@ describe('storage worker: OPFS lock handoff', () => {
     expect(await strokeIds('n1', 'p1')).toEqual(['a']);
   });
 });
+
+describe('storage worker: saveNote', () => {
+  it('persists a page that became empty in a full save', async () => {
+    await rpc('saveNote', { note: note('n1', [page('p1', 'a'), page('p2', 'b')]) });
+    await rpc('saveNote', { note: note('n1', [page('p1'), page('p2', 'b')]) });
+    expect(await strokeIds('n1', 'p1')).toEqual([]);
+    expect(await strokeIds('n1', 'p2')).toEqual(['b']);
+  });
+});
