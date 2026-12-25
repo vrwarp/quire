@@ -92,6 +92,21 @@ describe('ExportModal', () => {
     expect(engine.exportNoteToVectorPdf.mock.calls[0][1].pageIndices).toEqual([1, 2]);
   });
 
+  it('reads a range written with an en dash as a range, not as its first page', async () => {
+    mount(
+      h(ExportModal, { note: makeNote(5), activePageIndex: 0, onClose: noop, onToast: noop })
+    );
+    button('Custom').click();
+    await settle();
+    const input = root.querySelector<HTMLInputElement>('input[type="text"]')!;
+    input.value = '2\u20134';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    await settle();
+    byId('btn-export-vector-pdf').click();
+    await vi.waitFor(() => expect(engine.exportNoteToVectorPdf).toHaveBeenCalledTimes(1));
+    expect(engine.exportNoteToVectorPdf.mock.calls[0][1].pageIndices).toEqual([1, 2, 3]);
+  });
+
   it('does not close a sheet opened after the one that started the export', async () => {
     const job = deferred<Uint8Array>();
     engine.exportNoteToVectorPdf.mockReturnValue(job.promise);

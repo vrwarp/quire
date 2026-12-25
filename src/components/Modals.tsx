@@ -436,7 +436,8 @@ export function ExportModal({
     if (rangeMode === 'all') return note.pages.map((_, i) => i);
     if (rangeMode === 'current') return [activePageIndex];
     const indices = new Set<number>();
-    for (const part of customRange.split(',')) {
+    // Smart punctuation and pasted text use en/em dashes: "1–10" must not export page 1 alone.
+    for (const part of customRange.replace(/[\u2010-\u2015\u2212]/g, '-').split(',')) {
       const trimmed = part.trim();
       if (trimmed.includes('-')) {
         const [a, b] = trimmed.split('-').map((n) => parseInt(n.trim(), 10));
