@@ -1080,7 +1080,14 @@ export function SettingsModal({
                   disabled={busy}
                   onChange={(e) => {
                     const file = (e.target as HTMLInputElement).files?.[0];
-                    if (file && !restoreJob) handleRestore(file);
+                    if (file && !restoreJob) {
+                      // The picker also offers .zip, but importing goes by the file name.
+                      handleRestore(
+                        /\.(quire|pdf)$/i.test(file.name)
+                          ? file
+                          : new File([file], `${file.name}.quire`, { type: file.type })
+                      );
+                    }
                     (e.target as HTMLInputElement).value = '';
                   }}
                 />

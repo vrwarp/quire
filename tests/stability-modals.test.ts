@@ -180,6 +180,19 @@ describe('SettingsModal restore', () => {
     await settle();
   });
 
+  it('hands a backup saved as .zip to the archive importer, not the PDF importer', async () => {
+    const onImport = vi.fn(async (_file: File) => {});
+    mount(settingsModal(onImport));
+    pick('Quire_Library_Backup.zip');
+    await settle();
+    pick('Quire_Library_Backup.quire');
+    await settle();
+    expect(onImport.mock.calls.map(([f]) => f.name)).toEqual([
+      'Quire_Library_Backup.zip.quire',
+      'Quire_Library_Backup.quire',
+    ]);
+  });
+
   it('reports a backup file that cannot be read and allows a retry', async () => {
     const onImport = vi
       .fn<(file: File) => Promise<void>>()
