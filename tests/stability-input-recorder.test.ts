@@ -135,4 +135,55 @@ describe('input recorder worker', () => {
     expect(stats.retainedRecords * RECORD_BYTES).toBe(size);
     expect(stats.droppedRecords + stats.retainedRecords).toBe(MAX_RETAINED_RECORDS + 10);
   });
+
+  it('keeps the saved trace exportable and clearable after the disk fills up', async () => {
+    const handle = new FakeHandle();
+    const w = await startWorker(async () => handle);
+    await w.send({ type: 'chunk', buffer: makeRecords(100), count: 100 });
+    await w.send({ type: 'persist' });
+    handle.quotaBytes = handle.getSize();
+    await w.send({ type: 'chunk', buffer: makeRecords(5, 100), count: 5 });
+    await w.send({ type: 'persist' });
+
+    // Half of the space goes back to the origin, the newest records survive, and stats agree
+    expect(handle.getSize()).toBe(50 * RECORD_BYTES);
+    const ids = await w.exportIds();
+    expect(ids).toEqual(Array.from({ length: 55 }, (_, i) => 50 + i));
+    expect((await w.stats()).retainedRecords).toBe(55);
+
+    await w.send({ type: 'clear' });
+    expect(handle.getSize()).toBe(0);
+    handle.quotaBytes = Infinity;
+    await w.send({ type: 'chunk', buffer: makeRecords(3), count: 3 });
+    await w.send({ type: 'persist' });
+    expect(handle.getSize()).toBe(3 * RECORD_BYTES);
+  });
+
+  it('reopens the trace file when the handle is lost while suspended', async () => {
+    const first = new FakeHandle();
+    let current = first;
+    const w = await startWorker(async () => {
+      if (first.broken) current = new FakeHandle(first.bytes);
+      return current;
+    });
+    await w.send({ type: 'chunk', buffer: makeRecords(4), count: 4 });
+    await w.send({ type: 'persist' });
+    first.broken = true;
+    await w.send({ type: 'chunk', buffer: makeRecords(2, 4), count: 2 });
+    await w.send({ type: 'persist' });
+    expect(await w.exportIds()).toEqual([0, 1, 2, 3, 4, 5]);
+    const stats = await w.stats();
+    expect(stats.backend).toBe('opfs');
+    expect(stats.totalRecorded).toBe(6);
+    expect(current.getSize()).toBe(6 * RECORD_BYTES);
+  });
+
+  it('exports the saved trace when the handle died since the last write', async () => {
+    const first = new FakeHandle();
+    const w = await startWorker(async () => (first.broken ? new FakeHandle(first.bytes) : first));
+    await w.send({ type: 'chunk', buffer: makeRecords(4), count: 4 });
+    await w.send({ type: 'persist' });
+    first.broken = true;
+    expect(await w.exportIds()).toEqual([0, 1, 2, 3]);
+  });
 });
