@@ -252,3 +252,25 @@ describe('storage worker: page WAL and snapshots', () => {
     expect(await strokeIds('n1', 'p1')).toEqual(['a']);
   });
 });
+
+describe('storage worker: OPFS lock handoff', () => {
+  it('waits for a tab that is still releasing its handles instead of failing init', async () => {
+    await bootWorker();
+    pool.installFailures = [named('NoModificationAllowedError'), named('InvalidStateError')];
+    await expect(rpc('init')).resolves.toEqual({ backend: 'sqlite-opfs' });
+  });
+
+  it('fails init right away when OPFS is unavailable', async () => {
+    await bootWorker();
+    pool.installFailures = [named('SecurityError')];
+    await expect(rpc('init')).rejects.toThrow('SecurityError');
+  });
+
+  it('retries the resume while the other tab still holds the lock', async () => {
+    await rpc('saveNote', { note: note('n1', [page('p1', 'a')]) });
+    await rpc('pause');
+    pool.resumeFailures = [named('NoModificationAllowedError')];
+    await rpc('resume');
+    expect(await strokeIds('n1', 'p1')).toEqual(['a']);
+  });
+});

@@ -245,7 +245,37 @@ function initSchema(): void {
 function openCatalogDb(): void {
   if (db) return;
   db = new sahPool.OpfsSAHPoolDb('/catalog.sqlite');
-  initSchema();
+  try {
+    initSchema();
+  } catch (err) {
+    // Never keep a half-initialized connection: it would also block pauseVfs()
+    const broken = db;
+    db = null;
+    broken.close();
+    throw err;
+  }
+}
+
+const LOCK_RETRY_MS = 150;
+const LOCK_RETRY_TIMEOUT_MS = 6000;
+
+/**
+ * Another tab may still be flushing before it yields, and WebKit releases the handles of a reloaded
+ * page only once its old worker is gone. Failing right away would strand this tab on an empty
+ * IndexedDB fallback library, so wait for the lock (every other error fails immediately).
+ */
+async function retryWhileLocked<T>(acquire: () => Promise<T>): Promise<T> {
+  const deadline = Date.now() + LOCK_RETRY_TIMEOUT_MS;
+  for (;;) {
+    try {
+      return await acquire();
+    } catch (err) {
+      const name = (err as { name?: string } | null)?.name;
+      const locked = name === 'NoModificationAllowedError' || name === 'InvalidStateError';
+      if (!locked || Date.now() >= deadline) throw err;
+      await new Promise((resolve) => setTimeout(resolve, LOCK_RETRY_MS));
+    }
+  }
 }
 
 function closeAllStreamingHandles(): void {
@@ -430,12 +460,14 @@ async function handleRpc(method: string, params: Record<string, unknown> = {}): 
       const sqlite3 = await initFn({
         locateFile: (file: string) => (file.endsWith('.wasm') ? sqliteWasmUrl : file),
       });
-      sahPool = await sqlite3.installOpfsSAHPoolVfs({
+      const poolOptions = {
         name: 'quire-sahpool',
         directory: '/quire-sqlite-v2',
         initialCapacity: 8,
         preserveOnInitFailure: true,
-      });
+        forceReinitIfPreviouslyFailed: true, // otherwise a retry only gets the cached rejection
+      };
+      sahPool = await retryWhileLocked(() => sqlite3.installOpfsSAHPoolVfs(poolOptions));
     }
     openCatalogDb();
     paused = false;
@@ -458,8 +490,9 @@ async function handleRpc(method: string, params: Record<string, unknown> = {}): 
   }
 
   if (method === 'resume') {
-    if (paused && sahPool) {
-      await sahPool.unpauseVfs();
+    // `!db` also covers a pause that failed half-way after closing the database
+    if ((paused || !db) && sahPool) {
+      await retryWhileLocked(() => sahPool.unpauseVfs());
       openCatalogDb();
       paused = false;
     }
