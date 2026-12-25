@@ -509,7 +509,13 @@ export function App() {
     stoppingRecordingRef.current ??= (async () => {
       const sid = rec.activeSessionId;
       const nid = rec.activeNoteId;
-      const { durationMs, segments } = await rec.stop();
+      const elapsedMs = rec.getElapsedMs();
+      let failure: Error | null = null;
+      const { durationMs, segments } = await rec.stop().catch((err: Error) => {
+        failure = err;
+        logDiagnostic('error', 'audio', 'Failed to finish audio recording', err);
+        return { durationMs: elapsedMs, segments: null };
+      });
       audioRecorderRef.current = null;
       setRecordingState('idle');
       setRecordingNoteId(null);
@@ -525,7 +531,7 @@ export function App() {
               ...target,
               updatedAt: Date.now(),
               audioSessions: target.audioSessions.map((s) =>
-                s.id === sid ? { ...s, durationMs, segments } : s
+                s.id === sid ? { ...s, durationMs, segments: segments ?? s.segments } : s
               ),
             },
             undefined,
@@ -533,7 +539,11 @@ export function App() {
           );
         }
       }
-      showToast(`Saved audio recording (${formatDuration(durationMs)})`);
+      showToast(
+        failure
+          ? `Recording stopped, but its last seconds may be missing: ${(failure as Error).message}`
+          : `Saved audio recording (${formatDuration(durationMs)})`
+      );
     })().finally(() => {
       stoppingRecordingRef.current = null;
     });
