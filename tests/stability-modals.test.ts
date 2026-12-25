@@ -208,6 +208,18 @@ describe('SettingsModal restore', () => {
     await settle();
   });
 
+  it('re-enables a reopened sheet even if the restore settles as it opens', async () => {
+    const job = deferred<void>();
+    mount(settingsModal(() => job.promise));
+    pick();
+    await settle();
+    mount(null);
+    mount(settingsModal(() => job.promise));
+    job.resolve();
+    await new Promise((r) => setTimeout(r, 60));
+    expect(byId<HTMLInputElement>('input-import-backup').disabled).toBe(false);
+  });
+
   it('hands a backup saved as .zip to the archive importer, not the PDF importer', async () => {
     const onImport = vi.fn(async (_file: File) => {});
     mount(settingsModal(onImport));

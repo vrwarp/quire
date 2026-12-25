@@ -727,7 +727,8 @@ export function SettingsModal({
     };
   }, [settings.recordInputTrace]);
 
-  useEffect(() => {
+  // Layout effect: a passive one runs after paint, and a job that settles before then would be missed.
+  useLayoutEffect(() => {
     void restoreJob?.finally(() => setBusy(false));
   }, []);
 
