@@ -222,6 +222,7 @@ function computeReplayDirtyRect(
   let maxX = -Infinity;
   let maxY = -Infinity;
   let maxWidth = 0;
+  let maxSeg = 0;
   for (const { stroke } of msg.activeStrokes) {
     if (stroke.width > maxWidth) maxWidth = stroke.width;
     for (let i = 0; i < stroke.points.length; i++) {
@@ -230,9 +231,15 @@ function computeReplayDirtyRect(
       if (p.y < minY) minY = p.y;
       if (p.x > maxX) maxX = p.x;
       if (p.y > maxY) maxY = p.y;
+      if (i > 0) {
+        const q = stroke.points[i - 1];
+        const len = Math.hypot(p.x - q.x, p.y - q.y);
+        if (len > maxSeg) maxSeg = len;
+      }
     }
   }
-  const pad = Math.ceil((maxWidth * msg.zoom + 24) * dpr);
+  // The spline can bulge past its samples by a fraction of the segment (long snapped edges)
+  const pad = Math.ceil(((maxWidth + maxSeg / 4) * msg.zoom + 24) * dpr);
   const x0 = Math.max(0, Math.floor((msg.offsetX + minX * msg.zoom) * dpr) - pad);
   const y0 = Math.max(0, Math.floor((msg.offsetY + minY * msg.zoom) * dpr) - pad);
   const x1 = Math.min(canvas.width, Math.ceil((msg.offsetX + maxX * msg.zoom) * dpr) + pad);

@@ -121,6 +121,35 @@ describe('ink worker replay frames', () => {
   });
 });
 
+describe('ink worker replay clear bounds', () => {
+  it('covers the spline where it bulges past the samples of long straight edges', () => {
+    // Flat-topped hexagon, as a snapped shape: the curve overshoots the top and bottom edges
+    const points = Array.from({ length: 8 }, (_, i) =>
+      pt(300 + 200 * Math.cos((i * Math.PI) / 3), 220 + 200 * Math.sin((i * Math.PI) / 3), i)
+    );
+    const stroke = { tool: 'pen', color: '#18181b', width: 2, points } as unknown as VectorStroke;
+    const zoom = 2;
+    const frame: InkWorkerMessage = {
+      type: 'replay-frame',
+      offsetX: 0,
+      offsetY: 0,
+      zoom,
+      paperTheme: 'cream',
+      activeStrokes: [{ stroke, elapsedDtMs: 100 }],
+    };
+    send({ type: 'resize', width: 2000, height: 2000, dpr: 1 });
+    send(frame);
+    const drawn = surface.ops.filter(([op]) => op === 'lineTo' || op === 'moveTo');
+    const ys = drawn.map((op) => (op[2] as number) * zoom);
+    surface.ops.length = 0;
+    send({ ...frame, activeStrokes: [] } as InkWorkerMessage);
+    const [, , y, , h] = surface.ops[0] as [string, number, number, number, number];
+    // 12 px is how far the 8 px glow reaches
+    expect(y).toBeLessThanOrEqual(Math.max(0, Math.min(...ys) - 12));
+    expect(y + h).toBeGreaterThanOrEqual(Math.max(...ys) + 12);
+  });
+});
+
 describe('ProMotion governor hold', () => {
   it('keeps one pending timer across a burst of wakes and still parks holdMs after the last', () => {
     vi.useFakeTimers();
