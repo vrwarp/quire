@@ -348,17 +348,56 @@ function clipToRect(ctx: CanvasRenderingContext2D, r: PxRect): void {
   ctx.clip();
 }
 
+const SCRATCH_IDLE_RELEASE_MS = 8000;
 let sharedHighlighterScratch: HTMLCanvasElement | null = null;
+let scratchReleaseTimer: ReturnType<typeof setTimeout> | undefined;
 
+/** Shared scratch of at least pxW x pxH; callers must clear the area they use. */
 function getHighlighterScratch(pxW: number, pxH: number): HTMLCanvasElement {
   if (!sharedHighlighterScratch) {
     sharedHighlighterScratch = document.createElement('canvas');
   }
-  if (sharedHighlighterScratch.width !== pxW || sharedHighlighterScratch.height !== pxH) {
-    sharedHighlighterScratch.width = pxW;
-    sharedHighlighterScratch.height = pxH;
+  const scratch = sharedHighlighterScratch;
+  if (scratch.width < pxW || scratch.height < pxH) {
+    scratch.width = pxW;
+    scratch.height = pxH;
   }
-  return sharedHighlighterScratch;
+  // A full-page backing store is ~18 MB: do not hold it against iPad's canvas memory limit when idle
+  clearTimeout(scratchReleaseTimer);
+  scratchReleaseTimer = setTimeout(() => {
+    scratch.width = 1;
+    scratch.height = 1;
+  }, SCRATCH_IDLE_RELEASE_MS);
+  return scratch;
+}
+
+function highlighterBounds(stroke: VectorStroke): PxBounds {
+  const r = stroke.width * 0.5;
+  const out = { minX: Infinity, minY: Infinity, maxX: -Infinity, maxY: -Infinity };
+  for (const p of stroke.points) {
+    if (p.x - r < out.minX) out.minX = p.x - r;
+    if (p.y - r < out.minY) out.minY = p.y - r;
+    if (p.x + r > out.maxX) out.maxX = p.x + r;
+    if (p.y + r > out.maxY) out.maxY = p.y + r;
+  }
+  return out;
+}
+
+function groupByColor(strokes: VectorStroke[]): Map<string, VectorStroke[]> {
+  const byColor = new Map<string, VectorStroke[]>();
+  for (const s of strokes) {
+    const list = byColor.get(s.color);
+    if (list) list.push(s);
+    else byColor.set(s.color, [s]);
+  }
+  return byColor;
+}
+
+/** Colour groups composite in first-use order, so a partial repaint is only valid if that order holds. */
+function sameColorOrder(prev: Map<string, unknown>, next: Map<string, unknown>): boolean {
+  const a = [...prev.keys()].filter((c) => next.has(c));
+  const b = [...next.keys()].filter((c) => prev.has(c));
+  return a.every((c, i) => c === b[i]);
 }
 
 /**
@@ -378,6 +417,8 @@ export function renderDryHighlighterLayer(
   const highlighters = strokes.filter(
     (s) => s.tool === 'highlighter' && (!hiddenIds || hiddenIds.size === 0 || !hiddenIds.has(s.id))
   );
+  const prev = dryLayerStates.get(canvas);
+  dryLayerStates.delete(canvas);
   if (highlighters.length === 0) {
     if (canvas.width !== 1 || canvas.height !== 1) {
       canvas.width = 1;
@@ -388,49 +429,70 @@ export function renderDryHighlighterLayer(
     return;
   }
 
+  // Group by color so repeated passes of the same highlighter color stay single-layer flat alpha
+  const byColor = groupByColor(highlighters);
+  const next: DryLayerState = { strokes: highlighters, alphas: null, scale, paperTheme };
   const pxW = Math.max(1, Math.round(widthPt * scale));
   const pxH = Math.max(1, Math.round(heightPt * scale));
+  let region: PxRect | null = { x: 0, y: 0, w: pxW, h: pxH };
   if (canvas.width !== pxW || canvas.height !== pxH) {
     canvas.width = pxW;
     canvas.height = pxH;
+  } else if (
+    prev &&
+    prev.scale === scale &&
+    prev.paperTheme === paperTheme &&
+    sameColorOrder(groupByColor(prev.strokes), byColor)
+  ) {
+    const changed = changedStrokes(prev, next);
+    if (changed) region = toPxRect(unionBounds(changed, highlighterBounds), scale, pxW, pxH);
   }
   const ctx = canvas.getContext('2d');
   if (!ctx) return;
-  ctx.clearRect(0, 0, pxW, pxH);
-
-  // Group by color so repeated passes of the same highlighter color stay single-layer flat alpha
-  const byColor = new Map<string, VectorStroke[]>();
-  for (const s of highlighters) {
-    const list = byColor.get(s.color) ?? [];
-    list.push(s);
-    byColor.set(s.color, list);
+  if (!region) {
+    dryLayerStates.set(canvas, next);
+    return;
   }
+  ctx.clearRect(region.x, region.y, region.w, region.h);
 
   const scratch = getHighlighterScratch(pxW, pxH);
   const sctx = scratch.getContext('2d');
   if (!sctx) return;
+  dryLayerStates.set(canvas, next);
 
   for (const [color, group] of byColor.entries()) {
-    sctx.clearRect(0, 0, pxW, pxH);
+    // Clear and composite only the part of the page this colour covers inside the repainted region
+    const cover = toPxRect(unionBounds(group, highlighterBounds), scale, pxW, pxH);
+    if (!cover || !rectsOverlap(cover, region)) continue;
+    const x = Math.max(cover.x, region.x);
+    const y = Math.max(cover.y, region.y);
+    const w = Math.min(cover.x + cover.w, region.x + region.w) - x;
+    const h = Math.min(cover.y + cover.h, region.y + region.h) - y;
+    const area: PxRect = { x, y, w, h };
+
+    sctx.clearRect(x, y, w, h);
     sctx.save();
+    clipToRect(sctx, area);
     sctx.scale(scale, scale);
     sctx.strokeStyle = color;
     sctx.fillStyle = color;
     sctx.lineCap = 'butt';
     sctx.lineJoin = 'round';
     for (const stroke of group) {
-      if (stroke.points.length === 0) continue;
-      if (stroke.points.length === 1) {
-        sctx.beginPath();
-        sctx.arc(stroke.points[0].x, stroke.points[0].y, stroke.width * 0.5, 0, Math.PI * 2);
+      const pts = stroke.points;
+      if (pts.length === 0) continue;
+      const r = toPxRect(highlighterBounds(stroke), scale, pxW, pxH);
+      if (!r || !rectsOverlap(r, area)) continue;
+      sctx.beginPath();
+      if (pts.length === 1) {
+        sctx.arc(pts[0].x, pts[0].y, stroke.width * 0.5, 0, Math.PI * 2);
         sctx.fill();
         continue;
       }
       sctx.lineWidth = stroke.width;
-      sctx.beginPath();
-      sctx.moveTo(stroke.points[0].x, stroke.points[0].y);
-      for (let i = 1; i < stroke.points.length; i++) {
-        sctx.lineTo(stroke.points[i].x, stroke.points[i].y);
+      sctx.moveTo(pts[0].x, pts[0].y);
+      for (let i = 1; i < pts.length; i++) {
+        sctx.lineTo(pts[i].x, pts[i].y);
       }
       sctx.stroke();
     }
@@ -438,7 +500,7 @@ export function renderDryHighlighterLayer(
 
     ctx.save();
     ctx.globalAlpha = paperTheme === 'dark' ? 0.28 : 0.34;
-    ctx.drawImage(scratch, 0, 0);
+    ctx.drawImage(scratch, x, y, w, h, x, y, w, h);
     ctx.restore();
   }
 }

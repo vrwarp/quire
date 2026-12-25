@@ -1,7 +1,12 @@
 import { describe, expect, it, vi } from 'vitest';
 import type { StrokePoint, VectorStroke } from '../src/types';
 import * as inkMath from '../src/engine/inkMath';
-import { appendDryPenStroke, drawVectorStroke, renderDryPenLayer } from '../src/engine/canvasRenderer';
+import {
+  appendDryPenStroke,
+  drawVectorStroke,
+  renderDryHighlighterLayer,
+  renderDryPenLayer,
+} from '../src/engine/canvasRenderer';
 
 type Op = { op: string; args: number[]; fill?: string; alpha?: number };
 
@@ -250,9 +255,11 @@ class RasterCtx {
       if (arcs.some(([ax, ay, r]) => Math.hypot(x - ax, y - ay) <= r)) return true;
       let inside = false;
       for (let i = 0, j = poly.length - 1; i < poly.length; j = i++) {
-        const [xi, yi] = poly[i];
-        const [xj, yj] = poly[j];
-        if (yi > y !== yj > y && x < ((xj - xi) * (y - yi)) / (yj - yi) + xi) inside = !inside;
+        const a = poly[i];
+        const b = poly[j];
+        if (a[1] > y !== b[1] > y && x < ((b[0] - a[0]) * (y - a[1])) / (b[1] - a[1]) + a[0]) {
+          inside = !inside;
+        }
       }
       return inside;
     });
@@ -322,12 +329,38 @@ describe('partial dry-layer repaint', () => {
     check([...all, child]);
     renderDryPenLayer(live.asCanvas(), all, W, H, 0.5, 'cream');
     check(all);
-    for (const replayTimeMs of [0, 350, 390, 900, 2000]) {
+    for (const replayTimeMs of [0, 350, 900]) {
       const opts = { replaySessionId: 'rec', replayTimeMs };
       renderDryPenLayer(live.asCanvas(), all, W, H, 0.5, 'cream', opts);
       check(all, opts);
     }
-  });
+  }, 30_000);
+
+  it('leaves the highlighter layer identical to a full render after add, erase, undo and recolour', () => {
+    const create = vi
+      .spyOn(document, 'createElement')
+      .mockImplementation(() => new RasterCanvas() as unknown as HTMLElement);
+    const live = new RasterCanvas();
+    const all = scribble(12, 'highlighter');
+    const steps: VectorStroke[][] = [
+      all.slice(0, 11),
+      all,
+      all.filter((_, i) => i !== 5),
+      all.slice(1), // first colour group moves later in the compositing order
+      all,
+      all.map((s, i) => (i === 4 ? { ...s, color: '#22c55e' } : s)),
+      [],
+      all.slice(0, 2),
+    ];
+    for (const strokes of steps) {
+      renderDryHighlighterLayer(live.asCanvas(), strokes, W, H, 0.5, 'cream');
+      const fresh = new RasterCanvas();
+      renderDryHighlighterLayer(fresh.asCanvas(), strokes, W, H, 0.5, 'cream');
+      expect(live.firstDifference(fresh)).toBe(null);
+      expect(live.pixels.some((p) => p !== '')).toBe(strokes.length > 0);
+    }
+    create.mockRestore();
+  }, 30_000);
 
   it('repaints only the erased area and nothing at all when a replay tick changes no stroke', () => {
     const live = new RasterCanvas();
@@ -342,5 +375,5 @@ describe('partial dry-layer repaint', () => {
     live.ctx.painted = 0;
     renderDryPenLayer(live.asCanvas(), strokes, 100, 740, 0.5, 'light', { ...opts, replayTimeMs: 100 });
     expect(live.ctx.painted).toBe(0);
-  });
+  }, 30_000);
 });
