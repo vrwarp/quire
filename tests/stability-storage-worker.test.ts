@@ -296,6 +296,16 @@ describe('storage worker: saveNote', () => {
     expect(await strokeIds('n1', 'p2')).toEqual(['b']);
   });
 
+  it('does not touch page files while paused for another tab', async () => {
+    await rpc('saveNote', { note: note('n1', [page('p1', 'a')]) });
+    await rpc('pause');
+    const stale = note('n1', [page('p1', 'stale')]);
+    await expect(rpc('saveNote', { note: stale, dirtyPageIds: ['p1'] })).rejects.toThrow(/paused/);
+    expect(quireDir('wal').files.has('p1.wal')).toBe(false);
+    await rpc('resume');
+    expect(await strokeIds('n1', 'p1')).toEqual(['a']);
+  });
+
   it('saves ink even when the search index is broken', async () => {
     pool.db.exec('DROP TABLE notes_fts');
     await rpc('saveNote', { note: note('n1', [page('p1', 'a')]) });
