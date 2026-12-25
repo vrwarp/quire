@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { h, render } from 'preact';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ErrorBoundary } from '../src/components/ErrorBoundary';
@@ -264,5 +265,18 @@ describe('LibrarySidebar folders', () => {
     expect(names.sort()).toEqual(
       ['1', '2', '3', '4', '5', '6', 'kid', 'orphan', 'self', 'x', 'y'].map((id) => `Folder ${id}`)
     );
+  });
+});
+
+describe('boot recovery (theme-init.js)', () => {
+  it('offers a reload button when the app bundle keeps failing to load', () => {
+    document.body.innerHTML = '<div id="app"></div>';
+    sessionStorage.setItem('quire-boot-retry-at', String(Date.now()));
+    new Function(readFileSync('public/theme-init.js', 'utf8'))();
+    const script = document.createElement('script');
+    script.type = 'module';
+    document.body.appendChild(script);
+    script.dispatchEvent(new Event('error'));
+    expect(document.querySelector('#app button')?.textContent).toContain('could not load');
   });
 });
