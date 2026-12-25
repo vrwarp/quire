@@ -410,6 +410,8 @@ function copySourcePage(src: SourcePdf, pageIndex: number, outPdf: PDFDocument):
     }
     node.set(PDFName.of('Resources'), ownResources);
   }
+  // pdf-lib does this lazily on the first draw call, where a malformed page would abort the export.
+  node.normalize();
   return PDFPage.of(node, ctx.register(node), outPdf);
 }
 
