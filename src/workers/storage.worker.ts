@@ -256,6 +256,15 @@ function closeAllStreamingHandles(): void {
   openAudioHandles.clear();
 }
 
+function inTransaction(fn: () => void): void {
+  try {
+    db.transaction(fn);
+  } catch (err) {
+    ftsRowids = null; // Rolled back: the map may hold rowids that no longer exist
+    throw err;
+  }
+}
+
 function getFtsRowids(): Map<string, number> {
   if (!ftsRowids) {
     ftsRowids = new Map();
@@ -460,7 +469,7 @@ async function writePageFiles(payload: PagePayload, compact: boolean): Promise<v
 /** Indexes pages whose files are already on disk, in one transaction, then the note's FTS row. */
 function indexPages(noteId: string, payloads: PagePayload[]): void {
   if (payloads.length > 0) {
-    db.transaction(() => {
+    inTransaction(() => {
       for (const payload of payloads) {
         const plainText = payload.textBoxes.map((b) => b.plainText).filter(Boolean).join('\n');
         if (plainText || !isEmptyPayload(payload)) {
@@ -526,7 +535,7 @@ async function runBlobGc(): Promise<number> {
   // Files first: a crash in between leaves rows that the next GC retries
   await forEachConcurrent([...orphans], (key) => deleteOpfsFile(blobsDir!, key));
   if (orphans.size > 0) {
-    db.transaction(() => {
+    inTransaction(() => {
       for (const key of orphans) {
         db.exec({ sql: 'DELETE FROM blob_refs WHERE blob_key = ?', bind: [key] });
       }
@@ -769,14 +778,16 @@ async function handleRpc(method: string, params: Record<string, unknown> = {}): 
         [noteId]
       );
       await ensureOpfsDirs();
-      for (const p of pageRows) {
+      await forEachConcurrent(pageRows, async (p) => {
         await deleteOpfsFile(pagesDir!, `${p.page_id}.qbin`);
         await deleteOpfsFile(walDir!, `${p.page_id}.wal`);
         await deleteOpfsFile(thumbsDir!, `${p.page_id}.webp`);
-      }
-      db.exec({ sql: 'DELETE FROM page_index WHERE note_id = ?', bind: [noteId] });
-      deleteNoteFts(noteId);
-      db.exec({ sql: 'DELETE FROM notes WHERE id = ?', bind: [noteId] });
+      });
+      inTransaction(() => {
+        db.exec({ sql: 'DELETE FROM page_index WHERE note_id = ?', bind: [noteId] });
+        deleteNoteFts(noteId);
+        db.exec({ sql: 'DELETE FROM notes WHERE id = ?', bind: [noteId] });
+      });
       if (!skipGc) {
         await runBlobGc();
       }

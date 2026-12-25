@@ -340,3 +340,19 @@ describe('storage worker blob GC', () => {
     expect(blobKeys()).toContain('maybe.png');
   });
 });
+
+describe('storage worker deletes and folders', () => {
+  it('removes every file and row of a note in one transaction, leaving other notes alone', async () => {
+    await rpc('saveNote', { note: makeNote('del', 12) });
+    await rpc('saveNote', { note: makeNote('keep', 2) });
+    await rpc('saveThumbnail', { pageId: 'del_p3', data: new Uint8Array([1]) });
+    sqlLog.length = 0;
+    await rpc('hardDeleteNote', { noteId: 'del' });
+    expect(sqlLog.filter((q) => q === 'BEGIN')).toHaveLength(1);
+    const files = [...dir('pages').entries.keys()].filter((f) => /^(del|keep)_/.test(f)).sort();
+    expect(files).toEqual(['keep_p0.qbin', 'keep_p1.qbin']);
+    expect(dir('thumbs').entries.has('del_p3.webp')).toBe(false);
+    expect(await rpc('loadNote', { noteId: 'del' })).toBeNull();
+    expect(await rpc('searchNoteIds', { query: 'physics' })).toEqual(['keep']);
+  });
+});
