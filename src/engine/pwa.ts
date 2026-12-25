@@ -360,14 +360,20 @@ async function consumeSharedFiles(
     if (!(await caches.has(SHARE_STAGING_CACHE))) return;
     const cache = await caches.open(SHARE_STAGING_CACHE);
     for (const key of await cache.keys()) {
-      const resp = await cache.match(key);
-      if (!resp) continue;
-      const rawName = resp.headers.get('X-Quire-File-Name');
-      const fileName = rawName ? decodeURIComponent(rawName) : 'shared-file.pdf';
-      const mime = resp.headers.get('Content-Type') || 'application/octet-stream';
-      const file = new File([await resp.blob()], fileName, { type: mime });
-      // Only the window that removes the entry imports it
-      if (await cache.delete(key)) onFileReceived(file);
+      // One unreadable entry must not hide the files staged after it, on this and every launch
+      try {
+        const resp = await cache.match(key);
+        if (!resp) continue;
+        const rawName = resp.headers.get('X-Quire-File-Name');
+        const fileName = rawName ? decodeURIComponent(rawName) : 'shared-file.pdf';
+        const mime = resp.headers.get('Content-Type') || 'application/octet-stream';
+        const file = new File([await resp.blob()], fileName, { type: mime });
+        // Only the window that removes the entry imports it
+        if (await cache.delete(key)) onFileReceived(file);
+      } catch (err) {
+        logDiagnostic('warn', 'pwa.shareTarget', 'Failed to consume shared file', err);
+        onError?.('Could not open the shared file. Please share it again.');
+      }
     }
   } catch (err) {
     logDiagnostic('warn', 'pwa.shareTarget', 'Failed to consume shared file', err);

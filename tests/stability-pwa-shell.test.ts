@@ -189,6 +189,28 @@ describe('share target hand-off', () => {
     expect(window.location.hash).toBe('#/note/n1');
   });
 
+  it('imports the remaining files when one staged entry cannot be read', async () => {
+    vi.resetModules();
+    const { attachOsFileHandlers } = await import('../src/engine/pwa');
+    stubCaches({ '/__shared_file__-a': 'a.pdf', '/__shared_file__-b': 'b.pdf' });
+    const cache = await caches.open('any');
+    const match = cache.match.bind(cache);
+    vi.stubGlobal('caches', {
+      has: async () => true,
+      open: async () => ({
+        ...cache,
+        match: async (key: string) => {
+          if (key.endsWith('-a')) throw new Error('unreadable');
+          return match(key);
+        },
+      }),
+    });
+    window.history.replaceState(null, '', '/');
+    const names: string[] = [];
+    attachOsFileHandlers((f) => names.push(f.name));
+    await vi.waitFor(() => expect(names).toEqual(['b.pdf']));
+  });
+
   it('tells the user when the service worker could not store the shared file', async () => {
     vi.resetModules();
     const { attachOsFileHandlers } = await import('../src/engine/pwa');
@@ -283,6 +305,22 @@ describe('boot recovery (theme-init.js)', () => {
     script.type = 'module';
     document.body.appendChild(script);
     script.dispatchEvent(new Event('error'));
+    expect(document.querySelector('#app button')?.textContent).toContain('could not load');
+  });
+
+  it('does not auto-reload when the one-reload guard cannot be stored', () => {
+    document.body.innerHTML = '<div id="app"></div>';
+    sessionStorage.clear();
+    const setItem = vi.spyOn(Storage.prototype, 'setItem').mockImplementation(() => {
+      throw new DOMException('full', 'QuotaExceededError');
+    });
+    new Function(readFileSync('public/theme-init.js', 'utf8'))();
+    const script = document.createElement('script');
+    script.type = 'module';
+    document.body.appendChild(script);
+    script.dispatchEvent(new Event('error'));
+    expect(setItem).toHaveBeenCalled();
+    // A button rather than a reload, which could otherwise repeat forever
     expect(document.querySelector('#app button')?.textContent).toContain('could not load');
   });
 });
