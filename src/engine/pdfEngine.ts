@@ -50,6 +50,8 @@ class PdfEngine {
   private tileCache = new Map<string, CachedTile>();
   private inFlightTiles = new Map<string, Promise<ImageBitmap | null>>();
   private readonly maxCachedTiles = 16;
+  /** Poster-sized pages reach 64 MB per tile, so the count limit alone could hold 1 GB. */
+  private readonly maxCachedTileBytes = 400 * 1024 * 1024;
   private visibilityAttached = false;
 
   get cachedTileCount(): number {
@@ -320,7 +322,12 @@ class PdfEngine {
   }
 
   private evictTilesIfNeeded(): void {
-    while (this.tileCache.size > this.maxCachedTiles) {
+    let bytes = 0;
+    for (const { bitmap } of this.tileCache.values()) bytes += bitmap.width * bitmap.height * 4;
+    while (
+      this.tileCache.size > this.maxCachedTiles ||
+      (bytes > this.maxCachedTileBytes && this.tileCache.size > 1)
+    ) {
       let oldestKey: string | null = null;
       let oldestTime = Infinity;
       for (const [k, v] of this.tileCache.entries()) {
@@ -331,7 +338,10 @@ class PdfEngine {
       }
       if (!oldestKey) break;
       const entry = this.tileCache.get(oldestKey);
-      entry?.bitmap.close();
+      if (entry) {
+        bytes -= entry.bitmap.width * entry.bitmap.height * 4;
+        entry.bitmap.close();
+      }
       this.tileCache.delete(oldestKey);
     }
   }

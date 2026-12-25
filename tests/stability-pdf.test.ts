@@ -171,6 +171,7 @@ describe('pdfEngine', () => {
   class FakeWorker {
     static all: FakeWorker[] = [];
     static silent = false;
+    static tilePx = 10;
     onmessage: ((ev: { data: PdfWorkerResponse }) => void) | null = null;
     onerror: ((ev: { message: string }) => void) | null = null;
     open = new Set<string>();
@@ -185,7 +186,7 @@ describe('pdfEngine', () => {
       if (FakeWorker.silent) return;
       const key = String(params?.blobKey);
       if (params?.bytes) this.open.add(key);
-      let result: unknown = { bitmap: { width: 10, height: 10, close: vi.fn() }, links: [] };
+      let result: unknown = { bitmap: { width: FakeWorker.tilePx, height: FakeWorker.tilePx, close: vi.fn() }, links: [] };
       if (method === 'evictAll') this.open.clear();
       else if (!this.open.has(key)) result = { needsBytes: true };
       queueMicrotask(() => this.onmessage?.({ data: { id, ok: true, result } }));
@@ -197,6 +198,7 @@ describe('pdfEngine', () => {
     vi.resetModules();
     FakeWorker.all = [];
     FakeWorker.silent = false;
+    FakeWorker.tilePx = 10;
     store.loadBlob.mockClear();
     vi.stubGlobal('Worker', FakeWorker);
     ({ pdfEngine } = await import('../src/engine/pdfEngine'));
@@ -223,5 +225,14 @@ describe('pdfEngine', () => {
     expect(dead.every((w) => w.terminated)).toBe(true);
     FakeWorker.silent = false;
     expect(await pdfEngine.renderPageTile('doc', 1, 1)).not.toBeNull();
+  });
+
+  it('bounds the tile cache by bytes, not only by count', async () => {
+    FakeWorker.tilePx = 4096;
+    const tiles: Array<ImageBitmap | null> = [];
+    for (let p = 1; p <= 10; p++) tiles.push(await pdfEngine.renderPageTile('poster', p, 1));
+    expect(pdfEngine.cachedTileCount).toBe(6);
+    expect(tiles[0]!.close).toHaveBeenCalled();
+    expect(tiles[9]!.close).not.toHaveBeenCalled();
   });
 });
