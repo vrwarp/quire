@@ -54,6 +54,8 @@ interface OpenDocEntry {
 let pdfiumPromise: Promise<WrappedPdfiumModule> | null = null;
 const openDocs = new Map<string, OpenDocEntry>();
 const MAX_OPEN_DOCS = 2;
+/** iPadOS refuses canvases above 16,777,216 px, and larger rasters risk exhausting WASM memory. */
+const MAX_TILE_PIXELS = 4096 * 4096;
 
 async function getPdfium(): Promise<WrappedPdfiumModule> {
   if (!pdfiumPromise) {
@@ -270,8 +272,11 @@ async function handleRequest(
       const pageH = mod.FPDF_GetPageHeightF(pagePtr) || 792;
       const rotSteps = (((rotationDeg % 360) + 360) % 360) / 90; // 0, 1, 2, 3
       const swapped = rotSteps === 1 || rotSteps === 3;
-      const fullW = Math.max(1, Math.round((swapped ? pageH : pageW) * scale));
-      const fullH = Math.max(1, Math.round((swapped ? pageW : pageH) * scale));
+      // Poster/CAD-sized pages: lower the full-page scale instead of allocating gigabytes (callers
+      // stretch the bitmap to the page box). Sub-tiles keep `scale`; their output is viewport-sized.
+      const fitScale = subRect ? scale : Math.min(scale, Math.sqrt(MAX_TILE_PIXELS / (pageW * pageH)));
+      const fullW = Math.max(1, Math.round((swapped ? pageH : pageW) * fitScale));
+      const fullH = Math.max(1, Math.round((swapped ? pageW : pageH) * fitScale));
 
       const outW = subRect ? Math.max(1, Math.round(subRect.wPx)) : fullW;
       const outH = subRect ? Math.max(1, Math.round(subRect.hPx)) : fullH;
