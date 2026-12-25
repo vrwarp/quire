@@ -125,4 +125,18 @@ describe('PageManagerModal', () => {
     const requested = thumbs.load.mock.calls.map(([id]) => id);
     expect(requested.sort()).toEqual(makePages(60).map((p) => p.pageId).sort());
   });
+
+  it('does not re-read missing thumbnails after a page op, but picks up new ones', async () => {
+    const pages = makePages(20);
+    await mount(makeProps(makeNote(pages)));
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(thumbs.load).toHaveBeenCalledTimes(20);
+
+    thumbs.cached.set('p5', 'blob:p5');
+    await mount(makeProps(makeNote([...pages].reverse())));
+    expect(thumbs.load).toHaveBeenCalledTimes(20);
+    expect(root.querySelector('img')?.getAttribute('src')).toBe('blob:p5');
+  });
 });

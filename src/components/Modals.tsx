@@ -317,6 +317,9 @@ export function PageManagerModal({
   const [newTpl, setNewTpl] = useState<PaperTemplate>('lined');
   const [newTheme, setNewTheme] = useState<PaperTheme>('cream');
   const [thumbUrls, setThumbUrls] = useState(() => cachedThumbUrls(note.pages));
+  // Pages with nothing stored: asking the storage worker again after every page op is wasted I/O.
+  // One generated while open is still picked up, because it lands in the in-memory cache.
+  const noThumbRef = useRef(new Set<string>());
   const actions: PageCardActions = {
     onClose,
     onJumpToPage,
@@ -331,7 +334,10 @@ export function PageManagerModal({
     let active = true;
     let frame = 0;
     const next = cachedThumbUrls(note.pages);
-    const missing = note.pages.slice(0, MAX_PAGE_THUMBS).filter((p) => !next[p.pageId]);
+    const noThumb = noThumbRef.current;
+    const missing = note.pages
+      .slice(0, MAX_PAGE_THUMBS)
+      .filter((p) => !next[p.pageId] && !noThumb.has(p.pageId));
     setThumbUrls(next);
 
     // Publish thumbnails as they arrive (at most once per frame) instead of after the last one.
@@ -342,7 +348,11 @@ export function PageManagerModal({
     const loadNext = async (): Promise<void> => {
       for (let p = missing.shift(); active && p; p = missing.shift()) {
         const url = await loadThumbUrl(p.pageId);
-        if (!url || !active) continue;
+        if (!url) {
+          noThumb.add(p.pageId);
+          continue;
+        }
+        if (!active) return;
         next[p.pageId] = url;
         if (!frame) frame = requestAnimationFrame(publish);
       }
