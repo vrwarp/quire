@@ -52,21 +52,36 @@ interface OpenDocEntry {
 }
 
 let pdfiumPromise: Promise<WrappedPdfiumModule> | null = null;
+/** Kept so that replacing the PDFium instance (trap, background trim) also works offline. */
+let wasmBinary: ArrayBuffer | null = null;
+/** A WASM heap never shrinks, so on background an instance grown past this is discarded. */
+const MAX_IDLE_HEAP_BYTES = 64 * 1024 * 1024;
 const openDocs = new Map<string, OpenDocEntry>();
 const MAX_OPEN_DOCS = 2;
+/** PDFium reports the file's own /Count, which a damaged PDF can overstate by orders of magnitude. */
+const MAX_IMPORT_PAGES = 20_000;
+/** Just under iPadOS's 16,777,216 px canvas limit (leaves room for rounding); larger rasters also risk OOM. */
+const MAX_TILE_PIXELS = 16_700_000;
 
-async function getPdfium(): Promise<WrappedPdfiumModule> {
+function getPdfium(): Promise<WrappedPdfiumModule> {
   if (!pdfiumPromise) {
     pdfiumPromise = (async () => {
-      const resp = await fetch(pdfiumWasmUrl);
-      if (!resp.ok) {
-        throw new Error(`Failed to fetch PDFium WASM (${resp.status})`);
+      if (!wasmBinary) {
+        const resp = await fetch(pdfiumWasmUrl);
+        if (!resp.ok) {
+          throw new Error(`Failed to fetch PDFium WASM (${resp.status})`);
+        }
+        wasmBinary = await resp.arrayBuffer();
       }
-      const wasmBinary = await resp.arrayBuffer();
       const mod = await initPdfium({ wasmBinary });
       mod.PDFiumExt_Init();
       return mod;
     })();
+    // A failed init (e.g. the WASM fetch while offline) must not be cached, so the next request retries
+    pdfiumPromise.catch(() => {
+      pdfiumPromise = null;
+      wasmBinary = null; // may be a truncated download or a captive-portal page
+    });
   }
   return pdfiumPromise;
 }
@@ -84,12 +99,11 @@ function closeDocEntry(mod: WrappedPdfiumModule, entry: OpenDocEntry): void {
   }
 }
 
-function evictDocsIfNeeded(mod: WrappedPdfiumModule, keepKey?: string): void {
-  while (openDocs.size > MAX_OPEN_DOCS) {
+function evictDocsIfNeeded(mod: WrappedPdfiumModule, maxDocs: number): void {
+  while (openDocs.size > maxDocs) {
     let oldestKey: string | null = null;
     let oldestTime = Infinity;
     for (const [k, v] of openDocs.entries()) {
-      if (k === keepKey) continue;
       if (v.lastUsed < oldestTime) {
         oldestTime = v.lastUsed;
         oldestKey = k;
@@ -119,7 +133,8 @@ function openMemDoc(
 ): { docPtr: number; dataPtr: number } {
   const dataPtr = mod.pdfium.wasmExports.malloc(bytes.byteLength);
   if (!dataPtr) {
-    throw new Error('PDFium WASM out of memory while allocating PDF buffer');
+    // RuntimeError: onmessage then discards this instance, whose heap is full or fragmented
+    throw new WebAssembly.RuntimeError('PDFium WASM out of memory while allocating PDF buffer');
   }
   getHeapU8(mod).set(bytes, dataPtr);
   const docPtr = mod.FPDF_LoadMemDocument(dataPtr, bytes.byteLength, password);
@@ -145,14 +160,17 @@ function ensureOpenDoc(
     return existing;
   }
   if (!bytes) return null;
+  // Make room first: the heap never shrinks, so a third large PDF must reuse a closed one's space
+  evictDocsIfNeeded(mod, MAX_OPEN_DOCS - 1);
   const opened = openMemDoc(mod, bytes, '');
   const entry: OpenDocEntry = { ...opened, lastUsed: Date.now() };
   openDocs.set(blobKey, entry);
-  evictDocsIfNeeded(mod, blobKey);
   return entry;
 }
 
 function saveUnlockedCopy(mod: WrappedPdfiumModule, docPtr: number): Uint8Array | null {
+  // SaveAsCopy keeps the original security handler unless encryption is removed first
+  if (!mod.EPDF_RemoveEncryption(docPtr)) return null;
   const writerPtr = mod.PDFiumExt_OpenFileWriter();
   if (!writerPtr) return null;
   try {
@@ -164,6 +182,10 @@ function saveUnlockedCopy(mod: WrappedPdfiumModule, docPtr: number): Uint8Array 
     if (!outPtr) return null;
     try {
       mod.PDFiumExt_GetFileWriterData(writerPtr, outPtr, size);
+      // Only trust the copy if it really opens without the password
+      const checkPtr = mod.FPDF_LoadMemDocument(outPtr, size, '');
+      if (!checkPtr) return null;
+      mod.FPDF_CloseDocument(checkPtr);
       return new Uint8Array(getHeapU8(mod).subarray(outPtr, outPtr + size));
     } finally {
       mod.pdfium.wasmExports.free(outPtr);
@@ -177,13 +199,22 @@ async function handleRequest(
   method: PdfWorkerRequest['method'],
   params: Record<string, unknown> = {}
 ): Promise<{ result: unknown; transfer: Transferable[] }> {
-  const mod = await getPdfium();
+  if (method === 'evictAll' && !pdfiumPromise) return { result: true, transfer: [] };
+
+  let source = getPdfium();
+  let mod = await source;
+  // The instance may have been discarded while this request was queued behind its startup
+  while (source !== pdfiumPromise) {
+    source = getPdfium();
+    mod = await source;
+  }
 
   if (method === 'evictAll') {
     for (const entry of openDocs.values()) {
       closeDocEntry(mod, entry);
     }
     openDocs.clear();
+    if (getHeapU8(mod).byteLength > MAX_IDLE_HEAP_BYTES) pdfiumPromise = null;
     return { result: true, transfer: [] };
   }
 
@@ -193,6 +224,10 @@ async function handleRequest(
     const { docPtr, dataPtr } = openMemDoc(mod, bytes, password);
     try {
       const pageCount = mod.FPDF_GetPageCount(docPtr);
+      if (pageCount <= 0) throw new Error('This PDF has no pages.');
+      if (pageCount > MAX_IMPORT_PAGES) {
+        throw new Error(`This PDF is damaged or too large (${pageCount} pages).`);
+      }
       const dims: Array<{ widthPt: number; heightPt: number }> = [];
       const wPtr = mod.pdfium.wasmExports.malloc(8);
       const hPtr = mod.pdfium.wasmExports.malloc(8);
@@ -217,6 +252,14 @@ async function handleRequest(
 
       let unlockedBytes: Uint8Array | null = null;
       if (password) {
+        unlockedBytes = saveUnlockedCopy(mod, docPtr);
+        // Never fall back to storing the still-encrypted file: it could not be opened again
+        if (!unlockedBytes) {
+          throw new Error('This protected PDF could not be unlocked for offline use.');
+        }
+      } else if (mod.EPDF_IsEncrypted(docPtr)) {
+        // Owner-restricted PDF: PDFium opens it without a password, but the pdf-lib export copies
+        // its still-encrypted streams verbatim, so store a decrypted copy when possible.
         unlockedBytes = saveUnlockedCopy(mod, docPtr);
       }
 
@@ -247,13 +290,20 @@ async function handleRequest(
     const pagePtr = mod.FPDF_LoadPage(entry.docPtr, pageNumber - 1);
     if (!pagePtr) return { result: null, transfer: [] };
 
+    // Copy the pixels out and release every PDFium handle before awaiting createImageBitmap:
+    // another request (evictAll on background, or opening a third PDF) can run during that
+    // await and close this document, after which FPDF_ClosePage would be a use-after-free.
+    let imageData: ImageData;
     try {
       const pageW = mod.FPDF_GetPageWidthF(pagePtr) || 612;
       const pageH = mod.FPDF_GetPageHeightF(pagePtr) || 792;
       const rotSteps = (((rotationDeg % 360) + 360) % 360) / 90; // 0, 1, 2, 3
       const swapped = rotSteps === 1 || rotSteps === 3;
-      const fullW = Math.max(1, Math.round((swapped ? pageH : pageW) * scale));
-      const fullH = Math.max(1, Math.round((swapped ? pageW : pageH) * scale));
+      // Poster/CAD-sized pages: lower the full-page scale instead of allocating gigabytes (callers
+      // stretch the bitmap to the page box). Sub-tiles keep `scale`; their output is viewport-sized.
+      const fitScale = subRect ? scale : Math.min(scale, Math.sqrt(MAX_TILE_PIXELS / (pageW * pageH)));
+      const fullW = Math.max(1, Math.round((swapped ? pageH : pageW) * fitScale));
+      const fullH = Math.max(1, Math.round((swapped ? pageW : pageH) * fitScale));
 
       const outW = subRect ? Math.max(1, Math.round(subRect.wPx)) : fullW;
       const outH = subRect ? Math.max(1, Math.round(subRect.hPx)) : fullH;
@@ -264,7 +314,7 @@ async function handleRequest(
       const bufSize = stride * outH;
       const bufPtr = mod.pdfium.wasmExports.malloc(bufSize);
       if (!bufPtr) {
-        throw new Error('PDFium WASM out of memory allocating bitmap');
+        throw new WebAssembly.RuntimeError('PDFium WASM out of memory allocating bitmap');
       }
 
       try {
@@ -286,12 +336,7 @@ async function handleRequest(
           );
           const rgbaCopy = new Uint8ClampedArray(bufSize);
           rgbaCopy.set(getHeapU8(mod).subarray(bufPtr, bufPtr + bufSize));
-          const imageData = new ImageData(rgbaCopy, outW, outH);
-          const bitmap = await createImageBitmap(imageData);
-          return {
-            result: { bitmap, width: outW, height: outH },
-            transfer: [bitmap],
-          };
+          imageData = new ImageData(rgbaCopy, outW, outH);
         } finally {
           mod.FPDFBitmap_Destroy(bitmapPtr);
         }
@@ -301,6 +346,11 @@ async function handleRequest(
     } finally {
       mod.FPDF_ClosePage(pagePtr);
     }
+    const bitmap = await createImageBitmap(imageData);
+    return {
+      result: { bitmap, width: imageData.width, height: imageData.height },
+      transfer: [bitmap],
+    };
   }
 
   if (method === 'getPageLinks') {
@@ -398,6 +448,12 @@ self.onmessage = async (ev: MessageEvent<PdfWorkerRequest>) => {
     const { result, transfer } = await handleRequest(method, params);
     self.postMessage({ id, ok: true, result } satisfies PdfWorkerResponse, transfer);
   } catch (err) {
+    if (err instanceof WebAssembly.RuntimeError) {
+      // A trap/abort (corrupt PDF, WASM OOM) leaves the PDFium instance unusable: start a fresh
+      // one on the next request and forget pointers into the dead heap.
+      pdfiumPromise = null;
+      openDocs.clear();
+    }
     self.postMessage({
       id,
       ok: false,

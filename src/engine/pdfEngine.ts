@@ -29,6 +29,8 @@ interface WorkerSlot {
   rpcId: number;
   pending: Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>;
   knownBlobs: Set<string>;
+  /** PDFs whose bytes are being loaded and sent to this worker; settles without rejecting. */
+  opening: Map<string, Promise<void>>;
 }
 
 /**
@@ -48,6 +50,8 @@ class PdfEngine {
   private tileCache = new Map<string, CachedTile>();
   private inFlightTiles = new Map<string, Promise<ImageBitmap | null>>();
   private readonly maxCachedTiles = 16;
+  /** Poster-sized pages reach 64 MB per tile, so the count limit alone could hold 1 GB. */
+  private readonly maxCachedTileBytes = 400 * 1024 * 1024;
   private visibilityAttached = false;
 
   get cachedTileCount(): number {
@@ -66,11 +70,12 @@ class PdfEngine {
 
   private ensurePool(): WorkerSlot[] {
     this.ensureVisibilityTrim();
-    if (this.pool.length > 0) return this.pool;
+    if (this.pool.length >= this.poolSize) return this.pool;
     if (typeof Worker === 'undefined') {
       throw new Error('PDFTileWorker requires Web Workers');
     }
-    for (let i = 0; i < this.poolSize; i++) {
+    // Also refills slots lost to a crashed worker
+    for (let i = this.pool.length; i < this.poolSize; i++) {
       const worker = new Worker(new URL('../workers/pdf.worker.ts', import.meta.url), {
         type: 'module',
         name: `quire-pdf-worker-${i}`,
@@ -80,6 +85,7 @@ class PdfEngine {
         rpcId: 0,
         pending: new Map(),
         knownBlobs: new Set(),
+        opening: new Map(),
       };
       worker.onmessage = (ev: MessageEvent<PdfWorkerResponse>) => {
         const { id, ok, result, error } = ev.data;
@@ -91,10 +97,23 @@ class PdfEngine {
       };
       worker.onerror = (ev) => {
         logDiagnostic('error', 'pdf.worker', `PDFTileWorker ${i} error`, ev.message);
+        this.retireSlot(slot);
       };
+      worker.onmessageerror = () => this.retireSlot(slot);
       this.pool.push(slot);
     }
     return this.pool;
+  }
+
+  /** Drops a dead worker, failing its outstanding calls so no import or tile render waits forever. */
+  private retireSlot(slot: WorkerSlot): void {
+    const idx = this.pool.indexOf(slot);
+    if (idx === -1) return;
+    this.pool.splice(idx, 1);
+    slot.worker.terminate();
+    const calls = [...slot.pending.values()];
+    slot.pending.clear();
+    for (const call of calls) call.reject(new Error('The PDF worker stopped unexpectedly. Please try again.'));
   }
 
   private pickSlot(blobKey?: string): WorkerSlot {
@@ -117,12 +136,63 @@ class PdfEngine {
   ): Promise<T> {
     const id = ++slot.rpcId;
     return new Promise<T>((resolve, reject) => {
+      if (!this.pool.includes(slot)) {
+        reject(new Error('The PDF worker stopped unexpectedly. Please try again.'));
+        return;
+      }
       slot.pending.set(id, {
         resolve: (v) => resolve(v as T),
         reject,
       });
       slot.worker.postMessage({ id, method, params } satisfies PdfWorkerRequest, transfer);
     });
+  }
+
+  /**
+   * Runs a document call, sending the PDF bytes only when the worker does not have it open.
+   * Concurrent calls for the same PDF wait for the first one to deliver the bytes: loading up to
+   * 200 MB once per visible page would exhaust memory on iPad.
+   */
+  private async callWithDoc<T extends object>(
+    blobKey: string,
+    method: 'renderTile' | 'getPageLinks',
+    params: Record<string, unknown>
+  ): Promise<T | null> {
+    const slot = this.pickSlot(blobKey);
+    for (;;) {
+      const res = await this.callSlot<(T & { needsBytes?: boolean }) | null>(slot, method, {
+        blobKey,
+        ...params,
+      });
+      if (!res?.needsBytes) return res;
+      const opening = slot.opening.get(blobKey);
+      if (opening) {
+        await opening;
+        continue;
+      }
+      const sent = this.sendWithBytes<T>(slot, blobKey, method, params);
+      const release = () => {
+        slot.opening.delete(blobKey);
+      };
+      slot.opening.set(blobKey, sent.then(release, release));
+      return sent;
+    }
+  }
+
+  private async sendWithBytes<T>(
+    slot: WorkerSlot,
+    blobKey: string,
+    method: 'renderTile' | 'getPageLinks',
+    params: Record<string, unknown>
+  ): Promise<T | null> {
+    const bytes = await quireStorage.loadBlob(blobKey);
+    if (!bytes) return null;
+    const copy = new Uint8Array(bytes);
+    const res = await this.callSlot<T | null>(slot, method, { blobKey, bytes: copy, ...params }, [
+      copy.buffer,
+    ]);
+    slot.knownBlobs.add(blobKey);
+    return res;
   }
 
   async importPdfBytes(
@@ -194,30 +264,11 @@ class PdfEngine {
 
     const promise = (async (): Promise<ImageBitmap | null> => {
       try {
-        const slot = this.pickSlot(blobKey);
-        let res = await this.callSlot<{ bitmap?: ImageBitmap; needsBytes?: boolean } | null>(
-          slot,
-          'renderTile',
-          { blobKey, pageNumber: pdfPageNumber, scale: quantizedScale, rotation }
-        );
-        if (res && res.needsBytes) {
-          const bytes = await quireStorage.loadBlob(blobKey);
-          if (!bytes) return null;
-          const transferCopy = new Uint8Array(bytes);
-          res = await this.callSlot<{ bitmap?: ImageBitmap } | null>(
-            slot,
-            'renderTile',
-            {
-              blobKey,
-              bytes: transferCopy,
-              pageNumber: pdfPageNumber,
-              scale: quantizedScale,
-              rotation,
-            },
-            [transferCopy.buffer]
-          );
-          slot.knownBlobs.add(blobKey);
-        }
+        const res = await this.callWithDoc<{ bitmap?: ImageBitmap }>(blobKey, 'renderTile', {
+          pageNumber: pdfPageNumber,
+          scale: quantizedScale,
+          rotation,
+        });
         const bitmap = res?.bitmap ?? null;
         if (bitmap) {
           this.tileCache.set(cacheKey, { bitmap, lastUsed: Date.now() });
@@ -247,24 +298,12 @@ class PdfEngine {
     subRect: PdfSubRect
   ): Promise<ImageBitmap | null> {
     try {
-      const slot = this.pickSlot(blobKey);
-      let res = await this.callSlot<{ bitmap?: ImageBitmap; needsBytes?: boolean } | null>(
-        slot,
-        'renderTile',
-        { blobKey, pageNumber: pdfPageNumber, scale, rotation, subRect }
-      );
-      if (res && res.needsBytes) {
-        const bytes = await quireStorage.loadBlob(blobKey);
-        if (!bytes) return null;
-        const copy = new Uint8Array(bytes);
-        res = await this.callSlot<{ bitmap?: ImageBitmap } | null>(
-          slot,
-          'renderTile',
-          { blobKey, bytes: copy, pageNumber: pdfPageNumber, scale, rotation, subRect },
-          [copy.buffer]
-        );
-        slot.knownBlobs.add(blobKey);
-      }
+      const res = await this.callWithDoc<{ bitmap?: ImageBitmap }>(blobKey, 'renderTile', {
+        pageNumber: pdfPageNumber,
+        scale,
+        rotation,
+        subRect,
+      });
       return res?.bitmap ?? null;
     } catch {
       return null;
@@ -273,32 +312,22 @@ class PdfEngine {
 
   async getPageLinks(blobKey: string, pdfPageNumber: number): Promise<PdfLinkAnnotation[]> {
     try {
-      const slot = this.pickSlot(blobKey);
-      let res = await this.callSlot<{ links?: PdfLinkAnnotation[]; needsBytes?: boolean }>(
-        slot,
-        'getPageLinks',
-        { blobKey, pageNumber: pdfPageNumber }
-      );
-      if (res.needsBytes) {
-        const bytes = await quireStorage.loadBlob(blobKey);
-        if (!bytes) return [];
-        const copy = new Uint8Array(bytes);
-        res = await this.callSlot<{ links?: PdfLinkAnnotation[] }>(
-          slot,
-          'getPageLinks',
-          { blobKey, bytes: copy, pageNumber: pdfPageNumber },
-          [copy.buffer]
-        );
-        slot.knownBlobs.add(blobKey);
-      }
-      return res.links ?? [];
+      const res = await this.callWithDoc<{ links?: PdfLinkAnnotation[] }>(blobKey, 'getPageLinks', {
+        pageNumber: pdfPageNumber,
+      });
+      return res?.links ?? [];
     } catch {
       return [];
     }
   }
 
   private evictTilesIfNeeded(): void {
-    while (this.tileCache.size > this.maxCachedTiles) {
+    let bytes = 0;
+    for (const { bitmap } of this.tileCache.values()) bytes += bitmap.width * bitmap.height * 4;
+    while (
+      this.tileCache.size > this.maxCachedTiles ||
+      (bytes > this.maxCachedTileBytes && this.tileCache.size > 1)
+    ) {
       let oldestKey: string | null = null;
       let oldestTime = Infinity;
       for (const [k, v] of this.tileCache.entries()) {
@@ -309,7 +338,10 @@ class PdfEngine {
       }
       if (!oldestKey) break;
       const entry = this.tileCache.get(oldestKey);
-      entry?.bitmap.close();
+      if (entry) {
+        bytes -= entry.bitmap.width * entry.bitmap.height * 4;
+        entry.bitmap.close();
+      }
       this.tileCache.delete(oldestKey);
     }
   }
