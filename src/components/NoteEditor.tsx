@@ -83,6 +83,11 @@ import {
   findActivePageIndexBinary,
   type PageLayoutOffsets,
 } from '../engine/spatialIndex';
+import {
+  collectRevealTimes,
+  countRevealed,
+  createActiveStrokeLookup,
+} from '../engine/replayTimeline';
 import { generateAndCacheThumbnail } from '../engine/thumbnails';
 import type { InkWorkerMessage } from '../workers/ink.worker';
 import { FloatingToolbar } from './FloatingToolbar';
@@ -100,6 +105,8 @@ const EMPTY_HIDDEN_IDS = new Set<string>();
 const DOUBLE_TAP_PEN_QUIET_MS = 1000;
 /** Glide for whatever a released zoom gesture could not keep in place (an edge, Fit Width). */
 const ZOOM_SETTLE_MS = 200;
+/** How often playback refreshes the timeline UI; the ink replay itself runs every tick. */
+const PLAYBACK_UI_INTERVAL_MS = 100;
 
 // Last measured pen thickness factor (see `estimatePenWidthFactor`), kept across notes so a
 // blank note previews with the writer's usual pressure instead of the generic default.
@@ -1228,41 +1235,80 @@ export function NoteEditor({
     let stopped = false;
     const ch = new MessageChannel();
 
+    // Committing the time re-renders the editor and repaints the visible dry layers, so it
+    // happens only when a ghosted stroke turns solid or the timeline UI is due.
+    let sampledMs = -1;
+    let committedMs = -1;
+    let committedAt = -Infinity;
+    let revealSource: NoteDocument['strokesByPage'] | null = null;
+    let revealTimes: Float64Array = new Float64Array(0);
+    const commitTime = (ms: number) => {
+      const { strokesByPage, pages } = noteRef.current;
+      if (revealSource !== strokesByPage) {
+        revealSource = strokesByPage;
+        revealTimes = collectRevealTimes(
+          pages
+            .slice(Math.max(0, activePageIndex - 2), activePageIndex + 3)
+            .map((p) => strokesByPage[p.pageId]),
+          playbackSessionId
+        );
+      }
+      sampledMs = ms;
+      const now = performance.now();
+      if (
+        ms >= committedMs &&
+        now - committedAt < PLAYBACK_UI_INTERVAL_MS &&
+        countRevealed(revealTimes, ms) === countRevealed(revealTimes, committedMs)
+      ) {
+        return;
+      }
+      committedMs = ms;
+      committedAt = now;
+      setPlaybackTimeMs(ms);
+    };
+
+    let pageEl: HTMLDivElement | null = null;
+    let lookupStrokes: VectorStroke[] | null = null;
+    let activeStrokesAt = createActiveStrokeLookup(EMPTY_STROKES, playbackSessionId);
+    let replayShown = false;
+
     const step = () => {
       if (stopped) return;
       const el = audioElRef.current;
       if (el) {
         const ms = el.currentTime * 1000;
-        setPlaybackTimeMs(ms);
+        commitTime(ms);
         const curPage = noteRef.current.pages[activePageIndex];
-        const pageEl = scrollerRef.current?.querySelector<HTMLDivElement>(
-          `[data-page-id="${curPage?.pageId}"]`
-        );
-        const wrapRect = stageWrapperRef.current?.getBoundingClientRect();
-        if (curPage && pageEl && wrapRect) {
-          const pRect = pageEl.getBoundingClientRect();
-          const strokes = noteRef.current.strokesByPage[curPage.pageId] ?? [];
-          const activeStrokes = strokes
-            .filter(
-              (s) =>
-                s.audioSessionId === playbackSessionId &&
-                s.startAudioMs !== undefined &&
-                s.endAudioMs !== undefined &&
-                ms >= s.startAudioMs &&
-                ms <= s.endAudioMs + 120
-            )
-            .map((stroke) => ({
-              stroke,
-              elapsedDtMs: Math.max(0, ms - (stroke.startAudioMs ?? 0)),
-            }));
-          sendToWetWorker({
-            type: 'replay-frame',
-            offsetX: pRect.left - wrapRect.left,
-            offsetY: pRect.top - wrapRect.top,
-            zoom,
-            paperTheme: getEffectivePaperTheme(curPage),
-            activeStrokes,
-          });
+        const strokes = (curPage && noteRef.current.strokesByPage[curPage.pageId]) ?? EMPTY_STROKES;
+        if (lookupStrokes !== strokes) {
+          lookupStrokes = strokes;
+          activeStrokesAt = createActiveStrokeLookup(strokes, playbackSessionId);
+        }
+        const active = activeStrokesAt(ms);
+        // Nothing being written now and nothing left on the wet layer: no frame to send.
+        if (curPage && (active.length > 0 || replayShown)) {
+          if (!pageEl?.isConnected || pageEl.dataset.pageId !== curPage.pageId) {
+            pageEl =
+              scrollerRef.current?.querySelector<HTMLDivElement>(
+                `[data-page-id="${curPage.pageId}"]`
+              ) ?? null;
+          }
+          const wrapRect = stageWrapperRef.current?.getBoundingClientRect();
+          if (pageEl && wrapRect) {
+            const pRect = pageEl.getBoundingClientRect();
+            replayShown = active.length > 0;
+            sendToWetWorker({
+              type: 'replay-frame',
+              offsetX: pRect.left - wrapRect.left,
+              offsetY: pRect.top - wrapRect.top,
+              zoom,
+              paperTheme: getEffectivePaperTheme(curPage),
+              activeStrokes: active.map((stroke) => ({
+                stroke,
+                elapsedDtMs: Math.max(0, ms - (stroke.startAudioMs ?? 0)),
+              })),
+            });
+          }
         }
       }
       window.setTimeout(() => {
@@ -1278,6 +1324,8 @@ export function NoteEditor({
       stopped = true;
       ch.port1.close();
       ch.port2.close();
+      // Pausing leaves the timeline on the last sampled position, not the last UI refresh.
+      if (sampledMs !== committedMs) setPlaybackTimeMs(sampledMs);
       governorRef.current?.setPinned(false);
       sendToWetWorker({ type: 'clear' });
     };
