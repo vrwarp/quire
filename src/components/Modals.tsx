@@ -907,6 +907,64 @@ function DiagnosticsLog({ onCleared }: { onCleared: () => void }) {
   );
 }
 
+/**
+ * Tracks the drag locally and commits on release (or after a short rest): every commit writes the
+ * settings to storage and re-renders the library and the open editor.
+ */
+function LookaheadSlider({
+  valueMs,
+  onCommit,
+}: {
+  valueMs: number;
+  onCommit: (ms: number) => void;
+}) {
+  const [draftMs, setDraftMs] = useState<number | null>(null);
+  const inputRef = useRef<HTMLInputElement>(null);
+  const pendingRef = useRef<{ ms: number; timer: number } | null>(null);
+  const onCommitRef = useRef(onCommit);
+  onCommitRef.current = onCommit;
+
+  const commit = () => {
+    const pending = pendingRef.current;
+    if (!pending) return;
+    pendingRef.current = null;
+    window.clearTimeout(pending.timer);
+    onCommitRef.current(pending.ms);
+    setDraftMs(null);
+  };
+
+  useEffect(() => {
+    // Native listener: preact/compat rewrites onChange on range inputs to fire on every input.
+    const el = inputRef.current;
+    el?.addEventListener('change', commit);
+    return () => {
+      el?.removeEventListener('change', commit);
+      commit();
+    };
+  }, []);
+
+  const shownMs = draftMs ?? valueMs;
+  return (
+    <div class="field-group">
+      <label>Apple Pencil Prediction Lookahead ({shownMs} ms)</label>
+      <input
+        ref={inputRef}
+        type="range"
+        min={0}
+        max={24}
+        step={2}
+        value={shownMs}
+        onInput={(e) => {
+          const ms = parseInt((e.target as HTMLInputElement).value, 10);
+          if (pendingRef.current) window.clearTimeout(pendingRef.current.timer);
+          pendingRef.current = { ms, timer: window.setTimeout(commit, 250) };
+          setDraftMs(ms);
+        }}
+      />
+    </div>
+  );
+}
+
 export function SettingsModal({
   settings,
   storageHealth,
@@ -1122,24 +1180,12 @@ export function SettingsModal({
               />
             </label>
 
-            <div class="field-group">
-              <label>
-                Apple Pencil Prediction Lookahead ({settings.predictionLookaheadMs ?? 10} ms)
-              </label>
-              <input
-                type="range"
-                min={0}
-                max={24}
-                step={2}
-                value={settings.predictionLookaheadMs ?? 10}
-                onInput={(e) =>
-                  onUpdateSettings({
-                    ...settings,
-                    predictionLookaheadMs: parseInt((e.target as HTMLInputElement).value, 10),
-                  })
-                }
-              />
-            </div>
+            <LookaheadSlider
+              valueMs={settings.predictionLookaheadMs ?? 10}
+              onCommit={(predictionLookaheadMs) =>
+                onUpdateSettings({ ...settings, predictionLookaheadMs })
+              }
+            />
 
             <div class="field-group">
               <label>Audio Tap-to-Jump Pre-Roll</label>

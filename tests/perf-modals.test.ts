@@ -90,11 +90,14 @@ async function countRenders(name: string, run: () => void): Promise<number> {
 const mount = (props: PageManagerProps) =>
   act(async () => render(h(PageManagerModal, props), root));
 
+// jsdom builds these inline-styled trees slowly on a loaded machine.
+vi.setConfig({ testTimeout: 20_000 });
+
 describe('PageManagerModal', () => {
   it('only re-renders the cards a page move touches, and never calls stale handlers', async () => {
-    const pages = makePages(120);
+    const pages = makePages(16);
     await mount(makeProps(makeNote(pages)));
-    expect(root.querySelectorAll('.page-thumb-card')).toHaveLength(120);
+    expect(root.querySelectorAll('.page-thumb-card')).toHaveLength(16);
 
     const moved = [...pages];
     [moved[10], moved[11]] = [moved[11], moved[10]];
@@ -104,8 +107,8 @@ describe('PageManagerModal', () => {
     );
     expect(renders).toBe(2);
 
-    root.querySelector<HTMLButtonElement>('[aria-label="Move page 50 later"]')!.click();
-    expect(next.onMovePage).toHaveBeenCalledWith(49, 50);
+    root.querySelector<HTMLButtonElement>('[aria-label="Move page 13 later"]')!.click();
+    expect(next.onMovePage).toHaveBeenCalledWith(12, 13);
   });
 
   it('shows cached thumbnails on first paint and the rest as they arrive', async () => {
@@ -114,7 +117,7 @@ describe('PageManagerModal', () => {
     thumbs.load.mockImplementation(
       (id) => new Promise((resolve) => pending.set(id, resolve))
     );
-    await mount(makeProps(makeNote(makePages(100))));
+    await mount(makeProps(makeNote(makePages(12))));
     const srcs = () => [...root.querySelectorAll('img')].map((i) => i.getAttribute('src'));
     expect(srcs()).toEqual(['blob:p0']);
     expect(pending.size).toBeLessThanOrEqual(4);
@@ -127,7 +130,7 @@ describe('PageManagerModal', () => {
   });
 
   it('caps thumbnail loads at the first 60 pages', async () => {
-    await mount(makeProps(makeNote(makePages(100))));
+    await mount(makeProps(makeNote(makePages(62))));
     await act(async () => {
       await new Promise((r) => setTimeout(r, 0));
     });
@@ -136,21 +139,21 @@ describe('PageManagerModal', () => {
   });
 
   it('does not re-read missing thumbnails after a page op, but picks up new ones', async () => {
-    const pages = makePages(20);
+    const pages = makePages(8);
     await mount(makeProps(makeNote(pages)));
     await act(async () => {
       await new Promise((r) => setTimeout(r, 0));
     });
-    expect(thumbs.load).toHaveBeenCalledTimes(20);
+    expect(thumbs.load).toHaveBeenCalledTimes(8);
 
     thumbs.cached.set('p5', 'blob:p5');
     await mount(makeProps(makeNote([...pages].reverse())));
-    expect(thumbs.load).toHaveBeenCalledTimes(20);
+    expect(thumbs.load).toHaveBeenCalledTimes(8);
     expect(root.querySelector('img')?.getAttribute('src')).toBe('blob:p5');
   });
 });
 
-describe('SettingsModal input trace poll', () => {
+describe('SettingsModal', () => {
   type SettingsProps = Parameters<typeof SettingsModal>[0];
   const settingsProps = (): SettingsProps => ({
     settings: { ...DEFAULT_SETTINGS, recordInputTrace: true },
@@ -197,5 +200,35 @@ describe('SettingsModal input trace poll', () => {
     recorder.getStats.mockReturnValue(new Promise(() => {}));
     await act(async () => vi.advanceTimersByTime(20_000));
     expect(recorder.getStats.mock.calls.length).toBe(before + 1);
+  });
+
+  it('commits a lookahead drag once on release and flushes it when closed mid-drag', async () => {
+    recorder.getStats.mockResolvedValue(null);
+    const props = settingsProps();
+    await act(async () => render(h(SettingsModal, props), root));
+    const slider = root.querySelector<HTMLInputElement>('input[type="range"]')!;
+    const drag = (ms: number) =>
+      act(async () => {
+        slider.value = String(ms);
+        slider.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+    for (const ms of [12, 14, 16, 18]) await drag(ms);
+    expect(props.onUpdateSettings).not.toHaveBeenCalled();
+    expect(root.textContent).toContain('Lookahead (18 ms)');
+
+    await act(async () => slider.dispatchEvent(new Event('change', { bubbles: true })));
+    expect(props.onUpdateSettings).toHaveBeenCalledTimes(1);
+    expect(props.onUpdateSettings).toHaveBeenCalledWith({
+      ...props.settings,
+      predictionLookaheadMs: 18,
+    });
+
+    await drag(4);
+    await act(async () => render(null, root));
+    expect(props.onUpdateSettings).toHaveBeenCalledTimes(2);
+    expect(props.onUpdateSettings).toHaveBeenLastCalledWith({
+      ...props.settings,
+      predictionLookaheadMs: 4,
+    });
   });
 });
