@@ -107,6 +107,8 @@ const DOUBLE_TAP_PEN_QUIET_MS = 1000;
 const ZOOM_SETTLE_MS = 200;
 /** How often playback refreshes the timeline UI; the ink replay itself runs every tick. */
 const PLAYBACK_UI_INTERVAL_MS = 100;
+/** Quiet time after the last viewport resize before the wet canvas is reallocated. */
+const WET_RESIZE_SETTLE_MS = 100;
 /** Pages whose stroke index is kept: the visible ones plus a few to come back to. */
 const MAX_SPATIAL_INDEXES = 8;
 /** Minimum time between updates of the live ink latency badge. */
@@ -180,6 +182,7 @@ export function NoteEditor({
   const workerRef = useRef<Worker | null>(null);
   const fallbackWetCtxRef = useRef<CanvasRenderingContext2D | null>(null);
   const wetDprRef = useRef(1);
+  const flushWetResizeRef = useRef<(() => void) | null>(null);
   const wetSeqRef = useRef(0);
   const governorRef = useRef<ProMotionGovernor | null>(null);
   const palmGuardRef = useRef(new PalmRejectionGuard(250));
@@ -382,6 +385,8 @@ export function NoteEditor({
   );
 
   const sendToWetWorker = useCallback((msg: InkWorkerMessage) => {
+    // A bare clear needs no surface of the new size (every zoom step sends one)
+    if (msg.type !== 'clear') flushWetResizeRef.current?.();
     if (workerRef.current) {
       workerRef.current.postMessage(msg);
       return;
@@ -512,8 +517,10 @@ export function NoteEditor({
       fallbackWetCtxRef.current = wetCanvas.getContext('2d');
     }
 
-    const resizeObs = new ResizeObserver(() => {
-      pinch.fitZoom = -1;
+    let wetResizeTimer = 0;
+    const applyWetResize = () => {
+      window.clearTimeout(wetResizeTimer);
+      flushWetResizeRef.current = null;
       const r = wrapper.getBoundingClientRect();
       const curDpr = computeWetDpr(r.width, r.height);
       wetDprRef.current = curDpr;
@@ -523,6 +530,14 @@ export function NoteEditor({
         wetCanvas.width = Math.max(1, Math.round(r.width * curDpr));
         wetCanvas.height = Math.max(1, Math.round(r.height * curDpr));
       }
+    };
+    const resizeObs = new ResizeObserver(() => {
+      pinch.fitZoom = -1;
+      // Resizing reallocates a full-viewport backing store (up to 17 MB), and the sidebar
+      // transition resizes on every frame. Wait until the size settles or ink is drawn.
+      flushWetResizeRef.current = applyWetResize;
+      window.clearTimeout(wetResizeTimer);
+      wetResizeTimer = window.setTimeout(applyWetResize, WET_RESIZE_SETTLE_MS);
       if (fitWidthModeRef.current) {
         const page = noteRef.current.pages[activePageIndexRef.current] ?? noteRef.current.pages[0];
         const pageW = page?.widthPt ?? 612;
@@ -1142,6 +1157,8 @@ export function NoteEditor({
       scroller.removeEventListener('wheel', onScroll);
       scrollBus.dispose();
       resizeObs.disconnect();
+      window.clearTimeout(wetResizeTimer);
+      flushWetResizeRef.current = null;
       workerRef.current?.terminate();
       workerRef.current = null;
       governor.dispose();
