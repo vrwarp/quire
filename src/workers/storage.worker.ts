@@ -610,11 +610,18 @@ async function handleRpc(method: string, params: Record<string, unknown> = {}): 
       const note = params.note as NoteDocument;
       const dirtyPageIds = params.dirtyPageIds as string[] | undefined;
       await handleRpc('saveNoteMetadata', { summary: note });
+      // Pages indexed with content but empty now (last item deleted) must be cleared on a full save too
+      const indexedRows: Array<{ page_id: string }> = db.selectObjects(
+        'SELECT page_id FROM page_index WHERE note_id = ?',
+        [note.id]
+      );
+      const indexedPageIds = new Set(indexedRows.map((r) => r.page_id));
       const targetPages =
         dirtyPageIds && dirtyPageIds.length > 0
           ? note.pages.filter((p) => dirtyPageIds.includes(p.pageId))
           : note.pages.filter(
               (p) =>
+                indexedPageIds.has(p.pageId) ||
                 (note.strokesByPage[p.pageId]?.length ?? 0) > 0 ||
                 (note.textBoxesByPage[p.pageId]?.length ?? 0) > 0 ||
                 (note.imagesByPage[p.pageId]?.length ?? 0) > 0
