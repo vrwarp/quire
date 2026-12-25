@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { WindowLockCoordinator } from '../src/engine/windowLock';
-import { decodeLatestWalFrame, encodePageQbin, encodeWalFrame } from '../src/engine/qbin';
+import { decodeLatestWalFrame, decodePageQbin, encodePageQbin, encodeWalFrame } from '../src/engine/qbin';
 import { mergeNoteVersions, tickHLC, withFreshPageIds } from '../src/engine/syncEngine';
 import { DEFAULT_SETTINGS, createNewNote } from '../src/engine/storage';
 import type { HLC, NoteDocument, PagePayload, VectorStroke } from '../src/types';
@@ -229,6 +229,17 @@ describe('.wal replay after a torn append', () => {
     }
   });
 
+  it('drops strokes whose points were cut off in a torn snapshot', () => {
+    const payload = page('kept');
+    payload.strokes.push(...page('partial', 100).strokes, ...page('lost', 100).strokes);
+    const bytes = encodePageQbin(payload);
+    const torn = decodePageQbin(bytes.subarray(0, bytes.byteLength - 150 * 16));
+    expect(torn.strokes.map((s) => [s.id, s.points.length])).toEqual([
+      ['kept', 3],
+      ['partial', 50],
+    ]);
+  });
+
   it('skips a zero-filled hole and still ignores a torn tail', () => {
     const wal = concat(frame('old'), new Uint8Array(64), frame('new'), frame('torn', 200).subarray(0, 900));
     expect(decodeLatestWalFrame(wal)?.strokes[0].id).toBe('new');
@@ -320,5 +331,34 @@ describe('mergeNoteVersions never drops ink', () => {
     const damaged = version({}, { [p1]: ['a'], pg_second: [] });
     expect(mergeNoteVersions(damaged, backup)).toEqual({ merged: backup, conflictCopy: null });
     expect(mergeNoteVersions(backup, damaged)).toEqual({ merged: backup, conflictCopy: null });
+  });
+});
+
+describe('storage pause for a window handoff', () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it('hands pending saves to the worker before pausing it', async () => {
+    const calls: string[] = [];
+    class FakeWorker {
+      onmessage: ((ev: { data: unknown }) => void) | null = null;
+      postMessage(req: { id: number; method: string }): void {
+        calls.push(req.method);
+        setTimeout(() => this.onmessage?.({ data: { id: req.id, ok: true, result: true } }), 0);
+      }
+      terminate(): void {}
+    }
+    vi.stubGlobal('Worker', FakeWorker);
+    vi.stubGlobal('navigator', { storage: { getDirectory: async () => ({}) } });
+    vi.resetModules();
+    const { quireStorage } = await import('../src/engine/storage');
+    const launching = quireStorage.init();
+    await quireStorage.pauseForLockHandoff(); // claimed by another window during launch
+    await launching;
+    expect(calls.at(-1)).toBe('pause');
+
+    calls.length = 0;
+    void quireStorage.saveNote(createNewNote(DEFAULT_SETTINGS, null, 'Last words'));
+    await quireStorage.pauseForLockHandoff();
+    expect(calls).toEqual(['saveNote', 'pause']);
   });
 });
