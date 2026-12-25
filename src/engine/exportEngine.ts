@@ -1,8 +1,6 @@
-import { zipSync, unzipSync, strToU8, strFromU8 } from 'fflate';
 import type { AppSettings, Folder, NoteDocument, PaperTheme } from '../types';
 import { renderDryHighlighterLayer, renderDryPenLayer, resolveStrokeColor } from './canvasRenderer';
 import { drawPaperTemplateCanvas } from './paperTemplate';
-import { buildVectorPdfBytes } from './pdfVectorBuilder';
 import { quireStorage } from './storage';
 import { pdfEngine } from './pdfEngine';
 import { mergeNoteVersions } from './syncEngine';
@@ -141,6 +139,8 @@ export async function exportNoteToVectorPdf(
     );
   }
 
+  // pdf-lib + fontkit are over 1 MB and already live in ExportWorker: load them only without one.
+  const { buildVectorPdfBytes } = await import('./pdfVectorBuilder');
   return await buildVectorPdfBytes({
     note,
     blobs,
@@ -306,6 +306,7 @@ export async function exportNoteToQuireBundle(
     );
   }
 
+  const { zipSync, strToU8 } = await import('fflate');
   const files: Record<string, Uint8Array> = {
     'manifest.json': strToU8(JSON.stringify(manifest, null, 2)),
   };
@@ -352,6 +353,7 @@ export async function exportFullLibraryBackup(
     );
   }
 
+  const { zipSync, strToU8 } = await import('fflate');
   const files: Record<string, Uint8Array> = {
     'manifest.json': strToU8(JSON.stringify(manifest, null, 2)),
   };
@@ -386,6 +388,7 @@ export async function importQuireArchive(
     manifest = unpacked.manifest;
     blobs = unpacked.blobs;
   } else {
+    const { unzipSync, strFromU8 } = await import('fflate');
     const entries = unzipSync(bytes);
     const manifestBytes = entries['manifest.json'];
     if (!manifestBytes) throw new Error('Invalid .quire archive: missing manifest.json');
