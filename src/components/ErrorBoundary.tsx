@@ -26,11 +26,20 @@ export class ErrorBoundary extends Component<{ children: ComponentChildren }, Er
   private handleEmergencyBackup = async () => {
     this.setState({ exporting: true, statusMsg: 'Packing emergency .quire backup…' });
     try {
-      const { exportFullLibraryBackup, triggerFileDownload } = await import('../engine/exportEngine');
+      const { exportFullLibraryBackup, getSkippedBackupNotes, triggerFileDownload } = await import(
+        '../engine/exportEngine'
+      );
       const bytes = await exportFullLibraryBackup();
       const stamp = new Date().toISOString().slice(0, 10);
       triggerFileDownload(bytes, `Quire_Emergency_Backup_${stamp}.quire`, 'application/zip');
-      this.setState({ exporting: false, statusMsg: 'Emergency backup downloaded safely.' });
+      const skipped = getSkippedBackupNotes();
+      this.setState({
+        exporting: false,
+        statusMsg:
+          skipped.length > 0
+            ? `Backup downloaded WITHOUT ${skipped.length} unreadable note(s): ${skipped.join(', ')}`
+            : 'Emergency backup downloaded safely.',
+      });
     } catch (err) {
       this.setState({
         exporting: false,
@@ -49,7 +58,7 @@ export class ErrorBoundary extends Component<{ children: ComponentChildren }, Er
     document.body.appendChild(a);
     a.click();
     a.remove();
-    window.setTimeout(() => URL.revokeObjectURL(url), 4000);
+    window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
   };
 
   /**
