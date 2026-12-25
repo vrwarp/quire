@@ -180,6 +180,29 @@ describe('.quire import never destroys local ink', () => {
     expect(fake.blobs.get('audio_1')).toEqual(new Uint8Array(10).fill(9));
     expect(fake.blobs.get('pdf_partial')).toEqual(new Uint8Array(6).fill(1));
   });
+
+  it('restarts trash retention so an old backup cannot purge a live note on import', async () => {
+    const local = createNewNote(DEFAULT_SETTINGS, null, 'Live here');
+    await quireStorage.saveNote(local);
+    const trashed = structuredClone(local);
+    trashed.hlc.ts += 1000;
+    trashed.deletedAt = Date.now() - 45 * 24 * 60 * 60 * 1000;
+    const before = Date.now();
+    await importQuireArchive(archive({ kind: 'quire-library-backup', notes: [trashed] }));
+    expect((await quireStorage.loadNote(local.id))!.deletedAt).toBeGreaterThanOrEqual(before);
+  });
+
+  it('takes a trashed note out of the trash when its own archive is opened', async () => {
+    const note = createNewNote(DEFAULT_SETTINGS, null, 'Oops');
+    const pid = note.pages[0].pageId;
+    note.strokesByPage[pid] = [stroke('ink', pid)];
+    const exported = archive({ kind: 'quire-note', note });
+    await quireStorage.saveNote({ ...note, deletedAt: Date.now(), hlc: { ...note.hlc, ts: note.hlc.ts + 5 } });
+    const res = await importQuireArchive(exported);
+    expect(res.importedNotes[0].deletedAt).toBeNull();
+    expect((await quireStorage.loadNote(note.id))!.deletedAt).toBeNull();
+    expect(await strokeIds(note.id)).toEqual(['ink']);
+  });
 });
 
 describe('.quire import of damaged archives', () => {

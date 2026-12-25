@@ -13,9 +13,9 @@ import type {
 import { renderDryHighlighterLayer, renderDryPenLayer, resolveStrokeColor } from './canvasRenderer';
 import { drawPaperTemplateCanvas } from './paperTemplate';
 import { buildVectorPdfBytes } from './pdfVectorBuilder';
-import { createId, quireStorage } from './storage';
+import { createId, noteToSummary, quireStorage } from './storage';
 import { pdfEngine } from './pdfEngine';
-import { mergeNoteVersions } from './syncEngine';
+import { mergeNoteVersions, tickHLC } from './syncEngine';
 import { computeBBox } from './inkMath';
 import { logDiagnostic } from './diagnostics';
 import type { ExportWorkerRequest, ExportWorkerResponse } from '../workers/export.worker';
@@ -561,7 +561,8 @@ function sanitizeImportedNote(raw: unknown): NoteDocument | null {
     scrollDirection: oneOf(raw.scrollDirection, ['vertical', 'horizontal'] as const, 'vertical'),
     createdAt: num(raw.createdAt, updatedAt),
     updatedAt,
-    deletedAt: num(raw.deletedAt, 0) || null,
+    // Restart the 30-day trash retention: an old timestamp would purge the note right after import
+    deletedAt: num(raw.deletedAt, 0) > 0 ? now : null,
     pages,
     strokesByPage,
     textBoxesByPage,
@@ -690,7 +691,8 @@ export async function importQuireArchive(
       await quireStorage.saveNote(incoming);
       importedNotes.push(incoming);
     } else {
-      const { merged, conflictCopy: divergent } = mergeNoteVersions(existing, incoming);
+      const { merged: winner, conflictCopy: divergent } = mergeNoteVersions(existing, incoming);
+      let merged = winner;
       const conflictCopy = divergent && withFreshPageIds(divergent, () => true);
       if (merged !== existing) {
         await quireStorage.saveNote(merged);
@@ -708,6 +710,11 @@ export async function importQuireArchive(
             );
           }
         }
+      }
+      if (!isLibrary && merged.deletedAt && !incoming.deletedAt) {
+        // Opening a single note's archive is a request to have it back, so take it out of the trash
+        merged = { ...merged, deletedAt: null, updatedAt: Date.now(), hlc: tickHLC(merged.hlc) };
+        await quireStorage.saveNoteMetadata(noteToSummary(merged));
       }
       // Otherwise the local version won and is already stored: writing this snapshot back
       // could overwrite an autosave that landed since it was loaded.
