@@ -13,7 +13,10 @@ const SHARE_STAGING_CACHE = 'quire-share-staging-v1';
 
 // Tier-1 eager precache (App Shell, InkWorker, StorageWorker, sqlite3.wasm, icons)
 cleanupOutdatedCaches();
-precacheAndRoute(self.__WB_MANIFEST);
+// Query strings carry no meaning for static shell files. Without this, `/?shared=1` misses the
+// precache and falls through to the runtime cache, which serves an index.html from an older
+// release whose hashed chunks no longer exist (blank screen) or nothing at all when offline.
+precacheAndRoute(self.__WB_MANIFEST, { ignoreURLParametersMatching: [/./] });
 clientsClaim();
 
 // Tier-2 runtime cache for PDFium-WASM and Unicode export fonts (warmed in requestIdleCallback)
