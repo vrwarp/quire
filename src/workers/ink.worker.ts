@@ -411,6 +411,8 @@ self.onmessage = (event: MessageEvent<InkWorkerMessage>) => {
   if (msg.type === 'init') {
     canvas = msg.canvas;
     ctx = canvas.getContext('2d', { desynchronized: true } as CanvasRenderingContext2DSettings);
+    // Out of canvas memory: failing here makes the editor draw live ink on the main thread instead
+    if (!ctx) throw new Error('2D context unavailable in the ink worker');
     resizeBackingStore(msg.width, msg.height, msg.dpr);
     self.postMessage({ type: 'ready', backend: '2d-offscreen' });
     return;
