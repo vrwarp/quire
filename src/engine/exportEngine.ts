@@ -615,6 +615,11 @@ export async function importQuireArchive(
   }
 
   for (const [key, data] of Object.entries(blobs)) {
+    if (!key) continue;
+    // Blob keys are unique and blobs only ever grow (audio), so a local copy at least this
+    // large is the same or newer: overwriting could cut a recording short (or fail while it runs)
+    const local = await quireStorage.loadBlob(key);
+    if (local && local.byteLength > 0 && local.byteLength >= data.byteLength) continue;
     await quireStorage.saveBlob(key, data);
   }
 

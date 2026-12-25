@@ -159,6 +159,17 @@ describe('.quire import never destroys local ink', () => {
     await importQuireArchive(archive({ kind: 'quire-note', note: newer }));
     expect(await strokeIds(local.id)).toEqual([]);
   });
+
+  it('never replaces a longer local recording with the shorter archived one', async () => {
+    fake.blobs.set('audio_1', new Uint8Array(10).fill(9));
+    fake.blobs.set('pdf_partial', new Uint8Array(2));
+    const note = createNewNote(DEFAULT_SETTINGS, null, 'Lecture');
+    await importQuireArchive(
+      archive({ kind: 'quire-note', note }, { audio_1: new Uint8Array(4), pdf_partial: new Uint8Array(6).fill(1) })
+    );
+    expect(fake.blobs.get('audio_1')).toEqual(new Uint8Array(10).fill(9));
+    expect(fake.blobs.get('pdf_partial')).toEqual(new Uint8Array(6).fill(1));
+  });
 });
 
 describe('.quire import of damaged archives', () => {
