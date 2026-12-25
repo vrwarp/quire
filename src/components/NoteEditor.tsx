@@ -2342,13 +2342,7 @@ export function NoteEditor({
   const handleDeleteAudioSession = async (sessionId: string) => {
     const target = noteRef.current.audioSessions.find((s) => s.id === sessionId);
     if (!target) return;
-    audioLoadSeqRef.current += 1;
-    if (audioElRef.current && audioElRef.current.dataset.sessionId === sessionId) {
-      audioElRef.current.pause();
-      audioElRef.current.src = '';
-      delete audioElRef.current.dataset.sessionId;
-      setIsPlaying(false);
-    }
+    unloadPlayback();
     const remaining = noteRef.current.audioSessions.filter((s) => s.id !== sessionId);
     onUpdateNote({
       ...noteRef.current,
@@ -2444,6 +2438,8 @@ export function NoteEditor({
   const jumpAudioToStroke = async (sessionId: string, startAudioMs: number) => {
     // While recording, the bar has no control that could stop the playback again.
     if (isRecordingThisNote) return;
+    // Ink outlives a deleted recording; selecting that one would leave Play without a target.
+    if (!noteRef.current.audioSessions.some((s) => s.id === sessionId)) return;
     setPlaybackSessionId(sessionId);
     setAudioBarOpen(true);
     const el = await ensurePlaybackAudioLoaded(sessionId);
@@ -2455,8 +2451,10 @@ export function NoteEditor({
   };
 
   const togglePlayback = async () => {
-    const sid = playbackSessionId ?? note.audioSessions[0]?.id;
+    // The recording the bar shows: the stored id may be unset or no longer exist
+    const sid = activeSession?.id;
     if (!sid) return;
+    if (sid !== playbackSessionId) setPlaybackSessionId(sid);
     const el = await ensurePlaybackAudioLoaded(sid);
     if (!el) return;
     if (isPlaying) {
@@ -3013,7 +3011,11 @@ export function NoteEditor({
                   <select
                     aria-label="Select audio recording"
                     value={activeSession.id}
-                    onChange={(e) => setPlaybackSessionId((e.target as HTMLSelectElement).value)}
+                    onChange={(e) => {
+                      // The player still holds the previous recording
+                      unloadPlayback();
+                      setPlaybackSessionId((e.target as HTMLSelectElement).value);
+                    }}
                     style={{
                       padding: '3px 6px',
                       borderRadius: '6px',

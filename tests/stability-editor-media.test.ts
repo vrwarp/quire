@@ -238,3 +238,31 @@ describe('recording and playback together', () => {
     expect(URL.revokeObjectURL).toHaveBeenCalledTimes(1);
   });
 });
+
+describe('switching recordings', () => {
+  it('stops the previous recording when another one is selected', async () => {
+    await mount();
+    button('Play audio').click();
+    await tick();
+    const select = host.querySelector<HTMLSelectElement>('select[aria-label="Select audio recording"]')!;
+    select.value = 'b';
+    select.dispatchEvent(new Event('change', { bubbles: true }));
+    await tick();
+    expect(FakeAudio.last!.paused).toBe(true);
+    expect(button('Play audio')).toBeTruthy();
+    button('Play audio').click();
+    await tick();
+    expect(quireStorage.loadBlob).toHaveBeenLastCalledWith('audio_b');
+    expect(FakeAudio.last!.dataset.sessionId).toBe('b');
+  });
+
+  it('still plays when the selected recording vanished from the note', async () => {
+    await mount();
+    note = { ...note, audioSessions: [session('b', 'Rec B')] };
+    draw();
+    await tick();
+    button('Play audio').click();
+    await tick();
+    expect(FakeAudio.last?.dataset.sessionId).toBe('b');
+  });
+});
