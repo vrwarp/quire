@@ -1832,7 +1832,8 @@ export function NoteEditor({
       lassoWindowCleanupRef.current?.();
       lassoWindowCleanupRef.current = null;
       setLassoPageId(page.pageId);
-      setLassoStrokeIds([]);
+      // A fresh [] would re-render the whole editor on every marquee pen-down.
+      setLassoStrokeIds((prev) => (prev.length === 0 ? prev : []));
       lassoPolygonRef.current = [{ x: xPt, y: yPt }];
       lassoDrawingRef.current = true;
       lassoPointerIdRef.current = e.pointerId;
