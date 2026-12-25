@@ -435,9 +435,10 @@ export function attachMultiFingerUndoRedo(
     if (scoped.length === 0) return;
 
     if (maxTouches === 0) {
+      // `invalidated` is kept: a contact that already spoiled this sequence (the wrist landing
+      // during the pen cooldown) may still be down, and one more must not turn it into a tap.
       startAt = performance.now();
       maxMove = 0;
-      invalidated = false;
       startPositions.clear();
     }
 

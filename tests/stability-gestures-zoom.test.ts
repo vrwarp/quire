@@ -92,4 +92,34 @@ describe('multi-finger tap recognizer', () => {
     detach();
     scroller.remove();
   });
+
+  it('does not undo when a wrist resting since the pen cooldown is joined by another contact', () => {
+    const scroller = document.createElement('div');
+    document.body.appendChild(scroller);
+    let undos = 0;
+    let inCooldown = true;
+    const detach = attachMultiFingerUndoRedo(scroller, {
+      onUndo: () => {
+        undos += 1;
+      },
+      onRedo: () => {},
+      shouldSuppress: () => inCooldown,
+    });
+    const wrist = { identifier: 1, target: scroller, clientX: 200, clientY: 200 };
+    const knuckle = { identifier: 2, target: scroller, clientX: 260, clientY: 200 };
+    fire('touchstart', scroller, [wrist], [wrist]);
+    inCooldown = false;
+    fire('touchstart', scroller, [wrist, knuckle], [knuckle]);
+    fire('touchend', scroller, [wrist], [knuckle]);
+    fire('touchend', scroller, [], [wrist]);
+    expect(undos).toBe(0);
+
+    // The next deliberate tap works again
+    fire('touchstart', scroller, [wrist, knuckle], [wrist, knuckle]);
+    fire('touchend', scroller, [], [wrist, knuckle]);
+    expect(undos).toBe(1);
+
+    detach();
+    scroller.remove();
+  });
 });
