@@ -2627,17 +2627,67 @@ export function NoteEditor({
   /* ============================================================================
      Audio Recording & Playback Controls (FR-AUD-01..04)
      ============================================================================ */
+  // Bumped whenever an audio load still in flight must not touch the player any more: a newer
+  // load, a recording that was switched, deleted or started, or the editor unmounting.
+  const audioLoadSeqRef = useRef(0);
+  const unmountedRef = useRef(false);
+  // Layout effect: Preact defers useEffect cleanups until after the next paint.
+  useLayoutEffect(() => {
+    unmountedRef.current = false;
+    return () => {
+      unmountedRef.current = true;
+      audioLoadSeqRef.current += 1;
+    };
+  }, []);
+
+  /** Stops playback for good (not a pause): the next Play loads the selected recording afresh. */
+  const unloadPlayback = () => {
+    audioLoadSeqRef.current += 1;
+    const el = audioElRef.current;
+    if (el) {
+      delete el.dataset.sessionId;
+      el.pause();
+      el.src = '';
+    }
+    if (audioObjectUrlRef.current) {
+      URL.revokeObjectURL(audioObjectUrlRef.current);
+      audioObjectUrlRef.current = null;
+    }
+    setIsPlaying(false);
+    setPlaybackTimeMs(0);
+  };
+
+  // A start (mic permission prompt) or stop (final flush) takes a while. A second tap meanwhile
+  // must not run it again: that would open a second recorder nothing can stop any more.
+  const recordingBusyRef = useRef(false);
+
   const toggleRecording = async () => {
-    const startedSessionId = await onToggleRecording(note.id);
+    if (recordingBusyRef.current) return;
+    recordingBusyRef.current = true;
+    let startedSessionId: string | null = null;
+    try {
+      startedSessionId = await onToggleRecording(note.id);
+    } finally {
+      recordingBusyRef.current = false;
+    }
     if (startedSessionId) {
+      // The bar swaps its playback controls for recording ones: audio left running could not be
+      // stopped, would be picked up by the mic, and would replay (ghost) the ink being written.
+      unloadPlayback();
       setPlaybackSessionId(startedSessionId);
       setAudioBarOpen(true);
     }
   };
 
   const stopRecording = async () => {
-    await onStopRecording();
-    setDimCurtain(false);
+    if (recordingBusyRef.current) return;
+    recordingBusyRef.current = true;
+    try {
+      await onStopRecording();
+    } finally {
+      recordingBusyRef.current = false;
+      setDimCurtain(false);
+    }
   };
 
   const handleRenameAudioSession = (sessionId: string, nextName: string) => {
@@ -2656,50 +2706,82 @@ export function NoteEditor({
   const handleDeleteAudioSession = async (sessionId: string) => {
     const target = noteRef.current.audioSessions.find((s) => s.id === sessionId);
     if (!target) return;
-    if (audioElRef.current && audioElRef.current.dataset.sessionId === sessionId) {
-      audioElRef.current.pause();
-      audioElRef.current.src = '';
-      delete audioElRef.current.dataset.sessionId;
-      setIsPlaying(false);
-    }
+    unloadPlayback();
     const remaining = noteRef.current.audioSessions.filter((s) => s.id !== sessionId);
     onUpdateNote({
       ...noteRef.current,
       updatedAt: Date.now(),
       audioSessions: remaining,
     });
-    await quireStorage.deleteBlob(target.blobKey);
     setPlaybackSessionId(remaining[0]?.id ?? null);
     if (remaining.length === 0) setAudioBarOpen(false);
     onToast(`Deleted audio "${target.name}"`);
+    // Conflict copies made by a .quire import point at the same audio file, so it may only go
+    // with its last user. If that cannot be established it stays: blob GC reclaims orphans.
+    try {
+      const noteId = noteRef.current.id;
+      const others = await quireStorage.loadNoteSummaries();
+      const stillUsed = others.some(
+        (n) => n.id !== noteId && n.audioSessions?.some((s) => s.blobKey === target.blobKey)
+      );
+      if (!stillUsed) await quireStorage.deleteBlob(target.blobKey);
+    } catch {
+      // The recording is already gone from the note; only its storage is still held.
+    }
   };
 
   const handleDownloadAudioSession = async (sessionId: string) => {
     const target = noteRef.current.audioSessions.find((s) => s.id === sessionId);
     if (!target) return;
-    const bytes = await quireStorage.loadBlob(target.blobKey);
-    if (!bytes) {
-      onToast('Audio recording data not found.');
-      return;
+    try {
+      const bytes = await quireStorage.loadBlob(target.blobKey);
+      if (!bytes) {
+        onToast('Audio recording data not found.');
+        return;
+      }
+      const { shareOrDownloadFile } = await import('../engine/exportEngine');
+      const ext = target.mimeType.includes('mp4') ? 'm4a' : 'webm';
+      const safe = target.name.replace(/[^a-z0-9\-_ ]/gi, '_').slice(0, 48) || 'recording';
+      await shareOrDownloadFile(bytes, `${safe}.${ext}`, target.mimeType, false);
+      onToast(`Exported "${target.name}.${ext}"`);
+    } catch (err) {
+      onToast(`Could not export audio: ${(err as Error)?.message || 'storage error'}`);
     }
-    const { shareOrDownloadFile } = await import('../engine/exportEngine');
-    const ext = target.mimeType.includes('mp4') ? 'm4a' : 'webm';
-    const safe = target.name.replace(/[^a-z0-9\-_ ]/gi, '_').slice(0, 48) || 'recording';
-    await shareOrDownloadFile(bytes, `${safe}.${ext}`, target.mimeType, false);
-    onToast(`Exported "${target.name}.${ext}"`);
   };
 
   const ensurePlaybackAudioLoaded = async (sessionId: string): Promise<HTMLAudioElement | null> => {
     const session = noteRef.current.audioSessions.find((s) => s.id === sessionId);
     if (!session) return null;
     if (!audioElRef.current) {
-      audioElRef.current = new Audio();
-      audioElRef.current.onended = () => setIsPlaying(false);
+      const created = new Audio();
+      created.onended = () => setIsPlaying(false);
+      // iPadOS pauses media by itself (screen lock, app switch, calls, unplugged headphones) and
+      // may resume it afterwards: follow the element, or the replay stays stuck over the page.
+      created.onpause = () => setIsPlaying(false);
+      created.onplay = () => setIsPlaying(true);
+      created.onerror = () => {
+        if (!created.dataset.sessionId) return;
+        delete created.dataset.sessionId; // Reload from storage on the next attempt
+        setIsPlaying(false);
+      };
+      audioElRef.current = created;
     }
     const el = audioElRef.current;
+    const seq = ++audioLoadSeqRef.current;
     if (el.dataset.sessionId !== sessionId) {
-      const bytes = await quireStorage.loadBlob(session.blobKey);
-      if (!bytes) return null;
+      el.pause();
+      let bytes: Uint8Array | null = null;
+      let failure = 'Audio recording data not found.';
+      try {
+        bytes = await quireStorage.loadBlob(session.blobKey);
+      } catch (err) {
+        failure = `Could not load audio: ${(err as Error)?.message || 'storage error'}`;
+      }
+      if (seq !== audioLoadSeqRef.current) return null;
+      if (!bytes || bytes.byteLength === 0) {
+        onToast(failure);
+        return null;
+      }
       if (audioObjectUrlRef.current) {
         URL.revokeObjectURL(audioObjectUrlRef.current);
       }
@@ -2713,7 +2795,28 @@ export function NoteEditor({
     return el;
   };
 
+  const startPlayback = async (el: HTMLAudioElement) => {
+    try {
+      await el.play();
+      setIsPlaying(!el.paused);
+    } catch (err) {
+      const reason = (err as Error).name;
+      // Paused or given a new source before it started: whoever did that owns the state now.
+      if (reason === 'AbortError') return;
+      setIsPlaying(false);
+      onToast(
+        reason === 'NotAllowedError'
+          ? 'Audio is ready. Tap play to start it.'
+          : 'This recording could not be played.'
+      );
+    }
+  };
+
   const jumpAudioToStroke = async (sessionId: string, startAudioMs: number) => {
+    // While recording, the bar has no control that could stop the playback again.
+    if (isRecordingThisNote) return;
+    // Ink outlives a deleted recording; selecting that one would leave Play without a target.
+    if (!noteRef.current.audioSessions.some((s) => s.id === sessionId)) return;
     setPlaybackSessionId(sessionId);
     setAudioBarOpen(true);
     const el = await ensurePlaybackAudioLoaded(sessionId);
@@ -2721,21 +2824,21 @@ export function NoteEditor({
     const targetSec = Math.max(0, (startAudioMs - settings.audioPreRollMs) / 1000);
     el.currentTime = targetSec;
     setPlaybackTimeMs(targetSec * 1000);
-    await el.play().catch(() => {});
-    setIsPlaying(true);
+    await startPlayback(el);
   };
 
   const togglePlayback = async () => {
-    const sid = playbackSessionId ?? note.audioSessions[0]?.id;
+    // The recording the bar shows: the stored id may be unset or no longer exist
+    const sid = activeSession?.id;
     if (!sid) return;
+    if (sid !== playbackSessionId) setPlaybackSessionId(sid);
     const el = await ensurePlaybackAudioLoaded(sid);
     if (!el) return;
     if (isPlaying) {
       el.pause();
       setIsPlaying(false);
     } else {
-      await el.play().catch(() => {});
-      setIsPlaying(true);
+      await startPlayback(el);
     }
   };
 
@@ -2753,7 +2856,19 @@ export function NoteEditor({
     const page = note.pages.find((p) => p.pageId === targetPageId) ?? note.pages[activePageIndex];
     if (!page) return;
     const blobKey = `img_${createId('blob')}`;
-    await quireStorage.saveBlob(blobKey, file);
+    try {
+      await quireStorage.saveBlob(blobKey, file);
+    } catch (err) {
+      onToast(`Could not insert image: ${(err as Error)?.message || 'storage error'}`);
+      return;
+    }
+    if (unmountedRef.current) {
+      // `noteRef` stopped following the note when this editor closed. Saving that snapshot would
+      // overwrite anything written since, e.g. ink added after opening the note again.
+      onToast('Image not inserted: the note was closed before it was saved.');
+      void quireStorage.deleteBlob(blobKey).catch(() => {});
+      return;
+    }
     const newImg: ImageItem = {
       id: createId('img'),
       pageId: page.pageId,
@@ -3273,7 +3388,11 @@ export function NoteEditor({
                   <select
                     aria-label="Select audio recording"
                     value={activeSession.id}
-                    onChange={(e) => setPlaybackSessionId((e.target as HTMLSelectElement).value)}
+                    onChange={(e) => {
+                      // The player still holds the previous recording
+                      unloadPlayback();
+                      setPlaybackSessionId((e.target as HTMLSelectElement).value);
+                    }}
                     style={{
                       padding: '3px 6px',
                       borderRadius: '6px',
@@ -3420,19 +3539,22 @@ export function NoteEditor({
       )}
 
       {/* OLED Battery-Saver Dim Curtain while Wake Lock Recording is Active */}
-      {dimCurtain && (
+      {dimCurtain && isRecordingThisNote && (
         <div
           class="oled-dim-curtain"
           onPointerDown={() => setDimCurtain(false)}
           role="button"
           tabIndex={0}
         >
-          <span class="rec-dot" />
+          {recordingState === 'recording' && <span class="rec-dot" />}
           <div style={{ fontFamily: 'var(--font-mono)', fontSize: '26px' }}>
             {formatDuration(recordingElapsedMs)}
           </div>
           <div style={{ fontSize: '13px', opacity: 0.72 }}>
-            Recording audio safely (10s OPFS flush). Tap or touch Pencil anywhere to wake.
+            {/* The curtain covers the toast that announces an interruption */}
+            {recordingState === 'recording'
+              ? 'Recording audio safely (10s OPFS flush). Tap or touch Pencil anywhere to wake.'
+              : 'Recording is PAUSED. Tap anywhere to wake, then tap Resume.'}
           </div>
         </div>
       )}
