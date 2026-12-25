@@ -392,12 +392,15 @@ export function App() {
   // App-level recording elapsed timer
   useEffect(() => {
     if (recordingState !== 'recording') return;
-    const id = window.setInterval(() => {
-      if (audioRecorderRef.current) {
-        setRecordingElapsedMs(audioRecorderRef.current.getElapsedMs());
-      }
-    }, 200);
-    return () => window.clearInterval(id);
+    // The clock shows whole seconds and each tick re-renders the editor, so wake once per second.
+    let id = 0;
+    const tick = () => {
+      const ms = audioRecorderRef.current?.getElapsedMs();
+      if (ms !== undefined) setRecordingElapsedMs(ms);
+      id = window.setTimeout(tick, Math.max(50, 1000 - ((ms ?? 0) % 1000)));
+    };
+    tick();
+    return () => window.clearTimeout(id);
   }, [recordingState]);
 
   const [systemPrefersDark, setSystemPrefersDark] = useState<boolean>(getSystemPrefersDark);
