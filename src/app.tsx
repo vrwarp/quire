@@ -118,6 +118,8 @@ export function App() {
 
   // App-level persistent audio recorder (never drops mic when navigating to Library / other notes)
   const audioRecorderRef = useRef<AudioSyncRecorder | null>(null);
+  const recordingStartingRef = useRef(false);
+  const stoppingRecordingRef = useRef<Promise<void> | null>(null);
   const [recordingState, setRecordingState] = useState<RecordingState>('idle');
   const [recordingNoteId, setRecordingNoteId] = useState<string | null>(null);
   const [recordingSessionId, setRecordingSessionId] = useState<string | null>(null);
@@ -418,13 +420,16 @@ export function App() {
   // App-level Audio Recording handlers (survive navigation across Library & other notes)
   const handleToggleRecording = useCallback(
     async (noteId: string): Promise<string | null> => {
+      // One microphone at a time: a second start would orphan the first recorder with its mic open
+      if (recordingStartingRef.current || stoppingRecordingRef.current) return null;
       if (recordingState === 'idle') {
-        const target =
-          activeNoteRef.current?.id === noteId
-            ? activeNoteRef.current
-            : await loadLatestNote(noteId);
-        if (!target) return null;
+        recordingStartingRef.current = true;
         try {
+          const target =
+            activeNoteRef.current?.id === noteId
+              ? activeNoteRef.current
+              : await loadLatestNote(noteId);
+          if (!target) return null;
           const rec = new AudioSyncRecorder({
             onInterruption: (reason) => {
               setRecordingState('paused');
@@ -463,7 +468,7 @@ export function App() {
           const latest =
             activeNoteRef.current?.id === noteId
               ? activeNoteRef.current
-              : ((await loadLatestNote(noteId)) ?? target);
+              : ((await loadLatestNote(noteId).catch(() => null)) ?? target);
           setRecordingState('recording');
           setRecordingNoteId(noteId);
           setRecordingSessionId(session.id);
@@ -481,6 +486,8 @@ export function App() {
         } catch (err) {
           showToast(`Microphone unavailable: ${(err as Error).message}`);
           return null;
+        } finally {
+          recordingStartingRef.current = false;
         }
       } else if (recordingState === 'recording') {
         audioRecorderRef.current?.pause();
@@ -495,38 +502,42 @@ export function App() {
     [recordingState, persistNote, showToast, loadLatestNote]
   );
 
-  const handleStopRecording = useCallback(async () => {
+  const handleStopRecording = useCallback((): Promise<void> => {
     const rec = audioRecorderRef.current;
-    if (!rec) return;
-    const sid = rec.activeSessionId;
-    const nid = rec.activeNoteId;
-    const { durationMs, segments } = await rec.stop();
-    audioRecorderRef.current = null;
-    setRecordingState('idle');
-    setRecordingNoteId(null);
-    setRecordingSessionId(null);
-    setRecordingElapsedMs(0);
+    if (!rec) return Promise.resolve();
+    // A second tap joins the running stop: stopping twice would finalize the file before its last chunk
+    stoppingRecordingRef.current ??= (async () => {
+      const sid = rec.activeSessionId;
+      const nid = rec.activeNoteId;
+      const { durationMs, segments } = await rec.stop();
+      audioRecorderRef.current = null;
+      setRecordingState('idle');
+      setRecordingNoteId(null);
+      setRecordingSessionId(null);
+      setRecordingElapsedMs(0);
 
-    if (sid && nid) {
-      const target =
-        activeNoteRef.current?.id === nid
-          ? activeNoteRef.current
-          : await loadLatestNote(nid);
-      if (target) {
-        persistNote(
-          {
-            ...target,
-            updatedAt: Date.now(),
-            audioSessions: target.audioSessions.map((s) =>
-              s.id === sid ? { ...s, durationMs, segments } : s
-            ),
-          },
-          undefined,
-          true
-        );
+      if (sid && nid) {
+        const target =
+          activeNoteRef.current?.id === nid ? activeNoteRef.current : await loadLatestNote(nid);
+        if (target) {
+          persistNote(
+            {
+              ...target,
+              updatedAt: Date.now(),
+              audioSessions: target.audioSessions.map((s) =>
+                s.id === sid ? { ...s, durationMs, segments } : s
+              ),
+            },
+            undefined,
+            true
+          );
+        }
       }
-    }
-    showToast(`Saved audio recording (${formatDuration(durationMs)})`);
+      showToast(`Saved audio recording (${formatDuration(durationMs)})`);
+    })().finally(() => {
+      stoppingRecordingRef.current = null;
+    });
+    return stoppingRecordingRef.current;
   }, [persistNote, showToast, loadLatestNote]);
 
   const activeNotes = useMemo(() => noteSummaries.filter((n) => !n.deletedAt), [noteSummaries]);
