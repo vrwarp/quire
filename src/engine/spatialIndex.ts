@@ -29,7 +29,7 @@ export class PageSpatialIndex {
       this.strokeRef !== null &&
       strokes.length === this.strokeCount + 1 &&
       strokes.length > 1 &&
-      strokes[strokes.length - 2] === this.strokeRef[this.strokeCount - 1]
+      this.isUnchangedPrefix(strokes)
     ) {
       this.insert(strokes[strokes.length - 1]);
       this.strokeRef = strokes;
@@ -43,6 +43,19 @@ export class PageSpatialIndex {
     }
     this.strokeRef = strokes;
     this.strokeCount = strokes.length;
+  }
+
+  /**
+   * The index only syncs when something queries it, so several edits can hide between two syncs
+   * (move strokes with the lasso, then draw one more). Every earlier stroke has to be the same
+   * object, not just the last one, or moved strokes stay indexed at their old position.
+   */
+  private isUnchangedPrefix(strokes: VectorStroke[]): boolean {
+    const prev = this.strokeRef!;
+    for (let i = this.strokeCount - 1; i >= 0; i--) {
+      if (strokes[i] !== prev[i]) return false;
+    }
+    return true;
   }
 
   private insert(stroke: VectorStroke): void {
