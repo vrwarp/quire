@@ -577,31 +577,95 @@ export function pointInPolygon(x: number, y: number, polygon: Array<{ x: number;
   return inside;
 }
 
+let lassoEdgeBuf = new Float64Array(256 * 4);
+
 export function strokeInLasso(stroke: VectorStroke, polygon: Array<{ x: number; y: number }>): boolean {
-  if (polygon.length < 3 || stroke.points.length === 0) return false;
-  if (stroke.points.length === 1) {
-    return pointInPolygon(stroke.points[0].x, stroke.points[0].y, polygon);
+  const pts = stroke.points;
+  const vertexCount = polygon.length;
+  if (vertexCount < 3 || pts.length === 0) return false;
+  if (pts.length === 1) {
+    return pointInPolygon(pts[0].x, pts[0].y, polygon);
   }
+
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (let i = 0; i < pts.length; i++) {
+    const p = pts[i];
+    if (p.x < minX) minX = p.x;
+    if (p.y < minY) minY = p.y;
+    if (p.x > maxX) maxX = p.x;
+    if (p.y > maxY) maxY = p.y;
+  }
+
+  // A freehand lasso has 1,000+ vertices, so testing every stroke sample against every edge is
+  // O(samples x vertices) per stroke. Keep only the edges a rightward ray from this stroke can hit.
+  if (lassoEdgeBuf.length < vertexCount * 4) {
+    lassoEdgeBuf = new Float64Array(vertexCount * 4 * 2);
+  }
+  const edges = lassoEdgeBuf;
+  let edgeFloats = 0;
+  let mayCrossStroke = false;
+  let xj = polygon[vertexCount - 1].x;
+  let yj = polygon[vertexCount - 1].y;
+  for (let i = 0; i < vertexCount; i++) {
+    const xi = polygon[i].x;
+    const yi = polygon[i].y;
+    if (!((yi > maxY && yj > maxY) || (yi <= minY && yj <= minY))) {
+      // Slack for the 1e-9 divide guard in the crossing formula; near-flat edges are always kept
+      const slack = Math.abs(yj - yi) > 1e-6 ? Math.abs(xj - xi) * 0.002 + 1e-6 : Infinity;
+      if (!(Math.max(xi, xj) + slack < minX)) {
+        edges[edgeFloats] = xi;
+        edges[edgeFloats + 1] = yi;
+        edges[edgeFloats + 2] = xj;
+        edges[edgeFloats + 3] = yj;
+        edgeFloats += 4;
+        if (!(Math.min(xi, xj) - slack > maxX)) mayCrossStroke = true;
+      }
+    }
+    xj = xi;
+    yj = yi;
+  }
+  if (edgeFloats === 0) return false;
+
+  const inside = (x: number, y: number): boolean => {
+    let odd = false;
+    for (let e = 0; e < edgeFloats; e += 4) {
+      const yi = edges[e + 1];
+      const yk = edges[e + 3];
+      if (yi > y !== yk > y) {
+        const xi = edges[e];
+        if (x < ((edges[e + 2] - xi) * (y - yi)) / (yk - yi + 1e-9) + xi) odd = !odd;
+      }
+    }
+    return odd;
+  };
+
+  // No edge reaches the stroke's bounds: the whole stroke is on one side of the lasso
+  if (!mayCrossStroke) return inside(pts[0].x, pts[0].y);
 
   let hits = 0;
   let checked = 0;
 
-  for (let i = 0; i < stroke.points.length - 1; i++) {
-    const a = stroke.points[i];
-    const b = stroke.points[i + 1];
-    const segLen = Math.hypot(b.x - a.x, b.y - a.y);
-    const subSteps = Math.max(1, Math.min(24, Math.ceil(segLen / 10)));
+  for (let i = 0; i < pts.length - 1; i++) {
+    const a = pts[i];
+    const b = pts[i + 1];
+    const dx = b.x - a.x;
+    const dy = b.y - a.y;
+    const subSteps =
+      dx * dx + dy * dy < 99.9 ? 1 : Math.max(1, Math.min(24, Math.ceil(Math.hypot(dx, dy) / 10)));
     for (let s = 0; s < subSteps; s++) {
       const t = s / subSteps;
       checked++;
-      if (pointInPolygon(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, polygon)) {
+      if (inside(a.x + dx * t, a.y + dy * t)) {
         hits++;
       }
     }
   }
-  const last = stroke.points[stroke.points.length - 1];
+  const last = pts[pts.length - 1];
   checked++;
-  if (pointInPolygon(last.x, last.y, polygon)) {
+  if (inside(last.x, last.y)) {
     hits++;
   }
 

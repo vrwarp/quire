@@ -2,10 +2,13 @@ import { describe, expect, it } from 'vitest';
 import {
   buildStrokeOutline,
   buildStrokeOutlineCoords,
+  computeBBox,
   densifyStrokePoints,
+  pointInPolygon,
   strokeHalfWidth,
+  strokeInLasso,
 } from '../src/engine/inkMath';
-import type { StrokePoint } from '../src/types';
+import type { StrokePoint, VectorStroke } from '../src/types';
 
 // Straightforward reference implementations the optimised code in inkMath.ts must match.
 function refDensify(points: StrokePoint[], subdivisions = 3): StrokePoint[] {
@@ -172,6 +175,37 @@ function refOutline(
   return { left, right };
 }
 
+function refStrokeInLasso(stroke: VectorStroke, polygon: Array<{ x: number; y: number }>): boolean {
+  if (polygon.length < 3 || stroke.points.length === 0) return false;
+  if (stroke.points.length === 1) {
+    return pointInPolygon(stroke.points[0].x, stroke.points[0].y, polygon);
+  }
+
+  let hits = 0;
+  let checked = 0;
+
+  for (let i = 0; i < stroke.points.length - 1; i++) {
+    const a = stroke.points[i];
+    const b = stroke.points[i + 1];
+    const segLen = Math.hypot(b.x - a.x, b.y - a.y);
+    const subSteps = Math.max(1, Math.min(24, Math.ceil(segLen / 10)));
+    for (let s = 0; s < subSteps; s++) {
+      const t = s / subSteps;
+      checked++;
+      if (pointInPolygon(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, polygon)) {
+        hits++;
+      }
+    }
+  }
+  const last = stroke.points[stroke.points.length - 1];
+  checked++;
+  if (pointInPolygon(last.x, last.y, polygon)) {
+    hits++;
+  }
+
+  return checked > 0 && hits / checked >= 0.45;
+}
+
 function makeRandom(seed: number): () => number {
   let state = seed;
   return () => {
@@ -201,6 +235,18 @@ function randomStroke(rnd: () => number, count: number, step: number, flatPressu
     y += Math.sin(heading) * len;
   }
   return pts;
+}
+
+function makeStroke(points: StrokePoint[], width = 3): VectorStroke {
+  return {
+    id: 's',
+    pageId: 'p',
+    tool: 'pen',
+    color: '#18181b',
+    width,
+    points,
+    bbox: computeBBox(points, width),
+  };
 }
 
 function expectClose(actual: number[], expected: number[]): void {
@@ -244,5 +290,35 @@ describe('inkMath performance rewrites stay equivalent', () => {
     const a = buildStrokeOutlineCoords(small, 4, false);
     expect(a.count).toBe(first.left.length);
     expect(buildStrokeOutlineCoords(small, 4, false).left).toBe(a.left);
+  });
+
+  it('selects exactly the same strokes with a freeform lasso', () => {
+    const rnd = makeRandom(23);
+    let selected = 0;
+    for (let k = 0; k < 150; k++) {
+      // Every other round snaps to a grid so vertices, samples and edges coincide exactly
+      const snap = (v: number) => (k % 2 === 0 ? v : Math.round(v / 10) * 10);
+      const cx = rnd() * 600;
+      const cy = rnd() * 800;
+      const radius = 40 + rnd() * 300;
+      const vertices = 3 + Math.floor(rnd() * 90);
+      const lasso = Array.from({ length: vertices }, (_, i) => {
+        const a = (i / vertices) * Math.PI * 2;
+        const r = radius * (0.75 + 0.25 * Math.sin(a * 5) + rnd() * 0.05);
+        return { x: snap(cx + Math.cos(a) * r), y: snap(cy + Math.sin(a) * r) };
+      });
+      for (let j = 0; j < 40; j++) {
+        const pts = randomStroke(rnd, j % 25, STEPS[j % 4], true).map((p) => ({
+          ...p,
+          x: snap(p.x),
+          y: snap(p.y),
+        }));
+        const stroke = makeStroke(pts);
+        const want = refStrokeInLasso(stroke, lasso);
+        expect(strokeInLasso(stroke, lasso)).toBe(want);
+        if (want) selected++;
+      }
+    }
+    expect(selected).toBeGreaterThan(200);
   });
 });
