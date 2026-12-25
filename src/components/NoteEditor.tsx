@@ -1532,6 +1532,37 @@ export function NoteEditor({
   // stroke now. Window capture runs ahead of App's own hidden/pagehide listeners, which flush saves.
   const settleInterruptedStrokeRef = useRef(settleInterruptedStroke);
   settleInterruptedStrokeRef.current = settleInterruptedStroke;
+
+  /** Finishes a gesture whose pointerup did not reach the page slot it started on. */
+  const finishStrayGesture = (e: PointerEvent) => {
+    if (e.pointerType === 'pen' && palmGuardRef.current.isPenActive()) {
+      palmGuardRef.current.notePenUp();
+    }
+    const cancelled = e.type === 'pointercancel';
+    const active = activeStrokeRef.current;
+    if (active) {
+      if (active.pointerId === e.pointerId) handlePointerUp(e, active.page, active.pageEl, cancelled);
+      return;
+    }
+    const drag = lassoDragRef.current;
+    if (!drag.active || drag.pointerId !== e.pointerId || !drag.pageEl) return;
+    const page = noteRef.current.pages.find((p) => p.pageId === lassoPageId);
+    if (page) handlePointerUp(e, page, drag.pageEl, cancelled);
+    else drag.active = false;
+  };
+  const finishStrayGestureRef = useRef(finishStrayGesture);
+  finishStrayGestureRef.current = finishStrayGesture;
+  useEffect(() => {
+    // Bubble phase: the slot's own handler runs first and normally leaves nothing to finish.
+    const onEnd = (e: PointerEvent) => finishStrayGestureRef.current(e);
+    window.addEventListener('pointerup', onEnd);
+    window.addEventListener('pointercancel', onEnd);
+    return () => {
+      window.removeEventListener('pointerup', onEnd);
+      window.removeEventListener('pointercancel', onEnd);
+    };
+  }, []);
+
   useEffect(() => {
     const onHidden = (e: Event) => {
       if (e.type === 'pagehide' || document.visibilityState === 'hidden') {
@@ -1958,6 +1989,8 @@ export function NoteEditor({
       const { offsetX, offsetY, pRect } = getPageOffsets(pageEl);
       const pt = { x: (e.clientX - pRect.left) / zoom, y: (e.clientY - pRect.top) / zoom };
       const paperTheme: PaperTheme = getEffectivePaperTheme(page);
+      // Without pointer capture the move can land on another page: its coordinates do not apply.
+      if (page.pageId !== lassoPageId) return;
       if (lassoDragRef.current.active) {
         if (lassoDragRef.current.pointerId !== e.pointerId) return;
         if (lassoDragRef.current.mode === 'resize') {
@@ -2034,7 +2067,8 @@ export function NoteEditor({
     // Active Eraser sweep + live 120 Hz circular cursor ring
     if (active.color === 'eraser') {
       const pt = toPageCoords(e.clientX, e.clientY);
-      applyEraserAt(page.pageId, pt.x, pt.y);
+      // Coordinates are relative to the page the sweep started on, so erase only there.
+      applyEraserAt(active.page.pageId, pt.x, pt.y);
       sendToWetWorker({
         type: 'eraser-cursor',
         offsetX: active.offsetX,
@@ -2116,6 +2150,9 @@ export function NoteEditor({
     // Finish Lasso selection or commit Lasso move/resize (never swallow the pointerup of a stroke
     // that was already down when the tool was switched to Lasso: its ink would be lost)
     if (tool === 'lasso' && activeStrokeRef.current?.pointerId !== e.pointerId) {
+      // Lifted over another page (no pointer capture): the window pointerup listeners finish the
+      // gesture on the page it belongs to.
+      if (page.pageId !== lassoPageId) return;
       if (lassoDragRef.current.active) {
         if (lassoDragRef.current.pointerId !== e.pointerId) return;
         const { dx, dy, scale, anchorX, anchorY } = lassoDragRef.current;

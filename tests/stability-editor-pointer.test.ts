@@ -169,6 +169,45 @@ describe('ink stroke lifecycle', () => {
   });
 });
 
+describe('gestures ending outside the page they started on', () => {
+  it('commits ink to the starting page when the pen lifts over another page', () => {
+    const pageId = mount();
+    fire(slot(), 'pointerdown', 10, 10);
+    fire(slot(), 'pointerup', 10, 10); // the first stroke appends a second page
+    expect(host.querySelectorAll('.page-slot')).toHaveLength(2);
+    fire(slot(0), 'pointerdown', 10, 50);
+    fire(slot(1), 'pointermove', 60, 60);
+    fire(slot(1), 'pointerup', 60, 60);
+    expect(strokesOf(pageId)).toHaveLength(2);
+    expect(strokesOf(current.pages[1].pageId)).toHaveLength(0);
+  });
+
+  it('commits ink when the pointerup lands outside every page', () => {
+    const pageId = mount();
+    fire(slot(), 'pointerdown', 10, 10);
+    fire(slot(), 'pointermove', 60, 60);
+    fire(document.body, 'pointerup', 60, 60);
+    expect(strokesOf(pageId)).toHaveLength(1);
+  });
+
+  it('erases only on the starting page', () => {
+    mount();
+    fire(slot(), 'pointerdown', 10, 10);
+    fire(slot(), 'pointerup', 10, 10);
+    fire(slot(1), 'pointerdown', 100, 100);
+    fire(slot(1), 'pointermove', 140, 100);
+    fire(slot(1), 'pointerup', 140, 100);
+    const second = current.pages[1].pageId;
+    const before = strokesOf(second);
+    expect(before).toHaveLength(1);
+    click('[aria-label="Eraser Tool"]');
+    fire(slot(0), 'pointerdown', 300, 300);
+    fire(slot(1), 'pointermove', 120, 100);
+    fire(slot(1), 'pointerup', 120, 100);
+    expect(strokesOf(second)).toBe(before);
+  });
+});
+
 describe('mouse gestures', () => {
   const mouse = { pointerType: 'mouse' };
 
