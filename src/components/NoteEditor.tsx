@@ -2489,6 +2489,94 @@ export function NoteEditor({
     setTool(nextTool);
   };
 
+  // PageSlot and FloatingToolbar are memo()'d: hand them callbacks that never change identity and
+  // read this render's handlers through a ref, or every tick, keystroke and scrolled-past page
+  // would re-render all 300 slots.
+  const handlers = {
+    onUpdateNote,
+    handlePointerDown,
+    handlePointerMove,
+    handlePointerUp,
+    handleInsertImageFile,
+    handleSelectPreset,
+    handleSelectUtilityTool,
+    getPenWidthFactor,
+    performUndo,
+    performRedo,
+  };
+  const handlersRef = useRef(handlers);
+  handlersRef.current = handlers;
+  const stable = useMemo(() => {
+    const updatePageTextBoxes = (pid: string, edit: (prev: TextBoxItem[]) => TextBoxItem[]) => {
+      const cur = noteRef.current;
+      handlersRef.current.onUpdateNote(
+        {
+          ...cur,
+          updatedAt: Date.now(),
+          textBoxesByPage: {
+            ...cur.textBoxesByPage,
+            [pid]: edit(cur.textBoxesByPage[pid] ?? []),
+          },
+        },
+        [pid]
+      );
+    };
+    const updatePageImages = (pid: string, edit: (prev: ImageItem[]) => ImageItem[]) => {
+      const cur = noteRef.current;
+      handlersRef.current.onUpdateNote(
+        {
+          ...cur,
+          updatedAt: Date.now(),
+          imagesByPage: { ...cur.imagesByPage, [pid]: edit(cur.imagesByPage[pid] ?? []) },
+        },
+        [pid]
+      );
+    };
+    return {
+      pointerDown: (e: PointerEvent, page: PageDescriptor, el: HTMLDivElement) =>
+        handlersRef.current.handlePointerDown(e, page, el),
+      pointerMove: (e: PointerEvent, page: PageDescriptor, el: HTMLDivElement) =>
+        handlersRef.current.handlePointerMove(e, page, el),
+      pointerUp: (e: PointerEvent, page: PageDescriptor, el: HTMLDivElement, cancelled?: boolean) =>
+        handlersRef.current.handlePointerUp(e, page, el, cancelled),
+      updateTextBox: (pid: string, box: TextBoxItem) =>
+        updatePageTextBoxes(pid, (prev) => prev.map((b) => (b.id === box.id ? box : b))),
+      deleteTextBox: (pid: string, id: string) => {
+        updatePageTextBoxes(pid, (prev) => prev.filter((b) => b.id !== id));
+        setSelectedTextBoxId(null);
+      },
+      updateImage: (pid: string, img: ImageItem) =>
+        updatePageImages(pid, (prev) => prev.map((i) => (i.id === img.id ? img : i))),
+      deleteImage: (pid: string, id: string) => {
+        updatePageImages(pid, (prev) => prev.filter((i) => i.id !== id));
+        setSelectedImageId(null);
+      },
+      jumpToPdfPage: (pdfPageNum: number) => {
+        const targetIdx = noteRef.current.pages.findIndex(
+          (p) => p.source.kind === 'pdf' && p.source.pdfPageNumber === pdfPageNum
+        );
+        if (targetIdx >= 0) {
+          const slot = scrollerRef.current?.querySelector<HTMLElement>(
+            `[data-page-index="${targetIdx}"]`
+          );
+          slot?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        }
+      },
+      dropFile: (file: File, pid: string, xPt: number, yPt: number) => {
+        if (file.type.startsWith('image/')) {
+          void handlersRef.current.handleInsertImageFile(file, pid, xPt, yPt);
+        }
+      },
+      getPenWidthFactor: () => handlersRef.current.getPenWidthFactor(),
+      selectPreset: (preset: ToolPreset, skipSettingsUpdate?: boolean) =>
+        handlersRef.current.handleSelectPreset(preset, skipSettingsUpdate),
+      selectUtilityTool: (next: 'eraser' | 'lasso' | 'text' | 'pan') =>
+        handlersRef.current.handleSelectUtilityTool(next),
+      undo: () => handlersRef.current.performUndo(),
+      redo: () => handlersRef.current.performRedo(),
+    };
+  }, []);
+
   return (
     <div ref={editorShellRef} class="editor-shell">
       {/* Top Editor Header */}
@@ -2729,13 +2817,13 @@ export function NoteEditor({
         activePreset={activePreset}
         activePagePaperTheme={activePagePaperTheme}
         zoom={zoom}
-        getPenWidthFactor={getPenWidthFactor}
+        getPenWidthFactor={stable.getPenWidthFactor}
         closePopoverSignal={closePopoverSignal}
-        onSelectPreset={handleSelectPreset}
-        onSelectUtilityTool={handleSelectUtilityTool}
+        onSelectPreset={stable.selectPreset}
+        onSelectUtilityTool={stable.selectUtilityTool}
         onUpdateSettings={onUpdateSettings}
-        onUndo={() => performUndo()}
-        onRedo={() => performRedo()}
+        onUndo={stable.undo}
+        onRedo={stable.redo}
       />
 
       {/* Lasso Contextual Actions */}
@@ -2820,85 +2908,17 @@ export function NoteEditor({
                   selectedImageId={selectedImageId}
                   replaySessionId={isPlaying ? playbackSessionId : null}
                   replayTimeMs={playbackTimeMs}
-                  onPointerDown={handlePointerDown}
-                  onPointerMove={handlePointerMove}
-                  onPointerUp={handlePointerUp}
+                  onPointerDown={stable.pointerDown}
+                  onPointerMove={stable.pointerMove}
+                  onPointerUp={stable.pointerUp}
                   onSelectTextBox={setSelectedTextBoxId}
-                  onUpdateTextBox={(pid, box) => {
-                    const prev = noteRef.current.textBoxesByPage[pid] ?? [];
-                    onUpdateNote(
-                      {
-                        ...noteRef.current,
-                        updatedAt: Date.now(),
-                        textBoxesByPage: {
-                          ...noteRef.current.textBoxesByPage,
-                          [pid]: prev.map((b) => (b.id === box.id ? box : b)),
-                        },
-                      },
-                      [pid]
-                    );
-                  }}
-                  onDeleteTextBox={(pid, id) => {
-                    const prev = noteRef.current.textBoxesByPage[pid] ?? [];
-                    onUpdateNote(
-                      {
-                        ...noteRef.current,
-                        updatedAt: Date.now(),
-                        textBoxesByPage: {
-                          ...noteRef.current.textBoxesByPage,
-                          [pid]: prev.filter((b) => b.id !== id),
-                        },
-                      },
-                      [pid]
-                    );
-                    setSelectedTextBoxId(null);
-                  }}
+                  onUpdateTextBox={stable.updateTextBox}
+                  onDeleteTextBox={stable.deleteTextBox}
                   onSelectImage={setSelectedImageId}
-                  onUpdateImage={(pid, img) => {
-                    const prev = noteRef.current.imagesByPage[pid] ?? [];
-                    onUpdateNote(
-                      {
-                        ...noteRef.current,
-                        updatedAt: Date.now(),
-                        imagesByPage: {
-                          ...noteRef.current.imagesByPage,
-                          [pid]: prev.map((i) => (i.id === img.id ? img : i)),
-                        },
-                      },
-                      [pid]
-                    );
-                  }}
-                  onDeleteImage={(pid, id) => {
-                    const prev = noteRef.current.imagesByPage[pid] ?? [];
-                    onUpdateNote(
-                      {
-                        ...noteRef.current,
-                        updatedAt: Date.now(),
-                        imagesByPage: {
-                          ...noteRef.current.imagesByPage,
-                          [pid]: prev.filter((i) => i.id !== id),
-                        },
-                      },
-                      [pid]
-                    );
-                    setSelectedImageId(null);
-                  }}
-                  onJumpToPdfPage={(pdfPageNum) => {
-                    const targetIdx = note.pages.findIndex(
-                      (p) => p.source.kind === 'pdf' && p.source.pdfPageNumber === pdfPageNum
-                    );
-                    if (targetIdx >= 0) {
-                      const slot = scrollerRef.current?.querySelector<HTMLElement>(
-                        `[data-page-index="${targetIdx}"]`
-                      );
-                      slot?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-                    }
-                  }}
-                  onDropFile={(file, pid, xPt, yPt) => {
-                    if (file.type.startsWith('image/')) {
-                      void handleInsertImageFile(file, pid, xPt, yPt);
-                    }
-                  }}
+                  onUpdateImage={stable.updateImage}
+                  onDeleteImage={stable.deleteImage}
+                  onJumpToPdfPage={stable.jumpToPdfPage}
+                  onDropFile={stable.dropFile}
                 />
               );
             })}
