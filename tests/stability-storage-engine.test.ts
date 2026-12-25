@@ -111,6 +111,8 @@ describe('window lock handoff', () => {
     await quireStorage.init();
     await quireStorage.pauseForLockHandoff();
     const chunk = quireStorage.appendBlobChunk('audio_1', new Uint8Array([1, 2, 3]));
+    chunk.catch(() => {});
+    await new Promise((r) => setTimeout(r, 5));
     await quireStorage.resumeAfterLockHandoff();
     await expect(chunk).resolves.toBeNull();
     expect(FakeWorker.calls.slice(-2)).toEqual(['resume', 'appendBlobChunk']);
@@ -131,5 +133,43 @@ describe('window lock handoff', () => {
     await vi.runAllTimersAsync();
     await expect(resumed).resolves.toBeUndefined();
     expect(FakeWorker.instances[0].paused).toBe(false);
+  });
+});
+
+describe('init', () => {
+  it('settles when the worker script fails to load', async () => {
+    const { quireStorage } = await freshStorage();
+    FakeWorker.handler = () => new Promise(() => {});
+    vi.useFakeTimers();
+    let settled = false;
+    void quireStorage.init().then(() => (settled = true));
+    for (let i = 0; i < 6; i++) {
+      FakeWorker.instances.at(-1)?.onerror?.({ message: '' });
+      await vi.advanceTimersByTimeAsync(2000);
+    }
+    expect(settled).toBe(true);
+    expect(FakeWorker.instances.every((w) => w.terminated)).toBe(true);
+  });
+
+  it('retries with a fresh worker while the OPFS handles are still locked', async () => {
+    const { quireStorage } = await freshStorage();
+    let failures = 2;
+    FakeWorker.handler = (method) => {
+      if (method === 'init' && failures-- > 0) throw new Error('The object can not be modified.');
+      return method === 'getMeta' ? true : null;
+    };
+    vi.useFakeTimers();
+    const init = quireStorage.init();
+    await vi.runAllTimersAsync();
+    await init;
+    expect(FakeWorker.instances.map((w) => w.terminated)).toEqual([true, true, false]);
+    await quireStorage.saveNote(makeNote('n1'));
+    expect(FakeWorker.calls.at(-1)).toBe('saveNote');
+  });
+
+  it('does not wait for the persistent-storage permission prompt', async () => {
+    stubOpfs({ persist: () => new Promise(() => {}) });
+    const { quireStorage } = await freshStorage();
+    await expect(quireStorage.init()).resolves.toBeUndefined();
   });
 });

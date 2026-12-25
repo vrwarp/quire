@@ -34,6 +34,7 @@ const STORE_META = 'meta';
 
 // Backoff while another window (or the page we just reloaded from) still holds the OPFS handles
 const LOCK_RETRY_DELAYS_MS = [250, 750, 1500];
+const WORKER_LOAD_ERROR = 'Storage worker failed to load';
 
 function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
@@ -304,6 +305,54 @@ class QuireStorage {
     return this.initPromise;
   }
 
+  private async startWorker(): Promise<void> {
+    const worker = new Worker(new URL('../workers/storage.worker.ts', import.meta.url), {
+      type: 'module',
+      name: 'quire-storage-worker',
+    });
+    let ready = false;
+    worker.onmessage = (ev: MessageEvent<StorageRpcResponse>) => {
+      const { id, ok, result, error } = ev.data;
+      const entry = this.pendingRpc.get(id);
+      if (!entry) return;
+      this.pendingRpc.delete(id);
+      if (ok) entry.resolve(result);
+      else entry.reject(new Error(error || 'Storage worker RPC error'));
+    };
+    worker.onerror = (ev) => {
+      logDiagnostic('error', 'storage.worker', 'Worker runtime error', ev.message);
+      // A worker whose script never loaded can't answer 'init': fail it instead of hanging launch
+      if (!ready) {
+        const pending = [...this.pendingRpc.values()];
+        this.pendingRpc.clear();
+        pending.forEach((entry) => entry.reject(new Error(WORKER_LOAD_ERROR)));
+      }
+    };
+    this.worker = worker;
+    await this.callWorker('init');
+    ready = true;
+  }
+
+  /**
+   * The previous page (reload) or another window can hold the exclusive OPFS handles for a moment.
+   * Falling back to IndexedDB then would open an empty library, so retry transient failures.
+   */
+  private async startWorkerWithRetry(): Promise<void> {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await this.startWorker();
+      } catch (err) {
+        // sqlite-wasm caches a failed VFS install, so every attempt needs a fresh worker
+        this.worker?.terminate();
+        this.worker = null;
+        const message = err instanceof Error ? err.message : String(err);
+        const transient = message === WORKER_LOAD_ERROR || /access handles? |AccessHandle is active|modif/i.test(message);
+        if (!transient || attempt >= LOCK_RETRY_DELAYS_MS.length) throw err;
+        await delay(LOCK_RETRY_DELAYS_MS[attempt]);
+      }
+    }
+  }
+
   private async doInit(): Promise<void> {
     await this.ensurePersistentStorage();
 
@@ -314,23 +363,7 @@ class QuireStorage {
 
     if (canUseWorkerOpfs) {
       try {
-        const worker = new Worker(new URL('../workers/storage.worker.ts', import.meta.url), {
-          type: 'module',
-          name: 'quire-storage-worker',
-        });
-        worker.onmessage = (ev: MessageEvent<StorageRpcResponse>) => {
-          const { id, ok, result, error } = ev.data;
-          const entry = this.pendingRpc.get(id);
-          if (!entry) return;
-          this.pendingRpc.delete(id);
-          if (ok) entry.resolve(result);
-          else entry.reject(new Error(error || 'Storage worker RPC error'));
-        };
-        worker.onerror = (ev) => {
-          logDiagnostic('error', 'storage.worker', 'Worker runtime error', ev.message);
-        };
-        this.worker = worker;
-        await this.callWorker('init');
+        await this.startWorkerWithRetry();
         this.backend = 'sqlite-opfs';
         this.privateModeWarning = false;
         logDiagnostic('info', 'storage', 'Initialized SQLite WASM (opfs-sahpool) + OPFS worker');
