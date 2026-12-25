@@ -66,11 +66,12 @@ class PdfEngine {
 
   private ensurePool(): WorkerSlot[] {
     this.ensureVisibilityTrim();
-    if (this.pool.length > 0) return this.pool;
+    if (this.pool.length >= this.poolSize) return this.pool;
     if (typeof Worker === 'undefined') {
       throw new Error('PDFTileWorker requires Web Workers');
     }
-    for (let i = 0; i < this.poolSize; i++) {
+    // Also refills slots lost to a crashed worker
+    for (let i = this.pool.length; i < this.poolSize; i++) {
       const worker = new Worker(new URL('../workers/pdf.worker.ts', import.meta.url), {
         type: 'module',
         name: `quire-pdf-worker-${i}`,
@@ -91,10 +92,23 @@ class PdfEngine {
       };
       worker.onerror = (ev) => {
         logDiagnostic('error', 'pdf.worker', `PDFTileWorker ${i} error`, ev.message);
+        this.retireSlot(slot);
       };
+      worker.onmessageerror = () => this.retireSlot(slot);
       this.pool.push(slot);
     }
     return this.pool;
+  }
+
+  /** Drops a dead worker, failing its outstanding calls so no import or tile render waits forever. */
+  private retireSlot(slot: WorkerSlot): void {
+    const idx = this.pool.indexOf(slot);
+    if (idx === -1) return;
+    this.pool.splice(idx, 1);
+    slot.worker.terminate();
+    const calls = [...slot.pending.values()];
+    slot.pending.clear();
+    for (const call of calls) call.reject(new Error('The PDF worker stopped unexpectedly. Please try again.'));
   }
 
   private pickSlot(blobKey?: string): WorkerSlot {
@@ -117,6 +131,10 @@ class PdfEngine {
   ): Promise<T> {
     const id = ++slot.rpcId;
     return new Promise<T>((resolve, reject) => {
+      if (!this.pool.includes(slot)) {
+        reject(new Error('The PDF worker stopped unexpectedly. Please try again.'));
+        return;
+      }
       slot.pending.set(id, {
         resolve: (v) => resolve(v as T),
         reject,
