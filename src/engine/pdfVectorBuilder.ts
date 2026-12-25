@@ -11,6 +11,7 @@ import {
   degrees,
   rgb,
   type PDFFont,
+  type PDFImage,
   type PDFRef,
 } from 'pdf-lib';
 import fontkit from '@pdf-lib/fontkit';
@@ -25,6 +26,8 @@ export interface VectorPdfBuildInput {
   includeBackground: boolean;
   pageIndices?: number[];
   unicodeFontBytes?: Uint8Array | null;
+  /** Used instead of `unicodeFontBytes`, and only once a line needs the Unicode font. */
+  loadUnicodeFont?: () => Promise<Uint8Array | null>;
   onProgress?: (pct: number, label: string) => void;
 }
 
@@ -182,7 +185,7 @@ async function prepareImageForPdf(
 
   if (typeof OffscreenCanvas !== 'undefined' && typeof createImageBitmap === 'function') {
     try {
-      const bmp = await createImageBitmap(new Blob([new Uint8Array(bytes)]));
+      const bmp = await createImageBitmap(new Blob([bytes as BlobPart]));
       const sx = Math.max(0, Math.round(crop.x * bmp.width));
       const sy = Math.max(0, Math.round(crop.y * bmp.height));
       const sw = Math.max(1, Math.min(bmp.width - sx, Math.round(crop.w * bmp.width)));
@@ -346,20 +349,27 @@ async function copySourcePages(
 }
 
 export async function buildVectorPdfBytes(input: VectorPdfBuildInput): Promise<Uint8Array> {
-  const { note, blobs, includeBackground, pageIndices, unicodeFontBytes, onProgress } = input;
+  const { note, blobs, includeBackground, pageIndices, onProgress } = input;
   const outPdf = await PDFDocument.create();
   outPdf.registerFontkit(fontkit);
   outPdf.setTitle(note.title);
   outPdf.setCreator('Quire Web v1.0 (120 Hz Vector Ink Engine)');
 
-  let unicodeFont: PDFFont | null = null;
-  if (unicodeFontBytes && unicodeFontBytes.byteLength > 0) {
+  // Fetching and parsing the 750 KB font is wasted on notes the standard fonts can encode.
+  let unicodeFont: PDFFont | null | undefined;
+  const getUnicodeFont = async (): Promise<PDFFont | null> => {
+    if (unicodeFont !== undefined) return unicodeFont;
+    unicodeFont = null;
     try {
-      unicodeFont = await outPdf.embedFont(unicodeFontBytes, { subset: true });
+      const bytes = input.unicodeFontBytes ?? (await input.loadUnicodeFont?.());
+      if (bytes && bytes.byteLength > 0) {
+        unicodeFont = await outPdf.embedFont(bytes, { subset: true });
+      }
     } catch {
-      unicodeFont = null;
+      // Fall back to rasterized text
     }
-  }
+    return unicodeFont;
+  };
 
   const helvetica = await outPdf.embedFont(StandardFonts.Helvetica);
   const helveticaBold = await outPdf.embedFont(StandardFonts.HelveticaBold);
@@ -367,6 +377,8 @@ export async function buildVectorPdfBytes(input: VectorPdfBuildInput): Promise<U
   const courier = await outPdf.embedFont(StandardFonts.Courier);
 
   const templateStreams = new Map<string, PDFRef>();
+  // Same image and crop on several pages (duplicated pages, logos): decode and store it once.
+  const embeddedImages = new Map<string, PDFImage>();
   // Remaining copied pages per source blob, in export order (null = blob missing).
   const copiedSourcePages = new Map<string, { pageCount: number; queue: PDFPage[] } | null>();
   const indices =
@@ -438,11 +450,17 @@ export async function buildVectorPdfBytes(input: VectorPdfBuildInput): Promise<U
       const rawBytes = blobs[img.blobKey];
       if (!rawBytes) continue;
       try {
-        const prepared = await prepareImageForPdf(rawBytes, img.crop);
-        if (!prepared) continue;
-        const embedded = prepared.isPng
-          ? await outPdf.embedPng(prepared.bytes)
-          : await outPdf.embedJpg(prepared.bytes);
+        const { x, y, w, h } = img.crop;
+        const imageKey = `${img.blobKey}|${x}|${y}|${w}|${h}`;
+        let embedded = embeddedImages.get(imageKey);
+        if (!embedded) {
+          const prepared = await prepareImageForPdf(rawBytes, img.crop);
+          if (!prepared) continue;
+          embedded = prepared.isPng
+            ? await outPdf.embedPng(prepared.bytes)
+            : await outPdf.embedJpg(prepared.bytes);
+          embeddedImages.set(imageKey, embedded);
+        }
         pdfPage.drawImage(embedded, {
           x: img.x,
           y: pageHeight - img.y - img.height,
@@ -553,8 +571,9 @@ export async function buildVectorPdfBytes(input: VectorPdfBuildInput): Promise<U
         let chosenFont: PDFFont | null = null;
         if (canFontEncode(stdFont, fullLine)) {
           chosenFont = stdFont;
-        } else if (unicodeFont && canFontEncode(unicodeFont, fullLine)) {
-          chosenFont = unicodeFont;
+        } else {
+          const unicode = await getUnicodeFont();
+          if (unicode && canFontEncode(unicode, fullLine)) chosenFont = unicode;
         }
 
         if (chosenFont) {

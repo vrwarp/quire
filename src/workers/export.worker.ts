@@ -217,14 +217,12 @@ self.onmessage = async (ev: MessageEvent<ExportWorkerRequest>) => {
       const pageIndices = params.pageIndices as number[] | undefined;
       const fontUrl = params.fontUrl as string | undefined;
 
-      emitProgress(5, 'Loading Unicode font…');
-      const unicodeFontBytes = await loadUnicodeFont(fontUrl);
       const pdfBytes = await buildVectorPdfBytes({
         note,
         blobs,
         includeBackground,
         pageIndices,
-        unicodeFontBytes,
+        loadUnicodeFont: () => loadUnicodeFont(fontUrl),
         onProgress: emitProgress,
       });
       self.postMessage({ id, ok: true, result: pdfBytes } satisfies ExportWorkerResponse, [
