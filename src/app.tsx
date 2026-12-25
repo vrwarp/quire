@@ -189,6 +189,11 @@ export function App() {
   const openNoteById = useCallback(
     async (noteId: string | null, pushHistory = true) => {
       const seq = ++navigationSeqRef.current;
+      // Page dialogs hold a page index of the note being left; on another note it hits the wrong page
+      setPageManagerPageIdx(null);
+      setExportPageIdx(null);
+      setJumpToPageRequest(null);
+      setConfirmDialog(null);
       flushPendingSaves();
       if (!noteId) {
         setActiveNoteId(null);
