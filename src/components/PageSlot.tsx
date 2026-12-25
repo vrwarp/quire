@@ -20,6 +20,7 @@ import {
 } from '../engine/paperTemplate';
 import { pdfEngine, type PdfLinkAnnotation } from '../engine/pdfEngine';
 import { quireStorage } from '../engine/storage';
+import { logDiagnostic } from '../engine/diagnostics';
 import { inputTraceRecorder } from '../engine/inputRecorder';
 import { ArbitrationDecision, InputTypeCode } from '../engine/inputRecorderProtocol';
 
@@ -31,6 +32,22 @@ function sameStrokeRefs(a: VectorStroke[], b: VectorStroke[]): boolean {
   }
   return true;
 }
+
+/**
+ * PDFs often carry scheme-less links ("www.example.com"). Used as-is they resolve against our own
+ * origin and open a second Quire that fights this one for the storage lock. Script-like schemes from
+ * hostile files are refused.
+ */
+function pdfLinkHref(url: string | undefined): string | undefined {
+  const raw = url?.trim();
+  if (!raw) return undefined;
+  if (/^(https?|mailto|tel):/i.test(raw)) return raw;
+  if (/^[a-z][a-z0-9+-]*:/i.test(raw)) return undefined;
+  return `https://${raw.replace(/^\/+/, '')}`;
+}
+
+/** Longest sub-tile edge: covers a 13" iPad viewport at 2x in either orientation. */
+const MAX_SUB_TILE_PX = 2800;
 
 interface PageSlotProps {
   page: PageDescriptor;
@@ -97,6 +114,14 @@ export function PageSlot({
   const hlCanvasRef = useRef<HTMLCanvasElement>(null);
   const penCanvasRef = useRef<HTMLCanvasElement>(null);
   const pdfBitmapRef = useRef<ImageBitmap | null>(null);
+  // Viewport sub-tile owned by this component (not by pdfEngine's LRU): we must close it
+  const pdfSubTileRef = useRef<{
+    bitmap: ImageBitmap;
+    leftPx: number;
+    topPx: number;
+    widthPx: number;
+    heightPx: number;
+  } | null>(null);
 
   const prevHlStateRef = useRef<{
     strokes: VectorStroke[];
@@ -119,6 +144,19 @@ export function PageSlot({
 
   const [pdfLinks, setPdfLinks] = useState<PdfLinkAnnotation[]>([]);
   const [imageUrls, setImageUrls] = useState<Record<string, string>>({});
+  // Bumped to redraw layers whose pixels, tile or 2D context were lost
+  const [redrawEpoch, setRedrawEpoch] = useState(0);
+
+  // No PDF tile to composite highlighters into: show their own layer instead
+  const [pdfTileMissing, setPdfTileMissing] = useState(false);
+  const pdfTileFailuresRef = useRef(0);
+
+  const redrawTimerRef = useRef(0);
+  const scheduleRedraw = useCallback(() => {
+    window.clearTimeout(redrawTimerRef.current);
+    redrawTimerRef.current = window.setTimeout(() => setRedrawEpoch((n) => n + 1), 1000);
+  }, []);
+  useEffect(() => () => window.clearTimeout(redrawTimerRef.current), []);
 
   const paperTheme: PaperTheme = effectivePaperTheme;
   const paperClass =
@@ -164,12 +202,23 @@ export function PageSlot({
     const pdfCanvas = pdfCanvasRef.current;
     const bitmap = pdfBitmapRef.current;
     if (!pdfCanvas || !bitmap) return;
+    if (bitmap.width === 0 || bitmap.height === 0) {
+      // The tile belongs to pdfEngine's LRU, which closes it on eviction and whenever the app is
+      // backgrounded. Drawing a closed bitmap throws (and sizing to it blanks the page), so keep
+      // the current pixels and fetch a fresh tile instead.
+      pdfBitmapRef.current = null;
+      setRedrawEpoch((n) => n + 1);
+      return;
+    }
     if (pdfCanvas.width !== bitmap.width || pdfCanvas.height !== bitmap.height) {
       pdfCanvas.width = bitmap.width;
       pdfCanvas.height = bitmap.height;
     }
     const ctx = pdfCanvas.getContext('2d');
-    if (!ctx) return;
+    if (!ctx) {
+      scheduleRedraw();
+      return;
+    }
     ctx.globalCompositeOperation = 'source-over';
     ctx.drawImage(bitmap, 0, 0);
     // In Night Canvas PDF mode, keep highlighters on the separate un-inverted hlCanvasRef layer
@@ -180,12 +229,45 @@ export function PageSlot({
       ctx.drawImage(hlCanvasRef.current, 0, 0, pdfCanvas.width, pdfCanvas.height);
       ctx.restore();
     }
+  }, [scheduleRedraw]);
+
+  // The sub-tile sits above the full-page canvas, so it needs the highlighters composited in too
+  const compositeSubTileWithHighlighters = useCallback((hasHighlighters: boolean, shouldInvert: boolean) => {
+    const subCanvas = pdfSubTileCanvasRef.current;
+    const tile = pdfSubTileRef.current;
+    const slot = slotRef.current;
+    if (!subCanvas || !tile || !slot) return;
+    const ctx = subCanvas.getContext('2d');
+    if (!ctx) return;
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.drawImage(tile.bitmap, 0, 0);
+    const hl = hlCanvasRef.current;
+    if (!shouldInvert && hasHighlighters && hl && hl.width > 1) {
+      const pageW = parseFloat(slot.style.width);
+      const pageH = parseFloat(slot.style.height);
+      if (!(pageW > 0) || !(pageH > 0)) return;
+      ctx.save();
+      ctx.globalCompositeOperation = 'multiply';
+      ctx.drawImage(
+        hl,
+        (tile.leftPx / pageW) * hl.width,
+        (tile.topPx / pageH) * hl.height,
+        (tile.widthPx / pageW) * hl.width,
+        (tile.heightPx / pageH) * hl.height,
+        0,
+        0,
+        subCanvas.width,
+        subCanvas.height
+      );
+      ctx.restore();
+    }
   }, []);
 
   // Render lazy PDF tile only when page is inside the visible ±2 virtualization window
   useEffect(() => {
     if (!isVisible || page.source.kind !== 'pdf') {
       pdfBitmapRef.current = null;
+      pdfTileFailuresRef.current = 0;
       return;
     }
     let cancelled = false;
@@ -194,11 +276,26 @@ export function PageSlot({
       2400 / Math.max(1, page.widthPt),
       2400 / Math.max(1, page.heightPt)
     );
-    const renderScale = Math.max(1, Math.min(zoom * dpr, maxScaleForPage));
+    // The page cap wins over the 1x floor: posters and CAD sheets can be 14400pt per side, and
+    // rasterizing those at 1x needs over 800 MB.
+    const renderScale = Math.min(Math.max(1, zoom * dpr), maxScaleForPage);
     const { blobKey, pdfPageNumber, rotation } = page.source;
 
     void pdfEngine.renderPageTile(blobKey, pdfPageNumber, renderScale, rotation).then((bitmap) => {
-      if (cancelled || !bitmap || !pdfCanvasRef.current) return;
+      if (cancelled || !pdfCanvasRef.current) return;
+      if (!bitmap) {
+        // Usually transient (PDFium out of memory, storage busy): retry with backoff, then give up
+        setPdfTileMissing(pdfBitmapRef.current === null);
+        if (pdfTileFailuresRef.current < 4) {
+          const delayMs = 1000 * 2 ** pdfTileFailuresRef.current++;
+          window.setTimeout(() => {
+            if (!cancelled) setRedrawEpoch((n) => n + 1);
+          }, delayMs);
+        }
+        return;
+      }
+      pdfTileFailuresRef.current = 0;
+      setPdfTileMissing(false);
       pdfBitmapRef.current = bitmap;
       compositePdfWithHighlighters((prevHlStateRef.current?.strokes.length ?? 0) > 0, invertPdf);
     });
@@ -210,11 +307,12 @@ export function PageSlot({
     // High-zoom crisp viewport sub-tile pass when zoom*dpr exceeds the 2400px full-page cap
     const subCanvas = pdfSubTileCanvasRef.current;
     if (subCanvas) {
-      if (zoom * dpr <= maxScaleForPage + 0.15) {
-        subCanvas.style.display = 'none';
-        subCanvas.width = 1;
-        subCanvas.height = 1;
-      } else {
+      // A sub-tile left from the previous zoom is positioned for that zoom: drop it right away
+      // instead of leaving misplaced PDF content up until (or unless) a replacement arrives.
+      subCanvas.style.display = 'none';
+      subCanvas.width = 1;
+      subCanvas.height = 1;
+      if (zoom * dpr > maxScaleForPage + 0.15) {
         const timer = window.setTimeout(() => {
           if (cancelled || !slotRef.current || !pdfSubTileCanvasRef.current) return;
           const rect = slotRef.current.getBoundingClientRect();
@@ -224,11 +322,20 @@ export function PageSlot({
           const visBottom = Math.min(rect.height, window.innerHeight - rect.top);
           if (visRight - visLeft < 16 || visBottom - visTop < 16) return;
 
-          const targetScale = Math.min(zoom * dpr, 6);
-          const xPx = Math.floor(visLeft * dpr);
-          const yPx = Math.floor(visTop * dpr);
-          const wPx = Math.min(2048, Math.ceil((visRight - visLeft) * dpr));
-          const hPx = Math.min(2048, Math.ceil((visBottom - visTop) * dpr));
+          // Fit the size and scale caps by lowering the tile's pixel density as a whole. Clamping
+          // the pixel rect or the scale on its own stretches or shifts the PDF under the ink.
+          const density = Math.min(
+            dpr,
+            6 / zoom,
+            MAX_SUB_TILE_PX / (visRight - visLeft),
+            MAX_SUB_TILE_PX / (visBottom - visTop)
+          );
+          const targetScale = zoom * density;
+          if (targetScale <= maxScaleForPage) return; // no sharper than the full-page tile
+          const xPx = Math.floor(visLeft * density);
+          const yPx = Math.floor(visTop * density);
+          const wPx = Math.ceil((visRight - visLeft) * density);
+          const hPx = Math.ceil((visBottom - visTop) * density);
 
           void pdfEngine
             .renderPageSubTile(blobKey, pdfPageNumber, targetScale, rotation, {
@@ -244,21 +351,29 @@ export function PageSlot({
                 return;
               }
               const sc = pdfSubTileCanvasRef.current;
+              const tile = {
+                bitmap: bmp,
+                leftPx: xPx / density,
+                topPx: yPx / density,
+                widthPx: wPx / density,
+                heightPx: hPx / density,
+              };
+              pdfSubTileRef.current = tile;
               sc.width = bmp.width;
               sc.height = bmp.height;
+              sc.style.left = `${tile.leftPx}px`;
+              sc.style.top = `${tile.topPx}px`;
+              sc.style.width = `${tile.widthPx}px`;
+              sc.style.height = `${tile.heightPx}px`;
+              compositeSubTileWithHighlighters((prevHlStateRef.current?.strokes.length ?? 0) > 0, invertPdf);
               sc.style.display = 'block';
-              sc.style.left = `${visLeft}px`;
-              sc.style.top = `${visTop}px`;
-              sc.style.width = `${visRight - visLeft}px`;
-              sc.style.height = `${visBottom - visTop}px`;
-              const sctx = sc.getContext('2d');
-              sctx?.drawImage(bmp, 0, 0);
-              bmp.close();
             });
         }, 140);
         return () => {
           cancelled = true;
           window.clearTimeout(timer);
+          pdfSubTileRef.current?.bitmap.close();
+          pdfSubTileRef.current = null;
         };
       }
     }
@@ -266,7 +381,37 @@ export function PageSlot({
     return () => {
       cancelled = true;
     };
-  }, [isVisible, page.source, page.widthPt, page.heightPt, zoom, invertPdf, compositePdfWithHighlighters]);
+  }, [
+    isVisible,
+    page.source,
+    page.widthPt,
+    page.heightPt,
+    zoom,
+    invertPdf,
+    redrawEpoch,
+    compositePdfWithHighlighters,
+    compositeSubTileWithHighlighters,
+  ]);
+
+  // WebKit frees a detached canvas' backing store only when it is garbage collected. Paging through
+  // a long note would pile up ~36 MB per page until Safari's canvas memory limit is hit and
+  // getContext() starts returning null (blank ink), so release the pixels as the page leaves.
+  useLayoutEffect(() => {
+    if (!isVisible) return;
+    const canvases = [
+      pdfCanvasRef.current,
+      pdfSubTileCanvasRef.current,
+      hlCanvasRef.current,
+      penCanvasRef.current,
+    ];
+    return () => {
+      for (const canvas of canvases) {
+        if (!canvas) continue;
+        canvas.width = 0;
+        canvas.height = 0;
+      }
+    };
+  }, [isVisible]);
 
   // Synchronously commit Dry Highlighter + Dry Pen updates BEFORE the next browser paint frame
   // (avoids Preact useEffect's rAF + setTimeout 2-frame blink and skips untouched layers in O(1))
@@ -295,7 +440,7 @@ export function PageSlot({
         sameStrokeRefs(prevHl.strokes, visibleHlStrokes);
 
       if (!hlUnchanged) {
-        renderDryHighlighterLayer(
+        const drawn = renderDryHighlighterLayer(
           hlCanvasRef.current,
           visibleHlStrokes,
           page.widthPt,
@@ -303,16 +448,22 @@ export function PageSlot({
           scale,
           paperTheme
         );
-        prevHlStateRef.current = {
-          strokes: visibleHlStrokes,
-          widthPt: page.widthPt,
-          heightPt: page.heightPt,
-          scale,
-          paperTheme,
-          invertPdf,
-        };
+        // Never record a layer as current when it was not drawn, or it would stay blank until the
+        // next edit or zoom: retry once Safari has had a chance to free canvas memory.
+        prevHlStateRef.current = drawn
+          ? {
+              strokes: visibleHlStrokes,
+              widthPt: page.widthPt,
+              heightPt: page.heightPt,
+              scale,
+              paperTheme,
+              invertPdf,
+            }
+          : null;
+        if (!drawn) scheduleRedraw();
         if (page.source.kind === 'pdf') {
           compositePdfWithHighlighters(visibleHlStrokes.length > 0, invertPdf);
+          compositeSubTileWithHighlighters(visibleHlStrokes.length > 0, invertPdf);
         }
       }
     }
@@ -356,8 +507,9 @@ export function PageSlot({
           }
         }
 
+        let drawn = didIncrementalAppend;
         if (!didIncrementalAppend) {
-          renderDryPenLayer(
+          drawn = renderDryPenLayer(
             penCanvasRef.current,
             visiblePenStrokes,
             page.widthPt,
@@ -371,15 +523,18 @@ export function PageSlot({
           );
         }
 
-        prevPenStateRef.current = {
-          strokes: visiblePenStrokes,
-          widthPt: page.widthPt,
-          heightPt: page.heightPt,
-          scale,
-          paperTheme,
-          replaySessionId,
-          replayTimeMs: replaySessionId ? replayTimeMs : 0,
-        };
+        prevPenStateRef.current = drawn
+          ? {
+              strokes: visiblePenStrokes,
+              widthPt: page.widthPt,
+              heightPt: page.heightPt,
+              scale,
+              paperTheme,
+              replaySessionId,
+              replayTimeMs: replaySessionId ? replayTimeMs : 0,
+            }
+          : null;
+        if (!drawn) scheduleRedraw();
       }
     }
   }, [
@@ -394,19 +549,49 @@ export function PageSlot({
     invertPdf,
     replaySessionId,
     replayTimeMs,
+    redrawEpoch,
+    scheduleRedraw,
     compositePdfWithHighlighters,
+    compositeSubTileWithHighlighters,
   ]);
+
+  // When the GPU process dies (memory pressure, backgrounding) the browser clears every 2D canvas and
+  // fires `contextrestored` on it: repaint, or the page's ink looks deleted. The event does not
+  // bubble, so listen in the capture phase.
+  useEffect(() => {
+    const el = slotRef.current;
+    if (!el) return;
+    const onContextRestored = () => {
+      prevHlStateRef.current = null;
+      prevPenStateRef.current = null;
+      setRedrawEpoch((n) => n + 1);
+    };
+    el.addEventListener('contextrestored', onContextRestored, true);
+    return () => el.removeEventListener('contextrestored', onContextRestored, true);
+  }, []);
 
   // Load object URLs for embedded images
   useEffect(() => {
-    if (!isVisible || images.length === 0) return;
+    if (!isVisible || images.length === 0) {
+      // The cleanup below revoked these: never hand a dead URL to the next <img> mount
+      setImageUrls((prev) => (Object.keys(prev).length === 0 ? prev : {}));
+      return;
+    }
     let active = true;
     const created: string[] = [];
 
     void (async () => {
       const next: Record<string, string> = {};
       for (const img of images) {
-        const bytes = await quireStorage.loadBlob(img.blobKey);
+        // Stop reading blobs for a page that has already scrolled away
+        if (!active) return;
+        let bytes: Uint8Array | null = null;
+        try {
+          bytes = await quireStorage.loadBlob(img.blobKey);
+        } catch (err) {
+          // One unreadable image must not hide the others on the page
+          logDiagnostic('warn', 'PageSlot', `Image blob ${img.blobKey} could not be loaded`, err);
+        }
         if (bytes && active) {
           const url = URL.createObjectURL(new Blob([new Uint8Array(bytes)]));
           created.push(url);
@@ -500,8 +685,9 @@ export function PageSlot({
           {images.map((img) => {
             const url = imageUrls[img.id];
             const isSel = selectedImageId === img.id;
-            const cropW = Math.max(0.1, img.crop.w);
-            const cropH = Math.max(0.1, img.crop.h);
+            const crop = img.crop ?? { x: 0, y: 0, w: 1, h: 1 }; // absent in damaged imports
+            const cropW = Math.max(0.1, crop.w);
+            const cropH = Math.max(0.1, crop.h);
             return (
               <div
                 key={img.id}
@@ -525,8 +711,8 @@ export function PageSlot({
                     alt="Inserted media"
                     style={{
                       position: 'absolute',
-                      left: `${-(img.crop.x / cropW) * 100}%`,
-                      top: `${-(img.crop.y / cropH) * 100}%`,
+                      left: `${-(crop.x / cropW) * 100}%`,
+                      top: `${-(crop.y / cropH) * 100}%`,
                       width: `${100 / cropW}%`,
                       height: `${100 / cropH}%`,
                       objectFit: 'cover',
@@ -552,13 +738,13 @@ export function PageSlot({
                         onUpdateImage(page.pageId, {
                           ...img,
                           crop:
-                            img.crop.w < 0.95
+                            crop.w < 0.95
                               ? { x: 0, y: 0, w: 1, h: 1 }
                               : { x: 0.12, y: 0.12, w: 0.76, h: 0.76 },
                         });
                       }}
                     >
-                      {img.crop.w < 0.95 ? 'Uncrop' : 'Crop'}
+                      {crop.w < 0.95 ? 'Uncrop' : 'Crop'}
                     </button>
                     <button
                       type="button"
@@ -581,7 +767,11 @@ export function PageSlot({
           <canvas
             ref={hlCanvasRef}
             class="page-layer highlighter-layer"
-            style={page.source.kind === 'pdf' && !invertPdf ? { display: 'none' } : undefined}
+            style={
+              page.source.kind === 'pdf' && !invertPdf && !pdfTileMissing
+                ? { display: 'none' }
+                : undefined
+            }
           />
 
           {/* Area-Antialiased Canonical Vector Paper Template (Zero Tile-Wrap Seam & Zero Beat Aliasing) */}
@@ -661,6 +851,7 @@ export function PageSlot({
           {/* Typed Text Boxes (FR-INK-06) */}
           {textBoxes.map((box) => {
             const isSel = selectedTextBoxId === box.id;
+            const plainText = box.plainText ?? ''; // absent in damaged imports
             const fontMap = {
               sans: 'var(--font-sans)',
               serif: 'var(--font-serif)',
@@ -752,10 +943,10 @@ export function PageSlot({
                   </div>
                 )}
                 <textarea
-                  value={box.plainText}
+                  value={plainText}
                   placeholder="Type notes..."
                   aria-label="Typed text box"
-                  rows={Math.max(2, box.plainText.split('\n').length)}
+                  rows={Math.max(2, plainText.split('\n').length)}
                   style={{
                     fontFamily: fontMap[box.fontFamily],
                     fontSize: `${box.fontSize * zoom}px`,
@@ -775,14 +966,17 @@ export function PageSlot({
 
           {/* Internal PDF Hyperlinks (Active in Pan / Read mode, FR-PDF-05) */}
           {activeTool === 'pan' &&
-            pdfLinks.map((link, idx) => (
+            pdfLinks.map((link, idx) => {
+              const href = pdfLinkHref(link.url);
+              if (!href && !link.destPageNumber) return null;
+              return (
               <a
                 key={idx}
                 class="pdf-link-region"
                 title={link.url ?? `Jump to PDF page ${link.destPageNumber}`}
-                href={link.url ?? '#'}
-                target={link.url ? '_blank' : undefined}
-                rel={link.url ? 'noopener noreferrer' : undefined}
+                href={href ?? '#'}
+                target={href ? '_blank' : undefined}
+                rel={href ? 'noopener noreferrer' : undefined}
                 style={{
                   left: `${link.rectPt[0] * zoom}px`,
                   top: `${link.rectPt[1] * zoom}px`,
@@ -796,7 +990,8 @@ export function PageSlot({
                   }
                 }}
               />
-            ))}
+              );
+            })}
         </>
       )}
 
