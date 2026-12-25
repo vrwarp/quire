@@ -2168,25 +2168,21 @@ export function NoteEditor({
         'Erase stroke'
       );
     } else {
-      const candidateIds = new Set(candidates.map((c) => c.id));
-      let changed = false;
+      // Clip the few candidates first: most sweep moves only pass near ink, and must not
+      // rebuild the whole 5,000-stroke list just to find out nothing changed.
+      let splits: Map<VectorStroke, VectorStroke[]> | null = null;
+      for (const s of candidates) {
+        const split = partialEraseStroke(s, xPt, yPt, radius, () => createId('str'));
+        if (split !== null) (splits ??= new Map()).set(s, split);
+      }
+      if (splits === null) return;
       const next: VectorStroke[] = [];
       for (const s of strokes) {
-        if (!candidateIds.has(s.id)) {
-          next.push(s);
-          continue;
-        }
-        const split = partialEraseStroke(s, xPt, yPt, radius, () => createId('str'));
-        if (split !== null) {
-          changed = true;
-          next.push(...split);
-        } else {
-          next.push(s);
-        }
+        const split = splits.get(s);
+        if (split === undefined) next.push(s);
+        else next.push(...split);
       }
-      if (changed) {
-        mutatePageStrokes(pageId, () => next, 'Partial vector erase');
-      }
+      mutatePageStrokes(pageId, () => next, 'Partial vector erase');
     }
   };
 
