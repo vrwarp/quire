@@ -1370,6 +1370,7 @@ export function NoteEditor({
         const dirtyIds = shouldAppendNextPage
           ? [pageId, nextPages[nextPages.length - 1].pageId]
           : [pageId];
+        noteRef.current = next;
         onUpdateNote(next, dirtyIds);
 
         // Schedule debounced OPFS thumbnail refresh for the modified page
@@ -1465,6 +1466,68 @@ export function NoteEditor({
     sendToWetWorker({ type: 'clear' });
   };
 
+  /** Commits an in-progress ink stroke to the page it was started on. */
+  const commitInkStroke = (active: NonNullable<typeof activeStrokeRef.current>) => {
+    // Trim transient lookahead tip on the Wet surface while keeping the exact stroke
+    // visible until WebKit's next Page::updateRendering() -> CommitLayerTree presents the Dry layer!
+    const finishedSeq = active.seq;
+    sendToWetWorker({
+      type: 'wet-trim',
+      seq: finishedSeq,
+      offsetX: active.offsetX,
+      offsetY: active.offsetY,
+      zoom,
+    });
+    activeStrokeRef.current = null;
+
+    const endAudioMs =
+      active.audioSessionId && isRecordingThisNote && recordingState === 'recording'
+        ? getRecordingElapsedMs()
+        : active.startAudioMs !== undefined
+        ? active.startAudioMs + (active.points[active.points.length - 1]?.dtMs ?? 0)
+        : undefined;
+
+    const committed: VectorStroke = {
+      id: createId('str'),
+      pageId: active.page.pageId,
+      tool: active.tool,
+      color: active.color,
+      width: active.width,
+      points: active.points,
+      bbox: computeBBox(active.points, active.width),
+      shapeKind: 'freehand',
+      audioSessionId: active.audioSessionId,
+      startAudioMs: active.startAudioMs,
+      endAudioMs,
+    };
+
+    mutatePageStrokes(active.page.pageId, (prev) => [...prev, committed], 'Add stroke');
+
+    // Clear Wet OffscreenCanvas in a post-rAF macrotask strictly AFTER WebKit flushes the Dry CommitLayerTree
+    window.requestAnimationFrame(() => {
+      window.setTimeout(() => {
+        sendToWetWorker({ type: 'clear', seq: finishedSeq });
+      }, 0);
+    });
+  };
+
+  /**
+   * Closes a stroke whose pointerup has not arrived (and may never arrive) without losing its ink.
+   * Finger strokes are discarded, exactly like a touch pointercancel.
+   */
+  const settleInterruptedStroke = () => {
+    const active = activeStrokeRef.current;
+    if (!active) return;
+    // A single-point pen "stroke" here can be a replayed pointerdown, not ink worth keeping.
+    if (active.color !== 'eraser' && active.pointerType !== 'touch' && active.points.length > 1) {
+      commitInkStroke(active);
+      return;
+    }
+    activeStrokeRef.current = null;
+    wetSeqRef.current += 1;
+    sendToWetWorker({ type: 'clear' });
+  };
+
   /* ============================================================================
      Pointer Input Handling (240 Hz Coalesced + Predicted + Palm Rejection)
      ============================================================================ */
@@ -1538,6 +1601,9 @@ export function NoteEditor({
       );
       return;
     }
+
+    // The previous stroke never got its pointerup: keep its ink instead of overwriting it.
+    settleInterruptedStroke();
 
     setClosePopoverSignal((n) => n + 1);
 
@@ -2106,47 +2172,7 @@ export function NoteEditor({
       return;
     }
 
-    // Trim transient lookahead tip on the Wet surface while keeping the exact stroke
-    // visible until WebKit's next Page::updateRendering() -> CommitLayerTree presents the Dry layer!
-    const finishedSeq = active.seq;
-    sendToWetWorker({
-      type: 'wet-trim',
-      seq: finishedSeq,
-      offsetX: active.offsetX,
-      offsetY: active.offsetY,
-      zoom,
-    });
-    activeStrokeRef.current = null;
-
-    const endAudioMs =
-      active.audioSessionId && isRecordingThisNote && recordingState === 'recording'
-        ? getRecordingElapsedMs()
-        : active.startAudioMs !== undefined
-        ? active.startAudioMs + (active.points[active.points.length - 1]?.dtMs ?? 0)
-        : undefined;
-
-    const committed: VectorStroke = {
-      id: createId('str'),
-      pageId: page.pageId,
-      tool: active.tool,
-      color: active.color,
-      width: active.width,
-      points: active.points,
-      bbox: computeBBox(active.points, active.width),
-      shapeKind: 'freehand',
-      audioSessionId: active.audioSessionId,
-      startAudioMs: active.startAudioMs,
-      endAudioMs,
-    };
-
-    mutatePageStrokes(page.pageId, (prev) => [...prev, committed], 'Add stroke');
-
-    // Clear Wet OffscreenCanvas in a post-rAF macrotask strictly AFTER WebKit flushes the Dry CommitLayerTree
-    window.requestAnimationFrame(() => {
-      window.setTimeout(() => {
-        sendToWetWorker({ type: 'clear', seq: finishedSeq });
-      }, 0);
-    });
+    commitInkStroke(active);
   };
 
   const applyEraserAt = (pageId: string, xPt: number, yPt: number) => {

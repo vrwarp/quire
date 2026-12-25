@@ -114,4 +114,28 @@ describe('ink stroke lifecycle', () => {
     expect(strokesOf(pageId)).toHaveLength(1);
     expect(strokesOf(pageId)[0].points.length).toBeGreaterThanOrEqual(3);
   });
+
+  it('keeps a stroke whose pointerup never arrived when the next stroke starts', () => {
+    const pageId = mount();
+    fire(slot(), 'pointerdown', 10, 10);
+    fire(slot(), 'pointermove', 40, 40);
+    fire(slot(), 'pointerdown', 100, 100, { pointerId: 2 });
+    fire(slot(), 'pointermove', 140, 140, { pointerId: 2 });
+    fire(slot(), 'pointerup', 140, 140, { pointerId: 2 });
+    expect(strokesOf(pageId)).toHaveLength(2);
+  });
+
+  it('does not drop that recovered stroke when the next contact is the eraser', () => {
+    const pageId = mount();
+    fire(slot(), 'pointerdown', 200, 10);
+    fire(slot(), 'pointermove', 240, 10);
+    fire(slot(), 'pointerup', 240, 10);
+    fire(slot(), 'pointerdown', 10, 10);
+    fire(slot(), 'pointermove', 40, 40);
+    click('[aria-label="Eraser Tool"]');
+    fire(slot(), 'pointerdown', 220, 10, { pointerId: 2 });
+    fire(slot(), 'pointerup', 220, 10, { pointerId: 2 });
+    // The first line is split in two by the eraser, the recovered stroke survives.
+    expect(strokesOf(pageId)).toHaveLength(3);
+  });
 });
