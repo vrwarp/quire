@@ -1,5 +1,6 @@
 import pdfiumWasmUrl from '@embedpdf/pdfium/pdfium.wasm?url';
 import { logDiagnostic } from './diagnostics';
+import { quireStorage } from './storage';
 
 const SHARE_STAGING_CACHE = 'quire-share-staging-v1';
 
@@ -22,6 +23,26 @@ export interface RegisterPwaOptions {
 
 const DEFAULT_UPDATE_INTERVAL_MS = 30 * 60 * 1000;
 const DEFAULT_MIN_CHECK_INTERVAL_MS = 60 * 1000;
+/** Past this delay the user has moved on (writing, recording), so ask again before reloading. */
+const MAX_UNPROMPTED_RELOAD_DELAY_MS = 10 * 1000;
+
+/**
+ * Reloading kills the storage worker together with any saves still queued in it. Wait out the
+ * note-save debounce (180 ms), then for one storage round-trip: the worker answers in order,
+ * so once it replies every earlier save has been written. Bounded in case storage is stuck.
+ */
+async function reloadAfterPendingSaves(): Promise<void> {
+  await new Promise<void>((resolve) => window.setTimeout(resolve, 250));
+  try {
+    await Promise.race([
+      quireStorage.loadSettings(),
+      new Promise<void>((resolve) => window.setTimeout(resolve, 5000)),
+    ]);
+  } catch (err) {
+    logDiagnostic('warn', 'pwa', 'Storage did not confirm pending saves before reload', err);
+  }
+  window.location.reload();
+}
 
 let activeRegistration: ServiceWorkerRegistration | null = null;
 let activeNotifyWaiting: ((waiting: ServiceWorker) => void) | null = null;
@@ -43,13 +64,14 @@ export function registerQuireServiceWorker(
 
   const updateIntervalMs = options.updateIntervalMs ?? DEFAULT_UPDATE_INTERVAL_MS;
   const minCheckIntervalMs = options.minCheckIntervalMs ?? DEFAULT_MIN_CHECK_INTERVAL_MS;
-  const reload = options.reload ?? (() => window.location.reload());
+  const reload = options.reload ?? (() => void reloadAfterPendingSaves());
 
   let disposed = false;
   let registered: ServiceWorkerRegistration | null = null;
   let lastNotifiedWorker: ServiceWorker | null = null;
   let lastAutoCheckAt = 0;
   let intervalId = 0;
+  let registrationFailed = false;
 
   const notifyWaiting = (waiting: ServiceWorker) => {
     if (disposed || lastNotifiedWorker === waiting) return;
@@ -59,9 +81,26 @@ export function registerQuireServiceWorker(
       applyUpdate: () => {
         if (applied) return;
         applied = true;
-        navigator.serviceWorker.addEventListener('controllerchange', () => reload(), {
-          once: true,
-        });
+        // Another window may have applied this update already, or a newer one may have replaced
+        // it: `controllerchange` never fires again for this worker, so just load the new version.
+        if (waiting.state !== 'installed') {
+          reload();
+          return;
+        }
+        // Activation waits for the old worker's pending fetches (e.g. a slow Tier-2 warm-up),
+        // so it can come minutes after the tap.
+        const requestedAt = Date.now();
+        navigator.serviceWorker.addEventListener(
+          'controllerchange',
+          () => {
+            if (!disposed && Date.now() - requestedAt > MAX_UNPROMPTED_RELOAD_DELAY_MS) {
+              onUpdateReady({ applyUpdate: reload });
+            } else {
+              reload();
+            }
+          },
+          { once: true }
+        );
         waiting.postMessage({ type: 'SKIP_WAITING' });
       },
     });
@@ -71,7 +110,13 @@ export function registerQuireServiceWorker(
 
   const warmTier2 = (reg: ServiceWorkerRegistration) => {
     const sw = reg.active ?? navigator.serviceWorker.controller;
-    if (!sw) return;
+    if (!sw) {
+      // First launch: the precache is still downloading. Warm up once the worker activates.
+      void navigator.serviceWorker.ready.then((ready) => {
+        if (!disposed && ready.active) warmTier2(ready);
+      });
+      return;
+    }
     const base = import.meta.env.BASE_URL || '/';
     const fontUrl = new URL(`${base}fonts/DejaVuSans.ttf`, window.location.origin).href;
     const pdfiumUrl = new URL(pdfiumWasmUrl, window.location.origin).href;
@@ -92,9 +137,15 @@ export function registerQuireServiceWorker(
   };
 
   const runAutoUpdateCheck = () => {
-    if (disposed || !activeRegistration) return;
+    if (disposed || (!activeRegistration && !registrationFailed)) return;
     if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
     if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+    if (registrationFailed) {
+      registrationFailed = false;
+      registerNow();
+      return;
+    }
+    if (!activeRegistration) return;
     const now = Date.now();
     if (now - lastAutoCheckAt < minCheckIntervalMs) return;
     lastAutoCheckAt = now;
@@ -173,6 +224,12 @@ export function registerQuireServiceWorker(
       })
       .catch((err) => {
         logDiagnostic('warn', 'pwa', 'Service worker registration skipped', err);
+        if (disposed || registered) return;
+        // Usually a dropped connection on first launch. Try again when the app resumes or comes
+        // back online, or it stays without offline support until relaunched.
+        registrationFailed = true;
+        document.addEventListener('visibilitychange', onVisibilityChange);
+        window.addEventListener('online', onOnline);
       });
   };
 
@@ -268,11 +325,57 @@ export async function checkForPwaUpdate(): Promise<PwaUpdateCheckResult> {
   return 'up-to-date';
 }
 
+let sharedFilesChecked = false;
+
+/** Imports every file staged by the Service Worker's share target, including ones left by a launch
+ * that was closed before it could import them. Runs once per page load. */
+async function consumeSharedFiles(
+  onFileReceived: (file: File) => void,
+  onError?: (message: string) => void
+): Promise<void> {
+  if (sharedFilesChecked) return;
+  sharedFilesChecked = true;
+
+  const url = new URL(window.location.href);
+  const shared = url.searchParams.get('shared');
+  if (shared !== null) {
+    // Clean the `?shared=` query param without reloading
+    url.searchParams.delete('shared');
+    window.history.replaceState(null, '', url.pathname + url.search + url.hash);
+  }
+  if (shared === 'failed') {
+    logDiagnostic('error', 'pwa.shareTarget', 'Service worker could not store the shared file');
+    onError?.('Could not receive the shared file. Free up some storage and share it again.');
+  }
+  if (typeof caches === 'undefined') return;
+
+  try {
+    if (!(await caches.has(SHARE_STAGING_CACHE))) return;
+    const cache = await caches.open(SHARE_STAGING_CACHE);
+    for (const key of await cache.keys()) {
+      const resp = await cache.match(key);
+      if (!resp) continue;
+      const rawName = resp.headers.get('X-Quire-File-Name');
+      const fileName = rawName ? decodeURIComponent(rawName) : 'shared-file.pdf';
+      const mime = resp.headers.get('Content-Type') || 'application/octet-stream';
+      const file = new File([await resp.blob()], fileName, { type: mime });
+      // Only the window that removes the entry imports it
+      if (await cache.delete(key)) onFileReceived(file);
+    }
+  } catch (err) {
+    logDiagnostic('warn', 'pwa.shareTarget', 'Failed to consume shared file', err);
+    onError?.('Could not open the shared file. Please share it again.');
+  }
+}
+
 /**
  * Consumes OS `file_handlers` (`window.launchQueue`) and Service Worker `POST ?share-target=1`
  * staged files so opening/sharing PDFs or `.quire` archives imports them directly.
  */
-export function attachOsFileHandlers(onFileReceived: (file: File) => void): void {
+export function attachOsFileHandlers(
+  onFileReceived: (file: File) => void,
+  onError?: (message: string) => void
+): void {
   if (typeof window === 'undefined') return;
 
   // 1. Desktop / ChromeOS / Android PWA `launchQueue` (`file_handlers`)
@@ -288,36 +391,14 @@ export function attachOsFileHandlers(onFileReceived: (file: File) => void): void
         void handle
           .getFile()
           .then((file) => onFileReceived(file))
-          .catch((err) => logDiagnostic('warn', 'pwa.launchQueue', 'Failed to read launched file', err));
+          .catch((err) => {
+            logDiagnostic('warn', 'pwa.launchQueue', 'Failed to read launched file', err);
+            onError?.('Could not read the opened file.');
+          });
       }
     });
   }
 
-  // 2. Service Worker `POST ?share-target=1` staged file (`/?shared=1`)
-  const params = new URLSearchParams(window.location.search);
-  if (params.get('shared') === '1' && typeof caches !== 'undefined') {
-    void (async () => {
-      try {
-        const cache = await caches.open(SHARE_STAGING_CACHE);
-        const stagedUrl = new URL('./__shared_file__', window.location.href).href;
-        const resp = await cache.match(stagedUrl);
-        if (resp) {
-          const rawName = resp.headers.get('X-Quire-File-Name');
-          const fileName = rawName ? decodeURIComponent(rawName) : 'shared-file.pdf';
-          const mime = resp.headers.get('Content-Type') || 'application/octet-stream';
-          const blob = await resp.blob();
-          const file = new File([blob], fileName, { type: mime });
-          await cache.delete(stagedUrl);
-          onFileReceived(file);
-        }
-      } catch (err) {
-        logDiagnostic('warn', 'pwa.shareTarget', 'Failed to consume shared file', err);
-      } finally {
-        // Clean `?shared=1` query param without reloading
-        const cleanUrl = new URL(window.location.href);
-        cleanUrl.searchParams.delete('shared');
-        window.history.replaceState(null, '', cleanUrl.pathname + cleanUrl.search + cleanUrl.hash);
-      }
-    })();
-  }
+  // 2. Service Worker `POST ?share-target=1` staged files (`/?shared=1`)
+  void consumeSharedFiles(onFileReceived, onError);
 }
