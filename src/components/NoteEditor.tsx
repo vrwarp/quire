@@ -1401,6 +1401,31 @@ export function NoteEditor({
     return { offsetX: pRect.left - wrapRect.left, offsetY: pRect.top - wrapRect.top, pRect };
   };
 
+  // Page geometry for the lasso's per-move path. Anything that can move the page drops it: a
+  // re-render (zoom, layout), any scroll, a resize, or a new contact (see handlePointerDown).
+  const lassoGeomRef = useRef<
+    (ReturnType<typeof getPageOffsets> & { pageEl: HTMLDivElement }) | null
+  >(null);
+  lassoGeomRef.current = null;
+  useEffect(() => {
+    const drop = () => {
+      lassoGeomRef.current = null;
+    };
+    window.addEventListener('scroll', drop, { capture: true, passive: true });
+    window.addEventListener('resize', drop);
+    return () => {
+      window.removeEventListener('scroll', drop, { capture: true });
+      window.removeEventListener('resize', drop);
+    };
+  }, []);
+  const getLassoPageOffsets = (pageEl: HTMLDivElement) => {
+    // A pinch or its settle glide transforms the track every frame: always measure then.
+    if (pinchActiveRef.current || zoomSettleRef.current) return getPageOffsets(pageEl);
+    const cached = lassoGeomRef.current;
+    if (cached && cached.pageEl === pageEl) return cached;
+    return (lassoGeomRef.current = { ...getPageOffsets(pageEl), pageEl });
+  };
+
   // Lifted selection, cached so a drag does not re-filter the whole page on every pointermove.
   const lassoLiftedRef = useRef<{
     strokes: VectorStroke[];
@@ -1512,6 +1537,7 @@ export function NoteEditor({
     governorRef.current?.wake();
     // Page rects are measured below; a zoom glide still in flight would offset them.
     cancelZoomSettle();
+    lassoGeomRef.current = null;
 
     if (pinchActiveRef.current) {
       inputTraceRecorder.recordDecision(
@@ -1767,7 +1793,7 @@ export function NoteEditor({
       const onWinMove = (we: PointerEvent) => {
         if (!lassoDrawingRef.current || we.pointerId !== drawPointerId) return;
         if (pageEl.contains(we.target as Node | null)) return;
-        const { offsetX: ox, offsetY: oy, pRect: pr } = getPageOffsets(pageEl);
+        const { offsetX: ox, offsetY: oy, pRect: pr } = getLassoPageOffsets(pageEl);
         const curZoom = zoomRef.current;
         const pt = { x: (we.clientX - pr.left) / curZoom, y: (we.clientY - pr.top) / curZoom };
         lassoPolygonRef.current.push(pt);
@@ -1903,7 +1929,9 @@ export function NoteEditor({
 
     // Active Lasso marquee, move, or corner resize
     if (tool === 'lasso') {
-      const { offsetX, offsetY, pRect } = getPageOffsets(pageEl);
+      // Hovering (Pencil or mouse) with no drag or marquee in progress: nothing to measure.
+      if (!lassoDragRef.current.active && !lassoDrawingRef.current) return;
+      const { offsetX, offsetY, pRect } = getLassoPageOffsets(pageEl);
       const pt = { x: (e.clientX - pRect.left) / zoom, y: (e.clientY - pRect.top) / zoom };
       const paperTheme: PaperTheme = getEffectivePaperTheme(page);
       if (lassoDragRef.current.active) {
