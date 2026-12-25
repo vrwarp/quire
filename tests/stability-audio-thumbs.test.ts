@@ -1,0 +1,122 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { AudioSyncRecorder } from '../src/engine/audio';
+import { quireStorage } from '../src/engine/storage';
+
+class FakeTrack {
+  readyState: 'live' | 'ended' = 'live';
+  onmute: (() => void) | null = null;
+  onended: (() => void) | null = null;
+  stop = vi.fn(() => {
+    this.readyState = 'ended';
+  });
+}
+
+class FakeRecorder {
+  static instances: FakeRecorder[] = [];
+  static isTypeSupported = (mime: string) => mime === 'audio/mp4';
+  static throwOnConstruct = false;
+  static emitStop = true;
+  state: 'inactive' | 'recording' | 'paused' = 'inactive';
+  mimeType = 'audio/mp4';
+  ondataavailable: ((ev: { data: Blob }) => void) | null = null;
+  onpause: (() => void) | null = null;
+  onstop: (() => void) | null = null;
+  onerror: (() => void) | null = null;
+  constructor() {
+    if (FakeRecorder.throwOnConstruct) throw new Error('NotSupportedError');
+    FakeRecorder.instances.push(this);
+  }
+  start() {
+    this.state = 'recording';
+  }
+  requestData() {}
+  pause() {
+    this.state = 'paused';
+  }
+  resume() {
+    this.state = 'recording';
+  }
+  emit(text: string) {
+    this.ondataavailable?.({ data: new Blob([text]) });
+  }
+  /** Spec order: state flips first, then `dataavailable` and `stop` arrive in a later task. */
+  stop() {
+    this.state = 'inactive';
+    if (!FakeRecorder.emitStop) return;
+    setTimeout(() => {
+      this.emit('last');
+      this.onstop?.();
+    }, 5);
+  }
+}
+
+let tracks: FakeTrack[] = [];
+let written: string[] = [];
+const finalize = vi.fn(async () => {});
+
+const lastRecorder = () => FakeRecorder.instances[FakeRecorder.instances.length - 1];
+const wait = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+beforeEach(() => {
+  tracks = [];
+  written = [];
+  FakeRecorder.instances = [];
+  FakeRecorder.throwOnConstruct = false;
+  FakeRecorder.emitStop = true;
+  vi.stubGlobal('MediaRecorder', FakeRecorder);
+  Object.defineProperty(navigator, 'mediaDevices', {
+    configurable: true,
+    value: {
+      getUserMedia: vi.fn(async () => {
+        const track = new FakeTrack();
+        tracks.push(track);
+        return { getAudioTracks: () => [track], getTracks: () => [track] };
+      }),
+    },
+  });
+  Object.defineProperty(navigator, 'wakeLock', {
+    configurable: true,
+    value: { request: vi.fn(async () => ({ released: false, release: vi.fn(async () => {}) })) },
+  });
+  vi.spyOn(quireStorage, 'appendBlobChunk').mockImplementation(async (_key, chunk) => {
+    // jsdom's Blob has no arrayBuffer/text, so identify chunks by size
+    written.push(String((chunk as Blob).size));
+    return 0;
+  });
+  finalize.mockReset();
+  finalize.mockImplementation(async () => {
+    written.push('finalize');
+  });
+  vi.spyOn(quireStorage, 'finalizeBlobStream').mockImplementation(finalize);
+  vi.spyOn(quireStorage, 'updateAudioSessionCheckpoint').mockImplementation(async () => {});
+});
+
+afterEach(() => {
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+});
+
+describe('AudioSyncRecorder capture loss', () => {
+  it('leaves the recording state and notifies when the microphone track ends', async () => {
+    const onInterruption = vi.fn();
+    const rec = new AudioSyncRecorder({ onInterruption });
+    await rec.start(0, 'n1');
+    tracks[0].readyState = 'ended';
+    lastRecorder().stop();
+    await wait(15);
+    expect(rec.recordingState).toBe('paused');
+    expect(onInterruption).toHaveBeenCalledTimes(1);
+    rec.resume();
+    expect(rec.recordingState).toBe('paused');
+    await rec.stop();
+  });
+
+  it('writes the last chunk before finalizing when the recorder already went inactive', async () => {
+    const rec = new AudioSyncRecorder();
+    await rec.start(0, 'n1');
+    lastRecorder().stop();
+    await rec.stop();
+    await wait(15);
+    expect(written).toEqual(['4', 'finalize']);
+  });
+});

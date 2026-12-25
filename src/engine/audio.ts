@@ -20,6 +20,9 @@ export type RecordingState = 'idle' | 'recording' | 'paused';
 const SILENT_FALLBACK_VIDEO =
   'data:video/mp4;base64,AAAAIGZ0eXBpc29tAAACAGlzb21pc28yYXZjMW1wNDEAAAAIZnJlZQAAAu1tZGF0AAACrgYF//+q3EXpvebZSLeWLNgg2SPu73gyNjQgLSBjb3JlIDE0OCByMjY0MyA1YzY1NzA0IC0gSC4yNjQvTVBFRy00IEFWQyBjb2RlYyAtIENvcHlyaWdodCAyMDAzLTIwMTUgLSBodHRwOi8vd3d3LnZpZGVvbGFuLm9yZy94MjY0Lmh0bWwgLSBvcHRpb25zOiBjYWJhYz0xIHJlZj0zIGRlYmxvY2s9MTowOjAgYW5hbHlzZT0weDM6MHgxMTMgbWU9aGV4IHN1Ym1lPTcgcHN5PTEgcHN5X3JkPTEuMDA6MC4wMCBtaXhlZF9yZWY9MSBtZV9yYW5nZT0xNiBjaHJvbWFfbWU9MSB0cmVsbGlzPTEgOHg4ZGN0PTEgY3FtPTAgZGVhZHpvbmU9MjEsMTEgZmFzdF9wc2tpcD0xIGNocm9tYV9xcF9vZmZzZXQ9LTIgdGhyZWFkcz0xIGxvb2thaGVhZF90aHJlYWRzPTEgc2xpY2VkX3RocmVhZHM9MCBucj0wIGRlY2ltYXRlPTEgaW50ZXJsYWNlZD0wIGJsdXJheV9jb21wYXQ9MCBjb25zdHJhaW5lZF9pbnRyYT0wIGJmcmFtZXM9MyBiX3B5cmFtaWQ9MiBiX2FkYXB0PTEgYl9iaWFzPTAgZGlyZWN0PTEgd2VpZ2h0Yj0xIG9wZW5fZ29wPTAgd2VpZ2h0cD0yIGtleWludD0yNTAga2V5aW50X21pbj0yNSBzY2VuZWN1dD00MCBpbnRyYV9yZWZyZXNoPTAgcmNfbG9va2FoZWFkPTQwIHJjPWNyZiBtYnRyZWU9MSBjcmY9MjMuMCBxY29tcD0wLjYwIHFwbWluPTAgcXBtYXg9NjkgcXBzdGVwPTQgZmlsbGVyPTEgaXBfcmF0aW89MS40MCBhcT0xOjEuMDAAgAAAAW1lAQAA//8=';
 
+const CAPTURE_LOST_MESSAGE =
+  'The microphone was disconnected. Stop the recording to save the audio captured so far.';
+
 export class AudioSyncRecorder {
   private mediaRecorder: MediaRecorder | null = null;
   private stream: MediaStream | null = null;
@@ -37,6 +40,9 @@ export class AudioSyncRecorder {
   private onCheckpoint?: (durationMs: number, segments: AudioSegment[]) => void;
   private visibilityListener: (() => void) | null = null;
   private pendingFlushChain: Promise<void> = Promise.resolve();
+  /** Settles on the recorder's `stop` event, i.e. after its final `dataavailable` was delivered. */
+  private recorderStopped: Promise<void> = Promise.resolve();
+  private isStopping = false;
 
   constructor(options?: {
     onInterruption?: (reason: string) => void;
@@ -110,6 +116,17 @@ export class AudioSyncRecorder {
       }
     };
 
+    // The recorder also stops by itself (all tracks ended, encoder error), not only through stop()
+    this.isStopping = false;
+    const recorder = this.mediaRecorder;
+    this.recorderStopped = new Promise<void>((resolve) => {
+      recorder.onstop = () => {
+        resolve();
+        this.handleCaptureLost(recorder);
+      };
+    });
+    recorder.onerror = () => this.handleCaptureLost(recorder);
+
     this.mediaRecorder.onpause = () => {
       if (this.state === 'recording') {
         const segStart = Math.round(this.accumulatedMs);
@@ -127,6 +144,7 @@ export class AudioSyncRecorder {
           this.onInterruption?.('Audio input was interrupted. Recording paused safely.');
         }
       };
+      audioTrack.onended = () => this.handleCaptureLost(recorder);
     }
 
     // Listen to visibilitychange for screen-lock / app-switch segmentation & WakeLock re-acquire
@@ -186,6 +204,20 @@ export class AudioSyncRecorder {
       });
   }
 
+  /** The microphone or encoder died under us: freeze the clock and tell the UI to stop and save. */
+  private handleCaptureLost(recorder: MediaRecorder): void {
+    if (this.isStopping || this.mediaRecorder !== recorder || this.state !== 'recording') return;
+    this.closeActiveSegment();
+    this.state = 'paused';
+    this.onInterruption?.(CAPTURE_LOST_MESSAGE);
+  }
+
+  private closeActiveSegment(): void {
+    const segStart = Math.round(this.accumulatedMs);
+    this.accumulatedMs += performance.now() - this.segmentStartPerf;
+    this.segments.push({ startMs: segStart, endMs: Math.round(this.accumulatedMs) });
+  }
+
   pause(): void {
     if (this.state !== 'recording' || !this.mediaRecorder) return;
     const segStart = Math.round(this.accumulatedMs);
@@ -204,6 +236,13 @@ export class AudioSyncRecorder {
 
   resume(): void {
     if (this.state !== 'paused' || !this.mediaRecorder) return;
+    const track = this.stream?.getAudioTracks()[0];
+    if (this.mediaRecorder.state === 'inactive' || track?.readyState === 'ended') {
+      // A stopped recorder cannot be restarted into the same file. Deferred so that the caller's
+      // own "recording" UI update runs first and this one wins.
+      queueMicrotask(() => this.onInterruption?.(CAPTURE_LOST_MESSAGE));
+      return;
+    }
     this.segmentStartPerf = performance.now();
     if (this.mediaRecorder.state === 'paused') {
       this.mediaRecorder.resume();
@@ -223,14 +262,12 @@ export class AudioSyncRecorder {
     }
 
     const recorder = this.mediaRecorder;
-    await new Promise<void>((resolve) => {
-      recorder.onstop = () => resolve();
-      if (recorder.state !== 'inactive') {
-        recorder.stop();
-      } else {
-        resolve();
-      }
-    });
+    this.isStopping = true;
+    if (recorder.state !== 'inactive') {
+      recorder.stop();
+    }
+    // Even an already inactive recorder may still have its last chunk and `stop` event queued
+    await this.recorderStopped;
 
     await this.pendingFlushChain;
     if (this.blobKey) {
