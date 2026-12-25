@@ -71,11 +71,13 @@ const openAudioHandles = new Map<string, { handle: SyncHandle; offset: number }>
 async function ensureOpfsDirs(): Promise<void> {
   if (quireRootDir && pagesDir && walDir && blobsDir && thumbsDir) return;
   const root = await navigator.storage.getDirectory();
-  quireRootDir = await root.getDirectoryHandle('quire-v2', { create: true });
-  pagesDir = await quireRootDir.getDirectoryHandle('pages', { create: true });
-  walDir = await quireRootDir.getDirectoryHandle('wal', { create: true });
-  blobsDir = await quireRootDir.getDirectoryHandle('blobs', { create: true });
-  thumbsDir = await quireRootDir.getDirectoryHandle('thumbs', { create: true });
+  const quireRoot = await root.getDirectoryHandle('quire-v2', { create: true });
+  quireRootDir = quireRoot;
+  [pagesDir, walDir, blobsDir, thumbsDir] = await Promise.all(
+    ['pages', 'wal', 'blobs', 'thumbs'].map((name) =>
+      quireRoot.getDirectoryHandle(name, { create: true })
+    )
+  );
 }
 
 function sanitizeFileKey(key: string): string {
@@ -546,14 +548,18 @@ async function runBlobGc(): Promise<number> {
 
 async function handleRpc(method: string, params: Record<string, unknown> = {}): Promise<unknown> {
   if (method === 'init') {
-    await ensureOpfsDirs();
+    const dirsReady = ensureOpfsDirs();
     if (!sahPool) {
       const initFn = sqlite3InitModule as unknown as (opts?: {
         locateFile?: (file: string) => string;
       }) => ReturnType<typeof sqlite3InitModule>;
-      const sqlite3 = await initFn({
-        locateFile: (file: string) => (file.endsWith('.wasm') ? sqliteWasmUrl : file),
-      });
+      // First paint of the library waits on this: open directories while the WASM compiles
+      const [sqlite3] = await Promise.all([
+        initFn({
+          locateFile: (file: string) => (file.endsWith('.wasm') ? sqliteWasmUrl : file),
+        }),
+        dirsReady,
+      ]);
       sahPool = await sqlite3.installOpfsSAHPoolVfs({
         name: 'quire-sahpool',
         directory: '/quire-sqlite-v2',
@@ -561,6 +567,7 @@ async function handleRpc(method: string, params: Record<string, unknown> = {}): 
         preserveOnInitFailure: true,
       });
     }
+    await dirsReady;
     openCatalogDb();
     paused = false;
     return { backend: 'sqlite-opfs' };
