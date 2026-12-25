@@ -192,6 +192,24 @@ describe('custom color picker', () => {
     expect(settings.toolPresets[0].color).toBe('#333333');
   });
 
+  it('does not measure the ink again for a color change, but does for a size change', () => {
+    const getPenWidthFactor = vi.fn(() => 0.5);
+    extra = { getPenWidthFactor };
+    act(draw);
+    openPopover();
+    getPenWidthFactor.mockClear();
+    for (const hex of ['#111111', '#222222', '#333333']) {
+      act(() => {
+        pick(hex);
+        vi.advanceTimersByTime(20);
+      });
+      expect(settings.toolPresets[0].color).toBe(hex);
+    }
+    expect(getPenWidthFactor).not.toHaveBeenCalled();
+    act(() => host.querySelector<HTMLButtonElement>('[data-size-step="6.5"]')!.click());
+    expect(getPenWidthFactor).toHaveBeenCalledTimes(1);
+  });
+
   it('never loses a pending color to a commit, another edit or an unmount', () => {
     openPopover();
     act(() => {
