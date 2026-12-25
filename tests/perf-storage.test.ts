@@ -94,3 +94,49 @@ describe('storage worker RPC payloads', () => {
     expect(callsTo('saveNoteMetadata')[0].params!.summary).toEqual(mod.noteToSummary(note));
   });
 });
+
+describe('thumbnail pen layer', () => {
+  it('draws only the new strokes when a page is extended, and everything after an erase', async () => {
+    vi.resetModules();
+    const renderDryPenLayer = vi.fn((c: HTMLCanvasElement) => {
+      c.width = 320;
+    });
+    const appendDryPenStroke = vi.fn((..._args: unknown[]) => true);
+    vi.doMock('../src/engine/canvasRenderer', () => ({
+      renderDryPenLayer,
+      appendDryPenStroke,
+      renderDryHighlighterLayer: vi.fn(),
+      resolveStrokeColor: (c: string) => c,
+    }));
+    vi.doMock('../src/engine/paperTemplate', () => ({ drawPaperTemplateCanvas: vi.fn() }));
+    const ctx = { drawImage: vi.fn(), save: vi.fn(), restore: vi.fn() };
+    const getContext = vi
+      .spyOn(HTMLCanvasElement.prototype, 'getContext')
+      .mockReturnValue(ctx as unknown as null);
+    const toBlob = vi
+      .spyOn(HTMLCanvasElement.prototype, 'toBlob')
+      .mockImplementation((cb) => cb(null));
+    try {
+      const { generateAndCacheThumbnail } = await import('../src/engine/thumbnails');
+      const { createBlankPage } = await import('../src/engine/storage');
+      const page = createBlankPage('lined', 'cream');
+      const [s1, s2, s3] = ['1', '2', '3'].map((id) => stroke(id, page.pageId));
+
+      await generateAndCacheThumbnail(page, [s1, s2], []);
+      expect(renderDryPenLayer).toHaveBeenCalledTimes(1);
+      await generateAndCacheThumbnail(page, [s1, s2, s3], []);
+      expect(renderDryPenLayer).toHaveBeenCalledTimes(1);
+      expect(appendDryPenStroke.mock.calls.map((c) => c[1])).toEqual([s3]);
+
+      await generateAndCacheThumbnail(page, [s1, s3], []);
+      await generateAndCacheThumbnail({ ...page, pageId: 'other' }, [s1, s3], []);
+      expect(renderDryPenLayer).toHaveBeenCalledTimes(3);
+      expect(appendDryPenStroke).toHaveBeenCalledTimes(1);
+    } finally {
+      getContext.mockRestore();
+      toBlob.mockRestore();
+      vi.doUnmock('../src/engine/canvasRenderer');
+      vi.doUnmock('../src/engine/paperTemplate');
+    }
+  });
+});

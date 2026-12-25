@@ -1,6 +1,11 @@
 import type { PageDescriptor, PaperTheme, TextBoxItem, VectorStroke } from '../types';
 import { drawPaperTemplateCanvas } from './paperTemplate';
-import { renderDryHighlighterLayer, renderDryPenLayer, resolveStrokeColor } from './canvasRenderer';
+import {
+  appendDryPenStroke,
+  renderDryHighlighterLayer,
+  renderDryPenLayer,
+  resolveStrokeColor,
+} from './canvasRenderer';
 import { pdfEngine } from './pdfEngine';
 import { quireStorage } from './storage';
 
@@ -16,6 +21,38 @@ const inFlightThumbs = new Map<string, Promise<string | null>>();
 function releaseCanvas(canvas: HTMLCanvasElement): void {
   canvas.width = 0;
   canvas.height = 0;
+}
+
+// Pen layer of the page thumbnailed last, so refreshes while writing only draw the new strokes
+let penLayer: {
+  canvas: HTMLCanvasElement;
+  key: string;
+  strokes: VectorStroke[];
+} | null = null;
+
+function drawPenLayer(
+  page: PageDescriptor,
+  strokes: VectorStroke[],
+  scale: number,
+  paperTheme: PaperTheme
+): HTMLCanvasElement {
+  const key = `${page.pageId}:${page.widthPt}:${page.heightPt}:${paperTheme}`;
+  const pen = strokes.filter((s) => s.tool === 'pen');
+  const canvas = penLayer?.canvas ?? document.createElement('canvas');
+  const drawn = penLayer?.key === key ? penLayer.strokes : [];
+  penLayer = null;
+  const appended =
+    drawn.length > 0 &&
+    drawn.length <= pen.length &&
+    drawn.every((s, i) => s === pen[i]) &&
+    pen
+      .slice(drawn.length)
+      .every((s) => appendDryPenStroke(canvas, s, page.widthPt, page.heightPt, scale, paperTheme));
+  if (!appended) {
+    renderDryPenLayer(canvas, pen, page.widthPt, page.heightPt, scale, paperTheme);
+  }
+  penLayer = { canvas, key, strokes: pen };
+  return canvas;
 }
 
 export function getCachedThumbUrl(pageId: string): string | null {
@@ -93,12 +130,10 @@ export async function generateAndCacheThumbnail(
     }
     releaseCanvas(hlCanvas);
 
-    const penCanvas = document.createElement('canvas');
-    renderDryPenLayer(penCanvas, strokes, page.widthPt, page.heightPt, scale, paperTheme);
+    const penCanvas = drawPenLayer(page, strokes, scale, paperTheme);
     if (penCanvas.width > 1) {
       ctx.drawImage(penCanvas, 0, 0, w, h);
     }
-    releaseCanvas(penCanvas);
   }
 
   if (textBoxes.length > 0) {
