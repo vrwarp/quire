@@ -178,6 +178,16 @@ export function App() {
     [saveQueue]
   );
 
+  const saveSettings = useCallback(
+    (next: AppSettings) => {
+      quireStorage.saveSettings(next).catch((err: Error) => {
+        logDiagnostic('error', 'storage', 'Failed to save settings', err);
+        showToast(`Settings not saved: ${err.message}`, 6000);
+      });
+    },
+    [showToast]
+  );
+
   // Bumped by every navigation, so a note that finishes loading late cannot replace a newer choice
   const navigationSeqRef = useRef(0);
   const shownNoteIdRef = useRef<string | null>(null);
@@ -205,7 +215,7 @@ export function App() {
         if (settingsRef.current.lastOpenedNoteId !== null) {
           const nextSettings = { ...settingsRef.current, lastOpenedNoteId: null };
           setSettings(nextSettings);
-          void quireStorage.saveSettings(nextSettings);
+          saveSettings(nextSettings);
         }
         return;
       }
@@ -236,10 +246,10 @@ export function App() {
       if (settingsRef.current.lastOpenedNoteId !== loaded.id) {
         const nextSettings = { ...settingsRef.current, lastOpenedNoteId: loaded.id };
         setSettings(nextSettings);
-        void quireStorage.saveSettings(nextSettings);
+        saveSettings(nextSettings);
       }
     },
-    [flushPendingSaves, loadLatestNote, showToast]
+    [flushPendingSaves, loadLatestNote, showToast, saveSettings]
   );
 
   // Hydrate SQLite/OPFS StorageSyncWorker + WindowLockCoordinator on cold launch
@@ -443,8 +453,8 @@ export function App() {
 
   const updateSettings = useCallback((next: AppSettings) => {
     setSettings(next);
-    void quireStorage.saveSettings(next);
-  }, []);
+    saveSettings(next);
+  }, [saveSettings]);
 
   useEffect(() => {
     const onVisibility = () => {
