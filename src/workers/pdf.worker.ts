@@ -57,16 +57,16 @@ const MAX_OPEN_DOCS = 2;
 
 async function getPdfium(): Promise<WrappedPdfiumModule> {
   if (!pdfiumPromise) {
-    pdfiumPromise = (async () => {
-      const resp = await fetch(pdfiumWasmUrl);
-      if (!resp.ok) {
-        throw new Error(`Failed to fetch PDFium WASM (${resp.status})`);
-      }
-      const wasmBinary = await resp.arrayBuffer();
-      const mod = await initPdfium({ wasmBinary });
+    // No wasmBinary: PDFium then compiles while streaming (with its own ArrayBuffer fallback)
+    // and does not pin a second 4.6 MB copy of the module per worker.
+    pdfiumPromise = initPdfium({ locateFile: () => pdfiumWasmUrl }).then((mod) => {
       mod.PDFiumExt_Init();
       return mod;
-    })();
+    });
+    // A failed load (e.g. offline before the WASM is cached) must not poison later requests
+    pdfiumPromise.catch(() => {
+      pdfiumPromise = null;
+    });
   }
   return pdfiumPromise;
 }
