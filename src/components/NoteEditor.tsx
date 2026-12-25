@@ -1047,10 +1047,35 @@ export function NoteEditor({
         commitPinch();
       }
     };
-    const onVisibilityChange = () => {
-      if (document.visibilityState === 'hidden') {
-        onWindowBlurOrHidden();
+    // Suspending the app mid-contact can swallow the pointerup/pointercancel, and the next
+    // pointerdown would then overwrite the unfinished stroke. Replay the page's own pointercancel
+    // path instead: it commits pen ink, drops touch dots and releases the eraser or lasso.
+    const cancelLivePointer = () => {
+      const active = activeStrokeRef.current;
+      const drag = lassoDragRef.current;
+      if (active) {
+        active.pageEl.dispatchEvent(
+          new PointerEvent('pointercancel', {
+            pointerId: active.pointerId,
+            pointerType: active.pointerType,
+          })
+        );
+      } else if (drag.active && drag.pageEl && drag.pointerId !== null) {
+        drag.pageEl.dispatchEvent(
+          new PointerEvent('pointercancel', { pointerId: drag.pointerId })
+        );
+      } else if (lassoDrawingRef.current && lassoPointerIdRef.current !== null) {
+        window.dispatchEvent(
+          new PointerEvent('pointercancel', { pointerId: lassoPointerIdRef.current })
+        );
       }
+    };
+    const onPageHide = () => {
+      cancelLivePointer();
+      onWindowBlurOrHidden();
+    };
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') onPageHide();
     };
 
     const contactOpts: AddEventListenerOptions = { capture: true, passive: true };
@@ -1066,7 +1091,10 @@ export function NoteEditor({
     scroller.addEventListener('gestureend', onGestureEnd, { passive: false });
     scroller.addEventListener('wheel', onPinchWheel, { passive: false });
     window.addEventListener('blur', onWindowBlurOrHidden);
-    document.addEventListener('visibilitychange', onVisibilityChange);
+    // Window capture: must run before App's own hidden/pagehide listeners flush pending saves,
+    // so the stroke committed here is part of that flush.
+    window.addEventListener('visibilitychange', onVisibilityChange, true);
+    window.addEventListener('pagehide', onPageHide, true);
 
     const detachMultiFinger = attachMultiFingerUndoRedo(scroller, {
       onUndo: () => {
@@ -1101,7 +1129,8 @@ export function NoteEditor({
       scroller.removeEventListener('gestureend', onGestureEnd);
       scroller.removeEventListener('wheel', onPinchWheel);
       window.removeEventListener('blur', onWindowBlurOrHidden);
-      document.removeEventListener('visibilitychange', onVisibilityChange);
+      window.removeEventListener('visibilitychange', onVisibilityChange, true);
+      window.removeEventListener('pagehide', onPageHide, true);
       detachMultiFinger();
       scroller.removeEventListener('scroll', onScroll);
       scroller.removeEventListener('touchstart', onScroll);

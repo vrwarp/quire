@@ -1,0 +1,186 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { h, render } from 'preact';
+import { act } from 'preact/test-utils';
+import { NoteEditor } from '../src/components/NoteEditor';
+import { DEFAULT_SETTINGS, createBlankPage } from '../src/engine/storage';
+import type { AppSettings, NoteDocument, VectorStroke } from '../src/types';
+
+/* Mounts the real editor in jsdom with a scriptable ink worker and pointer/touch events. */
+
+class FakeInkWorker {
+  static all: FakeInkWorker[] = [];
+  posted: Array<Record<string, unknown>> = [];
+  terminated = false;
+  onmessage: ((ev: MessageEvent) => void) | null = null;
+  onerror: ((ev: ErrorEvent) => void) | null = null;
+  constructor() {
+    FakeInkWorker.all.push(this);
+  }
+  postMessage(msg: Record<string, unknown>) {
+    this.posted.push(msg);
+  }
+  terminate() {
+    this.terminated = true;
+  }
+  addEventListener() {}
+  removeEventListener() {}
+}
+
+const resizeCallbacks = new Set<() => void>();
+let host: HTMLDivElement;
+let note: NoteDocument;
+let saves: NoteDocument[];
+
+function makeNote(strokes: VectorStroke[] = []): NoteDocument {
+  const page = { ...createBlankPage('blank', 'light', 'a0'), widthPt: 600, heightPt: 800 };
+  const tail = { ...createBlankPage('blank', 'light', 'a1'), widthPt: 600, heightPt: 800 };
+  return {
+    id: 'n1',
+    title: 'T',
+    folderId: null,
+    tags: [],
+    isFavorite: false,
+    createdAt: 1,
+    updatedAt: 1,
+    scrollDirection: 'vertical',
+    pages: [page, tail],
+    strokesByPage: { [page.pageId]: strokes, [tail.pageId]: [] },
+    textBoxesByPage: {},
+    imagesByPage: {},
+    audioSessions: [],
+  } as unknown as NoteDocument;
+}
+
+function draw(settings: Partial<AppSettings> = {}) {
+  act(() => {
+    render(
+      h(NoteEditor, {
+        note,
+        settings: { ...DEFAULT_SETTINGS, ...settings },
+        resolvedTheme: 'light',
+        sidebarCollapsed: false,
+        recordingState: 'idle',
+        recordingNoteId: null,
+        recordingSessionId: null,
+        recordingElapsedMs: 0,
+        getRecordingElapsedMs: () => 0,
+        onToggleRecording: async () => null,
+        onStopRecording: async () => {},
+        onToggleSidebar: () => {},
+        onBackToLibrary: () => {},
+        onUpdateNote: (updated: NoteDocument) => {
+          saves.push(updated);
+          note = updated;
+        },
+        onUpdateSettings: () => {},
+        onOpenPageManager: () => {},
+        onOpenExport: () => {},
+        onToast: () => {},
+        jumpToPageRequest: null,
+        onClearJumpRequest: () => {},
+      }),
+      host
+    );
+  });
+}
+
+const pageEl = () => host.querySelector<HTMLElement>('[data-page-index="0"]')!;
+const track = () => pageEl().parentElement as HTMLElement;
+const scroller = () => host.querySelector<HTMLElement>('#stage-scroller')!;
+const firstPageStrokes = () => note.strokesByPage[note.pages[0].pageId] ?? [];
+
+let clock = 1000;
+function pointer(type: string, x: number, y: number, pointerType = 'pen', pointerId = 7) {
+  const ev = new PointerEvent(type, {
+    bubbles: true,
+    cancelable: true,
+    pointerId,
+    pointerType,
+    clientX: x,
+    clientY: y,
+    pressure: 0.5,
+  });
+  clock += 8;
+  Object.defineProperty(ev, 'timeStamp', { value: clock });
+  act(() => {
+    pageEl().dispatchEvent(ev);
+  });
+}
+
+type FakeTouch = { identifier: number; clientX: number; clientY: number; target: EventTarget };
+function touch(type: string, touches: FakeTouch[], changed = touches, on: EventTarget = pageEl()) {
+  const ev = new Event(type, { bubbles: true, cancelable: true });
+  Object.assign(ev, { touches, changedTouches: changed, targetTouches: touches });
+  act(() => {
+    on.dispatchEvent(ev);
+  });
+}
+const finger = (identifier: number, clientX: number, clientY: number): FakeTouch => ({
+  identifier,
+  clientX,
+  clientY,
+  target: pageEl(),
+});
+
+function setHidden(hidden: boolean) {
+  Object.defineProperty(document, 'visibilityState', {
+    configurable: true,
+    get: () => (hidden ? 'hidden' : 'visible'),
+  });
+  act(() => {
+    document.dispatchEvent(new Event('visibilitychange', { bubbles: true }));
+  });
+}
+
+beforeEach(() => {
+  FakeInkWorker.all = [];
+  saves = [];
+  resizeCallbacks.clear();
+  vi.stubGlobal('Worker', FakeInkWorker);
+  vi.stubGlobal('OffscreenCanvas', class {});
+  vi.stubGlobal(
+    'ResizeObserver',
+    class {
+      constructor(private cb: () => void) {}
+      observe() {
+        resizeCallbacks.add(this.cb);
+      }
+      unobserve() {}
+      disconnect() {
+        resizeCallbacks.delete(this.cb);
+      }
+    }
+  );
+  vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null);
+  Object.assign(HTMLCanvasElement.prototype, { transferControlToOffscreen: () => ({}) });
+  note = makeNote();
+  host = document.createElement('div');
+  document.body.appendChild(host);
+});
+
+afterEach(() => {
+  act(() => render(null, host));
+  host.remove();
+  setHidden(false);
+  vi.restoreAllMocks();
+  vi.unstubAllGlobals();
+});
+
+describe('editor suspend / resume', () => {
+  it('commits a pen stroke whose pointerup never arrives because the app was hidden', () => {
+    draw();
+    let savedBeforeAppFlush = -1;
+    const appFlush = () => {
+      savedBeforeAppFlush = saves.length;
+    };
+    document.addEventListener('visibilitychange', appFlush);
+    pointer('pointerdown', 100, 100);
+    pointer('pointermove', 140, 130);
+    setHidden(true);
+    document.removeEventListener('visibilitychange', appFlush);
+
+    expect(firstPageStrokes()).toHaveLength(1);
+    expect(firstPageStrokes()[0].points.length).toBeGreaterThan(1);
+    expect(savedBeforeAppFlush).toBe(1);
+  });
+});
