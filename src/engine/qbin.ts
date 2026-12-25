@@ -128,20 +128,19 @@ export function decodePageQbin(bytes: Uint8Array): PagePayload {
 
   let offset = alignedPointsOffset;
   const strokes: VectorStroke[] = meta.strokes.map((sm) => {
-    // Sized once from the header: growing 5,000 arrays by push re-copies them and leaves slack
-    const available = Math.floor((bytes.byteLength - offset) / POINT_STRIDE_BYTES);
-    const pointCount = sm.pointCount > 0 ? Math.min(sm.pointCount, available) : 0;
     const points: StrokePoint[] = [];
-    points.length = pointCount;
-    for (let i = 0; i < pointCount; i++) {
-      points[i] = {
+    for (let i = 0; i < sm.pointCount; i++) {
+      if (offset + POINT_STRIDE_BYTES > bytes.byteLength) {
+        break;
+      }
+      points.push({
         x: view.getFloat32(offset, true),
         y: view.getFloat32(offset + 4, true),
         pressure: view.getUint16(offset + 8, true) / 65535,
         dtMs: view.getUint16(offset + 10, true),
         altitude: view.getInt16(offset + 12, true) / 10000,
         azimuth: view.getInt16(offset + 14, true) / 5000,
-      };
+      });
       offset += POINT_STRIDE_BYTES;
     }
     return {
