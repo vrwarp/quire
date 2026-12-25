@@ -72,8 +72,12 @@ export class PageSpatialIndex {
     const maxCy = Math.floor(b.maxY / this.cellSize);
 
     // A damaged or foreign archive can carry absurd bounds (even Infinity, from a JSON `1e999`);
-    // walking their cells would hang the app. Negated so NaN also lands here.
-    if (!((maxCx - minCx + 1) * (maxCy - minCy + 1) <= MAX_CELLS_PER_STROKE)) {
+    // walking their cells would hang the app. Negated so NaN also lands here. Each side is checked
+    // too: inverted x bounds make the area negative while the y loop still runs for billions.
+    const cols = maxCx - minCx + 1;
+    const rows = maxCy - minCy + 1;
+    const max = MAX_CELLS_PER_STROKE;
+    if (!(cols <= max && rows <= max && cols * rows <= max)) {
       this.oversized.push(stroke);
       return;
     }

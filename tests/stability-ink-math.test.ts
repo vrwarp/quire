@@ -64,6 +64,19 @@ describe('PageSpatialIndex stability', () => {
   });
 });
 
+describe('PageSpatialIndex inverted bounds', () => {
+  it('does not walk a huge row range when the x bounds are inverted', () => {
+    const inverted: VectorStroke = {
+      ...makeStroke('v', [makePt(20, 20), makePt(40, 20)]),
+      bbox: { minX: 500, minY: 0, maxX: 0, maxY: 1e10 },
+    };
+    const index = new PageSpatialIndex(48);
+    const t0 = performance.now();
+    index.sync([inverted]);
+    expect(performance.now() - t0).toBeLessThan(500);
+  });
+});
+
 describe('partialEraseStroke stability', () => {
   it('reports no change when a resting eraser hits the same spot again', () => {
     let seq = 0;
