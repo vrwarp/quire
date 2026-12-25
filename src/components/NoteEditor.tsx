@@ -1391,6 +1391,9 @@ export function NoteEditor({
         if (document.activeElement?.tagName === 'TEXTAREA' || document.activeElement?.tagName === 'INPUT') {
           return;
         }
+        // Behind a dialog (Page Manager, or "open in another tab" while storage is handed over)
+        // the page is out of sight: never change ink the user cannot see
+        if (document.querySelector('[aria-modal="true"]')) return;
         e.preventDefault();
         if (e.shiftKey) performRedo();
         else performUndo();
