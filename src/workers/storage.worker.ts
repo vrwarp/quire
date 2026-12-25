@@ -732,15 +732,17 @@ async function handleRpc(method: string, params: Record<string, unknown> = {}): 
         openAudioHandles.set(key, entry);
       }
       entry.handle.write(chunk, { at: entry.offset });
-      entry.offset += chunk.byteLength;
+      const end = entry.offset + chunk.byteLength;
       entry.handle.flush();
       db.exec({
         sql: `INSERT INTO blob_refs(blob_key, ref_count, byte_size)
               VALUES (?, 1, ?)
               ON CONFLICT(blob_key) DO UPDATE SET byte_size = excluded.byte_size`,
-        bind: [key, entry.offset],
+        bind: [key, end],
       });
-      return entry.offset;
+      // Advance only on success: the recorder retries a failed append and must overwrite this range
+      entry.offset = end;
+      return end;
     }
 
     case 'finalizeBlobStream': {
