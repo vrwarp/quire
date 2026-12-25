@@ -437,9 +437,8 @@ select:focus-visible {
   align-items: center;
   justify-content: space-between;
   padding: 14px 22px;
+  /* No backdrop-filter: only the flat desk colour sits behind (nothing scrolls under it). */
   background: var(--surface-glass);
-  backdrop-filter: blur(14px);
-  -webkit-backdrop-filter: blur(14px);
   border-bottom: 1px solid var(--border-subtle);
   gap: 12px;
 }
@@ -619,8 +618,6 @@ select:focus-visible {
   justify-content: space-between;
   padding: 8px 14px;
   background: var(--surface-glass);
-  backdrop-filter: blur(14px);
-  -webkit-backdrop-filter: blur(14px);
   border-bottom: 1px solid var(--border-subtle);
   gap: 10px;
   z-index: 25;
