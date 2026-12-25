@@ -300,4 +300,19 @@ describe('storage worker: blob GC and permanent deletion', () => {
     expect(await rpc('loadBlob', { key: 'img_new' })).toEqual(new Uint8Array([1, 2, 3]));
     expect(quireDir('blobs').files.has('img_trash')).toBe(false);
   });
+
+  it('keeps page files that another note still uses', async () => {
+    await rpc('saveNote', { note: note('n1', [page('p1', 'a')]) });
+    await rpc('saveNote', { note: note('copy', [page('p1', 'a')]) });
+    await rpc('hardDeleteNote', { noteId: 'copy' });
+    expect(await strokeIds('n1', 'p1')).toEqual(['a']);
+  });
+
+  it('removes the thumbnails and WAL files of blank pages', async () => {
+    await rpc('saveNote', { note: note('n1', [page('p1')]), dirtyPageIds: ['p1'] });
+    await rpc('saveThumbnail', { pageId: 'p1', data: new Uint8Array([1]) });
+    await rpc('hardDeleteNote', { noteId: 'n1' });
+    expect(quireDir('thumbs').files.size).toBe(0);
+    expect(quireDir('wal').files.size).toBe(0);
+  });
 });

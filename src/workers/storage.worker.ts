@@ -422,6 +422,13 @@ async function savePagePayload(
   }
 }
 
+function listPageIds(sql: string, noteId: string): string[] {
+  const rows: Array<{ pages_json: string }> = db.selectObjects(sql, [noteId]);
+  return rows.flatMap((r) =>
+    (JSON.parse(r.pages_json || '[]') as PageDescriptor[]).map((p) => p.pageId)
+  );
+}
+
 /** Lets the next GC reclaim the blobs of a note that is about to be deleted for good. */
 async function releaseSessionBlobs(noteId: string): Promise<void> {
   if (sessionBlobKeys.size === 0) return;
@@ -767,11 +774,21 @@ async function handleRpc(method: string, params: Record<string, unknown> = {}): 
         'SELECT page_id FROM page_index WHERE note_id = ?',
         [noteId]
       );
+      const pageIds = new Set(pageRows.map((p) => p.page_id));
+      // page_index has no rows for blank pages, but those can own a WAL file and a thumbnail
+      for (const pid of listPageIds('SELECT pages_json FROM notes WHERE id = ?', noteId)) {
+        pageIds.add(pid);
+      }
+      // Page files are keyed by page id only and a sync conflict copy shares the ids of the
+      // original note: never delete ink that another note still uses.
+      for (const pid of listPageIds('SELECT pages_json FROM notes WHERE id != ?', noteId)) {
+        pageIds.delete(pid);
+      }
       await ensureOpfsDirs();
-      for (const p of pageRows) {
-        await deleteOpfsFile(pagesDir!, `${p.page_id}.qbin`);
-        await deleteOpfsFile(walDir!, `${p.page_id}.wal`);
-        await deleteOpfsFile(thumbsDir!, `${p.page_id}.webp`);
+      for (const pid of pageIds) {
+        await deleteOpfsFile(pagesDir!, `${pid}.qbin`);
+        await deleteOpfsFile(walDir!, `${pid}.wal`);
+        await deleteOpfsFile(thumbsDir!, `${pid}.webp`);
       }
       db.exec({ sql: 'DELETE FROM page_index WHERE note_id = ?', bind: [noteId] });
       db.exec({ sql: 'DELETE FROM notes_fts WHERE note_id = ?', bind: [noteId] });
