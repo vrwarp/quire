@@ -1,5 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AudioSyncRecorder } from '../src/engine/audio';
+import { pdfEngine } from '../src/engine/pdfEngine';
 import { quireStorage } from '../src/engine/storage';
 import {
   generateAndCacheThumbnail,
@@ -380,6 +381,16 @@ describe('thumbnails', () => {
     await generateAndCacheThumbnail(page('t4', 20, 14_400), [], []);
     expect(created[0].height).toBeLessThanOrEqual(2560);
     expect(canvases.map((c) => c.width * c.height)).toEqual([0]);
+  });
+
+  it('does not overwrite a stored PDF preview when the page cannot be rendered', async () => {
+    vi.spyOn(pdfEngine, 'renderPageTile').mockResolvedValue(null);
+    const pdfPage: PageDescriptor = {
+      ...page('t5'),
+      source: { kind: 'pdf', blobKey: 'b', pdfPageNumber: 1, rotation: 0, fileName: 'x.pdf' },
+    };
+    expect(await generateAndCacheThumbnail(pdfPage, [], [])).toBeNull();
+    expect(quireStorage.saveThumbnail).not.toHaveBeenCalled();
   });
 
   it('does not let a slow cache read replace a newer thumbnail', async () => {
