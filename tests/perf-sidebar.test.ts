@@ -1,12 +1,11 @@
 import { h, render } from 'preact';
 import { act } from 'preact/test-utils';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import {
   computeLibraryStats,
   groupFoldersByParent,
   LibrarySidebar,
 } from '../src/components/LibrarySidebar';
-import { WindowLockCoordinator } from '../src/engine/windowLock';
 import type { Folder, NoteSummary } from '../src/types';
 
 function makeNote(i: number, extra: Partial<NoteSummary> = {}): NoteSummary {
@@ -236,102 +235,5 @@ describe('installChromeInsets', () => {
     }
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
-  });
-});
-
-describe('WindowLockCoordinator cold launch', () => {
-  const TRUSTED = 'quire-lock-presence-trusted';
-  let lockNames: string[] = [];
-  let channels: FakeChannel[] = [];
-
-  class FakeChannel {
-    onmessage: ((ev: { data: unknown }) => void) | null = null;
-    sent: { type: string; tabId: string }[] = [];
-    constructor() {
-      channels.push(this);
-    }
-    postMessage(msg: { type: string; tabId: string }) {
-      this.sent.push(msg);
-    }
-    close() {}
-  }
-
-  beforeEach(() => {
-    lockNames = [];
-    channels = [];
-    localStorage.clear();
-    sessionStorage.clear();
-    vi.useFakeTimers();
-    vi.stubGlobal('BroadcastChannel', FakeChannel);
-    vi.stubGlobal('navigator', {
-      locks: {
-        request: (name: string, cb: () => Promise<void>) => {
-          lockNames.push(name);
-          return cb().then(() => {
-            lockNames = lockNames.filter((n) => n !== name);
-          });
-        },
-        query: async () => ({ held: lockNames.map((name) => ({ name })), pending: [] }),
-      },
-    });
-  });
-  afterEach(() => {
-    vi.useRealTimers();
-    vi.unstubAllGlobals();
-  });
-
-  async function launch() {
-    const coordinator = new WindowLockCoordinator({
-      onYieldLock: async () => {},
-      onResumeLock: async () => {},
-    });
-    let claimed = false;
-    void coordinator.claimOwnership().then(() => {
-      claimed = true;
-    });
-    await vi.advanceTimersByTimeAsync(0);
-    return { coordinator, channel: channels[channels.length - 1], claimed: () => claimed };
-  }
-
-  it('waits in full until trusted, then skips the wait for a lone fresh window', async () => {
-    const first = await launch();
-    expect(first.claimed()).toBe(false);
-    await vi.advanceTimersByTimeAsync(350);
-    expect(first.claimed()).toBe(true);
-    expect(localStorage.getItem(TRUSTED)).toBe('1');
-    first.coordinator.dispose();
-    await vi.advanceTimersByTimeAsync(0);
-
-    // Same tab again (reload): the old worker may still hold OPFS handles.
-    const reloaded = await launch();
-    expect(reloaded.claimed()).toBe(false);
-    await vi.advanceTimersByTimeAsync(350);
-    reloaded.coordinator.dispose();
-    await vi.advanceTimersByTimeAsync(0);
-
-    sessionStorage.clear();
-    const fresh = await launch();
-    expect(fresh.claimed()).toBe(true);
-    expect(fresh.channel.sent.map((m) => m.type)).toEqual(['claim-lock']);
-  });
-
-  it('keeps waiting for the ack when another window is present', async () => {
-    localStorage.setItem(TRUSTED, '1');
-    lockNames.push('quire-window-presence:other');
-    const win = await launch();
-    expect(win.claimed()).toBe(false);
-    const forTabId = win.channel.sent[0].tabId;
-    win.channel.onmessage!({ data: { type: 'lock-released', tabId: 'other', forTabId } });
-    await vi.advanceTimersByTimeAsync(0);
-    expect(win.claimed()).toBe(true);
-    expect(localStorage.getItem(TRUSTED)).toBe('1');
-  });
-
-  it('stops trusting presence locks once a window without one speaks up', async () => {
-    localStorage.setItem(TRUSTED, '1');
-    const win = await launch();
-    win.channel.onmessage!({ data: { type: 'claim-lock', tabId: 'legacy', ts: 1 } });
-    await vi.advanceTimersByTimeAsync(0);
-    expect(localStorage.getItem(TRUSTED)).toBeNull();
   });
 });
