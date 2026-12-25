@@ -1,0 +1,93 @@
+import { h, render } from 'preact';
+import { act } from 'preact/test-utils';
+import { useState } from 'preact/hooks';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { FloatingToolbar } from '../src/components/FloatingToolbar';
+import { normalizeLoadedSettings } from '../src/engine/storage';
+import type { AppSettings, ToolKind } from '../src/types';
+
+let host: HTMLDivElement;
+let latest: AppSettings;
+let selected: string[];
+
+function Harness({ tool }: { tool: ToolKind }) {
+  const [settings, setSettings] = useState(latest);
+  latest = settings;
+  return h(FloatingToolbar, {
+    settings,
+    effectiveTool: tool,
+    activePreset: settings.toolPresets.find((p) => p.id === settings.activePresetId)!,
+    activePagePaperTheme: 'light',
+    zoom: 1,
+    closePopoverSignal: 0,
+    onSelectPreset: (p) => {
+      selected.push(p.id);
+    },
+    onSelectUtilityTool: () => {},
+    onUpdateSettings: setSettings,
+    onUndo: () => {},
+    onRedo: () => {},
+  });
+}
+
+const slots = () => [...host.querySelectorAll<HTMLElement>('.tool-preset-btn')];
+const order = () => latest.toolPresets.map((p) => p.id);
+const ghost = () => host.querySelector('.preset-drag-ghost');
+
+function fire(target: EventTarget, type: string, x: number, y: number, pointerId = 7) {
+  act(() => {
+    target.dispatchEvent(
+      new PointerEvent(type, {
+        bubbles: true,
+        cancelable: true,
+        pointerId,
+        pointerType: 'touch',
+        buttons: type === 'pointerup' ? 0 : 1,
+        clientX: x,
+        clientY: y,
+      })
+    );
+  });
+}
+
+/** Long-presses slot 0 (40 px slots starting at x = 0) and keeps the pointer down. */
+function longPressFirstSlot() {
+  fire(slots()[0], 'pointerdown', 20, 20);
+  act(() => {
+    vi.advanceTimersByTime(500);
+  });
+}
+
+beforeEach(() => {
+  vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+  latest = normalizeLoadedSettings(null);
+  selected = [];
+  host = document.createElement('div');
+  document.body.appendChild(host);
+  vi.spyOn(Element.prototype, 'getBoundingClientRect').mockImplementation(function (this: Element) {
+    const i = slots().indexOf(this as HTMLElement);
+    return i >= 0 ? new DOMRect(i * 40, 0, 40, 40) : new DOMRect(0, 0, 400, 40);
+  });
+  act(() => render(h(Harness, { tool: 'pen' }), host));
+});
+
+afterEach(() => {
+  act(() => render(null, host));
+  host.remove();
+  vi.restoreAllMocks();
+  vi.useRealTimers();
+});
+
+describe('FloatingToolbar gesture stability', () => {
+  it('ends a preset drag released away from the slots after a reorder dropped pointer capture', () => {
+    const before = order();
+    longPressFirstSlot();
+    fire(slots()[0], 'pointermove', 70, 20);
+    expect(order()).toEqual([before[1], before[0], ...before.slice(2)]);
+    expect(ghost()).not.toBeNull();
+    // Capture is gone, so the browser now targets whatever is under the finger.
+    fire(document.body, 'pointermove', 70, 300);
+    fire(document.body, 'pointerup', 70, 300);
+    expect(ghost()).toBeNull();
+  });
+});

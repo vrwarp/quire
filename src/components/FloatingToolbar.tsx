@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'preact/hooks';
+import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
 import {
   Check,
   Eraser,
@@ -452,6 +452,26 @@ export function FloatingToolbar({
     setDragState(null);
   };
 
+  // A live drag is tracked on window, not on the slot button: reordering moves the dragged
+  // button in the DOM, which drops its pointer capture, so a release away from the slots would
+  // never reach the button and the drag would stay stuck.
+  const dragHandlersRef = useRef({ move: handlePresetPointerMove, finish: finishPresetDrag });
+  dragHandlersRef.current = { move: handlePresetPointerMove, finish: finishPresetDrag };
+  const isDragTracked = dragState !== null;
+  useLayoutEffect(() => {
+    if (!isDragTracked) return;
+    const onMove = (e: PointerEvent) => dragHandlersRef.current.move(e);
+    const onEnd = (e: PointerEvent) => dragHandlersRef.current.finish(e);
+    window.addEventListener('pointermove', onMove, true);
+    window.addEventListener('pointerup', onEnd, true);
+    window.addEventListener('pointercancel', onEnd, true);
+    return () => {
+      window.removeEventListener('pointermove', onMove, true);
+      window.removeEventListener('pointerup', onEnd, true);
+      window.removeEventListener('pointercancel', onEnd, true);
+    };
+  }, [isDragTracked]);
+
   const handlePresetClick = (preset: ToolPreset) => {
     if (suppressNextClickRef.current) {
       suppressNextClickRef.current = false;
@@ -551,9 +571,6 @@ export function FloatingToolbar({
                 aria-pressed={isSlotActive}
                 onContextMenu={(e) => e.preventDefault()}
                 onPointerDown={(e) => handlePresetPointerDown(preset, e)}
-                onPointerMove={handlePresetPointerMove}
-                onPointerUp={finishPresetDrag}
-                onPointerCancel={finishPresetDrag}
                 onClick={() => handlePresetClick(preset)}
               >
                 <span class="preset-icon-glyph" style={{ color: displayHex }}>
