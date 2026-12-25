@@ -72,6 +72,22 @@ describe('NoteSaveQueue', () => {
     expect(write.mock.calls[1][0].strokesByPage).toBe(note.strokesByPage);
   });
 
+  it('holds edits made while another window owns storage and writes them on resume', async () => {
+    const { write, onError, queue } = setup();
+    const note = makeNote();
+    queue.suspend();
+    queue.enqueue(note, ['p1']);
+    await vi.advanceTimersByTimeAsync(60_000);
+    await queue.flush();
+    expect(write).not.toHaveBeenCalled();
+    expect(onError).not.toHaveBeenCalled();
+    expect(queue.pendingNotes()).toEqual([note]);
+    queue.resume();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(write.mock.calls[0][1]).toEqual(['p1']);
+    expect(queue.pendingNotes()).toEqual([]);
+  });
+
   it('does not write a note back after it was cancelled mid-write', async () => {
     const { write, queue } = setup();
     const note = makeNote();

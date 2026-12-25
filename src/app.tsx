@@ -239,29 +239,62 @@ export function App() {
   // Hydrate SQLite/OPFS StorageSyncWorker + WindowLockCoordinator on cold launch
   useEffect(() => {
     let mounted = true;
+    let lockTurn = 0;
     const coordinator = new WindowLockCoordinator({
       onYieldLock: async () => {
+        lockTurn++;
         if (mounted) setPausedByOtherTab(true);
         // The worker rejects writes once paused, and the pause request would overtake un-awaited saves
         await flushPendingSaves();
+        saveQueue.suspend();
         await quireStorage.pauseForLockHandoff();
       },
       onResumeLock: async () => {
-        await quireStorage.resumeAfterLockHandoff();
-        const [loadedSettings, loadedSummaries, loadedFolders] = await Promise.all([
-          quireStorage.loadSettings(),
-          quireStorage.loadNoteSummaries(),
-          quireStorage.loadAllFolders(),
-        ]);
-        if (!mounted) return;
-        setSettings(loadedSettings);
-        setNoteSummaries(loadedSummaries);
-        setFolders(loadedFolders);
-        if (activeNoteRef.current) {
-          const refreshed = await quireStorage.loadNote(activeNoteRef.current.id);
-          if (mounted) setActiveNote(refreshed);
+        const turn = ++lockTurn;
+        const isCurrent = () => mounted && turn === lockTurn;
+        const reload = async () => {
+          await quireStorage.resumeAfterLockHandoff();
+          const [loadedSettings, loadedSummaries, loadedFolders] = await Promise.all([
+            quireStorage.loadSettings(),
+            quireStorage.loadNoteSummaries(),
+            quireStorage.loadAllFolders(),
+          ]);
+          if (!isCurrent()) return;
+          // Edits that missed the handoff are still queued: keep them unless the other window
+          // has saved a newer version of that note since
+          for (const queued of saveQueue.pendingNotes()) {
+            const stored = loadedSummaries.find((n) => n.id === queued.id);
+            if (stored && stored.hlc.ts > queued.hlc.ts) {
+              saveQueue.cancel(queued.id);
+              logDiagnostic('warn', 'storage', `Dropped edits superseded by another window: ${queued.id}`);
+              showToast(`"${queued.title}" was updated in the other window; showing that version.`, 6000);
+            }
+          }
+          setSettings(loadedSettings);
+          setNoteSummaries(loadedSummaries);
+          setFolders(loadedFolders);
+          if (activeNoteRef.current) {
+            const refreshed = await loadLatestNote(activeNoteRef.current.id);
+            if (!isCurrent()) return;
+            const usable = refreshed && !refreshed.deletedAt ? refreshed : null;
+            setActiveNote(usable);
+            setActiveNoteId(usable?.id ?? null);
+          }
+          saveQueue.resume();
+          setPausedByOtherTab(false);
+        };
+        // The other window can still be releasing its file handles, so keep trying: the overlay
+        // button does nothing once this window counts as the owner again
+        for (let attempt = 1; isCurrent(); attempt++) {
+          try {
+            await reload();
+            return;
+          } catch (err) {
+            logDiagnostic('warn', 'storage', `Resume after window handoff failed (attempt ${attempt})`, err);
+            if (attempt % 5 === 0) showToast('Still waiting for the other Quire window to release storage…');
+            await new Promise((resolve) => setTimeout(resolve, 500));
+          }
         }
-        setPausedByOtherTab(false);
       },
     });
     lockCoordinatorRef.current = coordinator;
@@ -303,7 +336,7 @@ export function App() {
       mounted = false;
       coordinator.dispose();
     };
-  }, [flushPendingSaves]);
+  }, [flushPendingSaves, loadLatestNote, saveQueue, showToast]);
 
   // History popstate listener (supports iPadOS swipe-back & browser Back/Forward)
   useEffect(() => {

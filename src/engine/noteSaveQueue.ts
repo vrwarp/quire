@@ -23,6 +23,7 @@ export class NoteSaveQueue {
   private inFlight = new Map<string, { note: NoteDocument; writes: number }>();
   private writes = new Set<Promise<void>>();
   private consecutiveFailures = 0;
+  private suspended = false;
 
   private readonly write: (note: NoteDocument, dirtyPageIds?: string[]) => Promise<void>;
   private readonly onError: (err: unknown) => void;
@@ -45,6 +46,20 @@ export class NoteSaveQueue {
   async flush(): Promise<void> {
     for (const id of this.pending.keys()) this.dispatch(id);
     await Promise.all(this.writes);
+  }
+
+  /** Holds writes back while another window owns storage; edits stay queued until `resume`. */
+  suspend(): void {
+    this.suspended = true;
+  }
+
+  resume(): void {
+    this.suspended = false;
+    void this.flush();
+  }
+
+  pendingNotes(): NoteDocument[] {
+    return [...this.pending.values()].map((entry) => entry.note);
   }
 
   cancel(noteId: string): void {
@@ -79,7 +94,7 @@ export class NoteSaveQueue {
 
   private dispatch(noteId: string): void {
     const entry = this.pending.get(noteId);
-    if (!entry) return;
+    if (!entry || this.suspended) return;
     clearTimeout(entry.timer);
     this.pending.delete(noteId);
 
