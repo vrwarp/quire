@@ -145,6 +145,20 @@ describe('PageManagerModal', () => {
     expect(requested.sort()).toEqual(makePages(60).map((p) => p.pageId).sort());
   });
 
+  it('starts no further thumbnail reads once the page manager closes', async () => {
+    const pending: Array<(url: string | null) => void> = [];
+    thumbs.load.mockImplementation(() => new Promise((resolve) => pending.push(resolve)));
+    await mount(makeProps(makeNote(makePages(20))));
+    const started = thumbs.load.mock.calls.length;
+
+    await act(async () => render(null, root));
+    await act(async () => {
+      pending.forEach((resolve, i) => resolve(`blob:${i}`));
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    expect(thumbs.load).toHaveBeenCalledTimes(started);
+  });
+
   it('does not re-read missing thumbnails after a page op, but picks up new ones', async () => {
     const pages = makePages(8);
     await mount(makeProps(makeNote(pages)));
@@ -259,5 +273,42 @@ describe('ExportModal', () => {
     await act(async () => root.querySelector<HTMLButtonElement>('#btn-export-vector-pdf')!.click());
     await vi.waitFor(() => expect(props.onClose).toHaveBeenCalled());
     expect(exporter.exportNoteToVectorPdf.mock.calls[0][1].pageIndices).toEqual([0, 1, 3, 4]);
+  });
+
+  it('selects the same pages as an unclamped range loop', async () => {
+    const reference = (text: string, count: number, active: number) => {
+      const out = new Set<number>();
+      for (const part of text.split(',')) {
+        const [a, b = a] = part.split('-').map((n) => parseInt(n.trim(), 10));
+        if (Number.isNaN(a) || Number.isNaN(b)) continue;
+        for (let i = Math.min(a, b); i <= Math.max(a, b); i++) {
+          if (i >= 1 && i <= count) out.add(i - 1);
+        }
+      }
+      return out.size > 0 ? [...out].sort((x, y) => x - y) : [active];
+    };
+    const inputs = ['', 'x', '0', '9', '2', '5-2', '1-1', '6-9', '0-0', '3 - 40, 1', '2-, 4', '1-3,2-4'];
+    const props = {
+      note: makeNote(makePages(5)),
+      activePageIndex: 2,
+      onClose: vi.fn(),
+      onToast: vi.fn(),
+    };
+    await act(async () => render(h(ExportModal, props), root));
+    const custom = [...root.querySelectorAll('button')].find((b) => b.textContent === 'Custom')!;
+    await act(async () => custom.click());
+    for (const [i, text] of inputs.entries()) {
+      exporter.exportNoteToVectorPdf.mockClear();
+      const input = root.querySelector<HTMLInputElement>('input[type="text"]')!;
+      await act(async () => {
+        input.value = text;
+        input.dispatchEvent(new Event('input', { bubbles: true }));
+      });
+      await act(async () => root.querySelector<HTMLButtonElement>('#btn-export-vector-pdf')!.click());
+      await vi.waitFor(() => expect(props.onClose).toHaveBeenCalledTimes(i + 1));
+      expect(exporter.exportNoteToVectorPdf.mock.calls[0][1].pageIndices, text).toEqual(
+        reference(text, 5, 2)
+      );
+    }
   });
 });
