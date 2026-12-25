@@ -397,7 +397,10 @@ export function partialEraseStroke(
     const u1 = Math.max(0, t1);
     const u2 = Math.min(1, t2);
 
-    if (u1 >= u2) {
+    // A cut end lies exactly on the eraser circle, so rounding makes a resting eraser "clip" a
+    // ~1e-14 pt sliver of it on every move event. Nothing is erased: report the segment untouched.
+    const sliver = u2 - u1 < 1 && (u2 - u1) * Math.sqrt(a) < 1e-3;
+    if (u1 >= u2 || sliver) {
       if (current.length === 0) current.push(pA);
       current.push(pB);
       continue;

@@ -1,6 +1,9 @@
 import type { BBox, PageDescriptor, ScrollDirection, VectorStroke } from '../types';
 import { bboxesIntersect } from './inkMath';
 
+/** Most grid cells one stroke may occupy (~3000 pt square); larger ones skip the grid. */
+const MAX_CELLS_PER_STROKE = 4096;
+
 /**
  * Dynamic 2D Spatial Grid Index (R-tree / Uniform Spatial Hash) per Page.
  *
@@ -10,6 +13,8 @@ import { bboxesIntersect } from './inkMath';
 export class PageSpatialIndex {
   private readonly cellSize: number;
   private cells = new Map<number, VectorStroke[]>();
+  /** Strokes whose bounds are too large to spread over the grid; checked on every query. */
+  private oversized: VectorStroke[] = [];
   private strokeRef: VectorStroke[] | null = null;
   private strokeCount = 0;
 
@@ -29,7 +34,7 @@ export class PageSpatialIndex {
       this.strokeRef !== null &&
       strokes.length === this.strokeCount + 1 &&
       strokes.length > 1 &&
-      strokes[strokes.length - 2] === this.strokeRef[this.strokeCount - 1]
+      this.isUnchangedPrefix(strokes)
     ) {
       this.insert(strokes[strokes.length - 1]);
       this.strokeRef = strokes;
@@ -38,11 +43,25 @@ export class PageSpatialIndex {
     }
 
     this.cells.clear();
+    this.oversized = [];
     for (let i = 0; i < strokes.length; i++) {
       this.insert(strokes[i]);
     }
     this.strokeRef = strokes;
     this.strokeCount = strokes.length;
+  }
+
+  /**
+   * The index only syncs when something queries it, so several edits can hide between two syncs
+   * (move strokes with the lasso, then draw one more). Every earlier stroke has to be the same
+   * object, not just the last one, or moved strokes stay indexed at their old position.
+   */
+  private isUnchangedPrefix(strokes: VectorStroke[]): boolean {
+    const prev = this.strokeRef!;
+    for (let i = this.strokeCount - 1; i >= 0; i--) {
+      if (strokes[i] !== prev[i]) return false;
+    }
+    return true;
   }
 
   private insert(stroke: VectorStroke): void {
@@ -51,6 +70,17 @@ export class PageSpatialIndex {
     const maxCx = Math.floor(b.maxX / this.cellSize);
     const minCy = Math.floor(b.minY / this.cellSize);
     const maxCy = Math.floor(b.maxY / this.cellSize);
+
+    // A damaged or foreign archive can carry absurd bounds (even Infinity, from a JSON `1e999`);
+    // walking their cells would hang the app. Negated so NaN also lands here. Each side is checked
+    // too: inverted x bounds make the area negative while the y loop still runs for billions.
+    const cols = maxCx - minCx + 1;
+    const rows = maxCy - minCy + 1;
+    const max = MAX_CELLS_PER_STROKE;
+    if (!(cols <= max && rows <= max && cols * rows <= max)) {
+      this.oversized.push(stroke);
+      return;
+    }
 
     for (let cy = minCy; cy <= maxCy; cy++) {
       for (let cx = minCx; cx <= maxCx; cx++) {
@@ -72,7 +102,7 @@ export class PageSpatialIndex {
     const maxCy = Math.floor(box.maxY / this.cellSize);
 
     const seen = new Set<string>();
-    const results: VectorStroke[] = [];
+    const results: VectorStroke[] = this.oversized.filter((s) => bboxesIntersect(s.bbox, box));
     for (let cy = minCy; cy <= maxCy; cy++) {
       for (let cx = minCx; cx <= maxCx; cx++) {
         const bucket = this.cells.get(this.cellKey(cx, cy));
@@ -113,8 +143,10 @@ export function computePageLayoutOffsets(
   pages: PageDescriptor[],
   zoom: number,
   direction: ScrollDirection,
-  gapPx = 22,
-  leadingPadPx = 28
+  // Must match the gap of `.stage-pages-track` and the leading padding of `.stage-scroller` in
+  // index.css: a gap error adds up page by page and unmounts the canvases on screen in long notes.
+  gapPx = direction === 'vertical' ? 24 : 28,
+  leadingPadPx = direction === 'vertical' ? 80 : 36
 ): PageLayoutOffsets {
   const n = pages.length;
   const starts = new Float64Array(n);
