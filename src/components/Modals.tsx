@@ -669,6 +669,9 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
 }
 
+// iPad Safari asks before it reads a blob download; revoking while that prompt is up fails the save.
+const DOWNLOAD_URL_TTL_MS = 60_000;
+
 // A restore outlives the sheet that started it, so a reopened Settings must still see it running.
 let restoreJob: Promise<void> | null = null;
 
@@ -749,7 +752,7 @@ export function SettingsModal({
     document.body.appendChild(a);
     a.click();
     a.remove();
-    window.setTimeout(() => URL.revokeObjectURL(url), 4000);
+    window.setTimeout(() => URL.revokeObjectURL(url), DOWNLOAD_URL_TTL_MS);
   };
 
   const handleDownloadInputTrace = async () => {
@@ -767,7 +770,7 @@ export function SettingsModal({
       document.body.appendChild(a);
       a.click();
       a.remove();
-      window.setTimeout(() => URL.revokeObjectURL(url), 4000);
+      window.setTimeout(() => URL.revokeObjectURL(url), DOWNLOAD_URL_TTL_MS);
       const nextStats = await inputTraceRecorder.getStats();
       if (nextStats) setTraceStats(nextStats);
     } finally {

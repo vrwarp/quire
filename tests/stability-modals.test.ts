@@ -196,6 +196,38 @@ describe('SettingsModal restore', () => {
   });
 });
 
+describe('SettingsModal downloads', () => {
+  it('keeps the diagnostics blob URL alive while the Safari download prompt is open', async () => {
+    const revoke = vi.fn();
+    Object.assign(URL, { createObjectURL: () => 'blob:diag', revokeObjectURL: revoke });
+    vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(noop);
+    mount(
+      h(SettingsModal, {
+        settings: DEFAULT_SETTINGS,
+        storageHealth: null,
+        pwaUpdateAvailable: false,
+        onCheckForUpdates: async () => {},
+        onApplyPwaUpdate: noop,
+        onUpdateSettings: noop,
+        onExportFullBackup: async () => {},
+        onImportFullBackup: async () => {},
+        onPickLocalBackupFolder: async () => {},
+        onClose: noop,
+      })
+    );
+    vi.useFakeTimers();
+    try {
+      button('Export Log').click();
+      vi.advanceTimersByTime(30_000);
+      expect(revoke).not.toHaveBeenCalled();
+      vi.advanceTimersByTime(60_000);
+      expect(revoke).toHaveBeenCalledWith('blob:diag');
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});
+
 describe('PageManagerModal', () => {
   const pageManager = (over: Partial<Parameters<typeof PageManagerModal>[0]> = {}) =>
     h(PageManagerModal, {
