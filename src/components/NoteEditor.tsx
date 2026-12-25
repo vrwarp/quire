@@ -1203,6 +1203,25 @@ export function NoteEditor({
         );
       }
     };
+    // Safety net for a pointer capture WebKit dropped or refused: a release outside the page never
+    // reaches the slot, leaving the stroke uncommitted and the palm guard latched on "pen down"
+    // (which blocks every touch gesture). The slot's handler runs first, so normally this is idle.
+    const onWindowPointerEnd = (e: PointerEvent) => {
+      const active = activeStrokeRef.current;
+      const drag = lassoDragRef.current;
+      const liveEl =
+        active?.pointerId === e.pointerId
+          ? active.pageEl
+          : drag.active && drag.pointerId === e.pointerId
+          ? drag.pageEl
+          : null;
+      liveEl?.dispatchEvent(
+        new PointerEvent(e.type, { pointerId: e.pointerId, pointerType: e.pointerType })
+      );
+      if (e.pointerType === 'pen' && palmGuardRef.current.isPenActive()) {
+        palmGuardRef.current.notePenUp();
+      }
+    };
     const onPageHide = () => {
       cancelLivePointer();
       onWindowBlurOrHidden();
@@ -1224,6 +1243,8 @@ export function NoteEditor({
     scroller.addEventListener('gesturechange', onGestureChange, { passive: false });
     scroller.addEventListener('gestureend', onGestureEnd, { passive: false });
     scroller.addEventListener('wheel', onPinchWheel, { passive: false });
+    window.addEventListener('pointerup', onWindowPointerEnd);
+    window.addEventListener('pointercancel', onWindowPointerEnd);
     window.addEventListener('blur', onWindowBlurOrHidden);
     // Window capture: must run before App's own hidden/pagehide listeners flush pending saves,
     // so the stroke committed here is part of that flush.
@@ -1263,6 +1284,8 @@ export function NoteEditor({
       scroller.removeEventListener('gesturechange', onGestureChange);
       scroller.removeEventListener('gestureend', onGestureEnd);
       scroller.removeEventListener('wheel', onPinchWheel);
+      window.removeEventListener('pointerup', onWindowPointerEnd);
+      window.removeEventListener('pointercancel', onWindowPointerEnd);
       window.removeEventListener('blur', onWindowBlurOrHidden);
       window.removeEventListener('visibilitychange', onVisibilityChange, true);
       window.removeEventListener('pagehide', onPageHide, true);

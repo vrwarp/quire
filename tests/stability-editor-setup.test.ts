@@ -344,4 +344,18 @@ describe('layout changes under the pen', () => {
     expect(saves).toHaveLength(0);
     expect(firstPageStrokes()[0].points[0].x).toBe(10);
   });
+
+  it('finishes a stroke released outside the page when pointer capture was dropped', () => {
+    draw();
+    pointer('pointerdown', 100, 100);
+    pointer('pointermove', 140, 130);
+    act(() => {
+      document.body.dispatchEvent(
+        new PointerEvent('pointerup', { bubbles: true, pointerId: 7, pointerType: 'pen' })
+      );
+    });
+    expect(firstPageStrokes()).toHaveLength(1);
+    pointer('pointerup', 140, 130);
+    expect(firstPageStrokes()).toHaveLength(1);
+  });
 });
