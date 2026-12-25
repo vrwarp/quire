@@ -222,7 +222,8 @@ export function App() {
     const coordinator = new WindowLockCoordinator({
       onYieldLock: async () => {
         if (mounted) setPausedByOtherTab(true);
-        flushPendingSaves();
+        // The worker rejects writes once paused, and the pause request would overtake un-awaited saves
+        await flushPendingSaves();
         await quireStorage.pauseForLockHandoff();
       },
       onResumeLock: async () => {
