@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { BBox, VectorStroke } from '../src/types';
-import { decodeLatestWalFrame, encodePageQbin, encodeWalFrame } from '../src/engine/qbin';
+import { decodeLatestWalFrame, decodePageQbin, encodePageQbin, encodeWalFrame } from '../src/engine/qbin';
 import { PageSpatialIndex } from '../src/engine/spatialIndex';
 
 /** Deterministic PRNG so failures reproduce. */
@@ -125,5 +125,27 @@ describe('decodeLatestWalFrame', () => {
     expect(decodeLatestWalFrame(wal)!.pageId).toBe('a');
     wal[20] ^= 0xff;
     expect(decodeLatestWalFrame(wal)).toBeNull();
+  });
+});
+
+describe('decodePageQbin', () => {
+  const point = (x: number) => ({ x, y: 1, pressure: 1, altitude: 1, azimuth: 1, dtMs: 4 });
+  const stroke = (id: string, count: number): VectorStroke => ({
+    ...makeStroke(id, rng(1)),
+    points: Array.from({ length: count }, (_, i) => point(i)),
+  });
+  const qbin = encodePageQbin({
+    pageId: 'pg',
+    strokes: [stroke('a', 3), stroke('empty', 0), stroke('b', 4)],
+    textBoxes: [],
+    images: [],
+  });
+
+  it('keeps every whole point of a snapshot cut off mid-stroke', () => {
+    const xs = (bytes: Uint8Array) =>
+      decodePageQbin(bytes).strokes.map((s) => s.points.map((p) => p.x));
+    expect(xs(qbin)).toEqual([[0, 1, 2], [], [0, 1, 2, 3]]);
+    expect(xs(qbin.subarray(0, qbin.length - 20))).toEqual([[0, 1, 2], [], [0, 1]]);
+    expect(xs(qbin.subarray(0, qbin.length - 5 * 16))).toEqual([[0, 1], [], []]);
   });
 });
