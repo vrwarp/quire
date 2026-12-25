@@ -616,7 +616,13 @@ export function App() {
 
       if (sid && nid) {
         const target =
-          activeNoteRef.current?.id === nid ? activeNoteRef.current : await loadLatestNote(nid);
+          activeNoteRef.current?.id === nid
+            ? activeNoteRef.current
+            : await loadLatestNote(nid).catch((err: unknown) => {
+                // The recorder's own checkpoint already stored duration and segments
+                logDiagnostic('error', 'audio', `Failed to reload recorded note ${nid}`, err);
+                return null;
+              });
         if (target) {
           persistNote(
             {
