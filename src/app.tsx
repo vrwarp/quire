@@ -662,29 +662,21 @@ export function App() {
     setRecordingElapsedMs(0);
 
     if (sid && nid) {
-      const target =
-        activeNoteRef.current?.id === nid
-          ? activeNoteRef.current
-          : await quireStorage.loadNote(nid);
+      // Only audio metadata changes, so a note that isn't open is updated from its summary
+      // instead of loading all of its pages.
+      const open = activeNoteRef.current?.id === nid ? activeNoteRef.current : null;
+      const target = open ?? noteSummariesRef.current.find((n) => n.id === nid);
       if (target) {
-        if (activeNoteRef.current?.id !== nid) setSaveBaseline(target);
-        persistNote(
-          {
-            ...target,
-            updatedAt: Date.now(),
-            audioSessions: target.audioSessions.map((s) =>
-              s.id === sid ? { ...s, durationMs, segments } : s
-            ),
-          },
-          undefined,
-          true
+        const updatedAt = Date.now();
+        const audioSessions = target.audioSessions.map((s) =>
+          s.id === sid ? { ...s, durationMs, segments } : s
         );
-        // Don't keep a background note's full document in memory after its metadata write.
-        if (activeNoteRef.current?.id !== nid) saveBaselinesRef.current.delete(nid);
+        if (open) persistNote({ ...open, updatedAt, audioSessions }, undefined, true);
+        else persistSummaryOnly({ ...(target as NoteSummary), updatedAt, audioSessions });
       }
     }
     showToast(`Saved audio recording (${formatDuration(durationMs)})`);
-  }, [persistNote, setSaveBaseline, showToast]);
+  }, [persistNote, persistSummaryOnly, showToast]);
 
   const activeNotes = useMemo(() => noteSummaries.filter((n) => !n.deletedAt), [noteSummaries]);
 
