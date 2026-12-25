@@ -267,6 +267,8 @@ class QuireStorage {
   // Recording so far per blob key, for IndexedDB fallback only
   private fallbackAudioStreams = new Map<string, Uint8Array>();
   private fallbackThumbs = new Map<string, Uint8Array>();
+  // Pages the worker has no preview file for (the library asks again on every summary change)
+  private missingThumbs = new Set<string>();
   // Note rows without ink for the IndexedDB fallback library, dropped on every note write
   private fallbackLibrary: Promise<LibraryRow[]> | null = null;
   // Content last confirmed on disk per page (note state is immutable, so identity means unchanged).
@@ -501,6 +503,7 @@ class QuireStorage {
 
   async resumeAfterLockHandoff(): Promise<void> {
     this.fallbackLibrary = null;
+    this.missingThumbs.clear();
     if (this.backend === 'sqlite-opfs' && this.worker) {
       this.forgetPersistedPages(); // the other tab may have written since
       await this.callWorker('resume');
@@ -645,6 +648,7 @@ class QuireStorage {
     if (this.backend === 'sqlite-opfs') {
       const copy = new Uint8Array(bytes);
       await this.callWorker('saveThumbnail', { pageId, data: copy }, [copy.buffer]);
+      this.missingThumbs.delete(pageId); // after the reply, so an overtaken load cannot re-add it
       return;
     }
     this.fallbackThumbs.set(pageId, bytes);
@@ -653,7 +657,10 @@ class QuireStorage {
   async loadThumbnail(pageId: string): Promise<Uint8Array | null> {
     await this.init();
     if (this.backend === 'sqlite-opfs') {
-      return await this.callWorker<Uint8Array | null>('loadThumbnail', { pageId });
+      if (this.missingThumbs.has(pageId)) return null;
+      const bytes = await this.callWorker<Uint8Array | null>('loadThumbnail', { pageId });
+      if (!bytes) this.missingThumbs.add(pageId);
+      return bytes;
     }
     return this.fallbackThumbs.get(pageId) ?? null;
   }

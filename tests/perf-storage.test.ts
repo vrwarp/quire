@@ -177,6 +177,20 @@ describe('storage worker RPC payloads', () => {
     expect(FakeWorker.calls.slice(-2).map((c) => c.method)).toEqual(['saveSettings', 'loadSettings']);
   });
 
+  it('asks once for a page without a preview, until one is saved or another tab had control', async () => {
+    const { quireStorage } = await freshStorage();
+    const asked = () => callsTo('loadThumbnail').length;
+    await quireStorage.loadThumbnail('p');
+    await quireStorage.loadThumbnail('p');
+    expect(asked()).toBe(1);
+    await quireStorage.saveThumbnail('p', new Uint8Array([1]));
+    await quireStorage.loadThumbnail('p');
+    expect(asked()).toBe(2);
+    await quireStorage.resumeAfterLockHandoff();
+    await quireStorage.loadThumbnail('p');
+    expect(asked()).toBe(3);
+  });
+
   it('never posts ink with a metadata write', async () => {
     const mod = await freshStorage();
     const note = await threePageNote(mod);
