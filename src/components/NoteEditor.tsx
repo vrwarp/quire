@@ -1413,7 +1413,14 @@ export function NoteEditor({
     if (cached && cached.strokes === strokes && cached.ids === hiddenStrokeIds) {
       return cached.lifted;
     }
-    const lifted = strokes.filter((s) => hiddenStrokeIds.has(s.id));
+    // Every drag message structured-clones these points, so leave out the per-point stylus angles
+    // and timing that the overlay never draws.
+    const lifted = strokes
+      .filter((s) => hiddenStrokeIds.has(s.id))
+      .map((s) => ({
+        ...s,
+        points: s.points.map((p) => ({ x: p.x, y: p.y, pressure: p.pressure }) as StrokePoint),
+      }));
     lassoLiftedRef.current = { strokes, ids: hiddenStrokeIds, lifted };
     return lifted;
   };
@@ -1908,7 +1915,8 @@ export function NoteEditor({
           offsetY,
           zoom,
           paperTheme,
-          polygon: lassoPolygonRef.current,
+          // The marquee is not drawn while strokes are lifted: do not clone it on every move.
+          polygon: lifted.length > 0 && lassoBBoxRef.current ? [] : lassoPolygonRef.current,
           bbox: lassoBBoxRef.current,
           liftedStrokes: lifted,
           dx: lassoDragRef.current.dx,
