@@ -1097,8 +1097,15 @@ export function App() {
       return;
     }
     // applyUpdate reloads the page, which kills the storage worker and any write still running in it
-    void flushPendingSaves().finally(() => pwaUpdate.applyUpdate());
-  }, [pwaUpdate, recordingState, showToast, flushPendingSaves]);
+    void flushPendingSaves().then(() => {
+      // A failed write is only held in memory: reloading now would discard it
+      if (saveQueue.pendingNotes().length > 0) {
+        showToast('Some changes are not saved yet. Update again once they are.', 6000);
+        return;
+      }
+      pwaUpdate.applyUpdate();
+    });
+  }, [pwaUpdate, recordingState, showToast, flushPendingSaves, saveQueue]);
 
   const handleCheckForUpdates = useCallback(async () => {
     const result = await checkForPwaUpdate();
