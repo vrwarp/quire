@@ -15,6 +15,7 @@ import {
   InputEventKind,
   InputFlagBits,
   InputTypeCode,
+  OPFS_TRACE_FILENAME,
   RECORD_STRIDE,
   encodePointerType,
   type ArbitrationDecisionCode,
@@ -197,7 +198,32 @@ export class InputTraceRecorder {
     this.worker?.postMessage({ type: 'persist' } satisfies InputRecorderToWorkerMessage);
   }
 
+  /** True only when the trace file is known to be missing or empty; any doubt goes to the worker. */
+  private async hasNoStoredTrace(): Promise<boolean> {
+    try {
+      const root = await navigator.storage.getDirectory();
+      const handle = await root.getFileHandle(OPFS_TRACE_FILENAME);
+      return (await handle.getFile()).size === 0;
+    } catch (err) {
+      return (err as DOMException | null)?.name === 'NotFoundError';
+    }
+  }
+
   async getStats(): Promise<InputRecorderStats | null> {
+    // Settings asks for stats every time it opens. Without a trace there is nothing to report, so
+    // do not leave a worker (thread, JS heap, open file handle) running for the rest of the session.
+    if (!this.worker && typeof Worker !== 'undefined' && (await this.hasNoStoredTrace())) {
+      if (!this.worker) {
+        return {
+          backend: 'opfs',
+          totalRecorded: 0,
+          retainedRecords: 0,
+          droppedRecords: 0,
+          retainedBytes: 0,
+          decisionCounts: {},
+        };
+      }
+    }
     const worker = this.ensureWorker();
     if (!worker) return null;
     this.flush();

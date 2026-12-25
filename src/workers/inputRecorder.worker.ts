@@ -21,6 +21,7 @@ import {
   ArbitrationDecision,
   DECISION_NAMES,
   MAX_RETAINED_RECORDS,
+  OPFS_TRACE_FILENAME,
   RECORD_STRIDE,
   decodeRecordAt,
   type InputRecorderFromWorkerMessage,
@@ -31,7 +32,6 @@ import {
 const BLOCK_RECORDS = 4096;
 const RECORD_BYTES = RECORD_STRIDE * 8; // 128 bytes
 const BLOCK_BYTES = BLOCK_RECORDS * RECORD_BYTES; // 524,288 bytes (512 KB)
-const OPFS_TRACE_FILENAME = 'quire-input-trace.bin';
 // Upper bound on how much staged input a page reload / WebContent process kill can lose
 const OPFS_PERSIST_INTERVAL_MS = 2000;
 

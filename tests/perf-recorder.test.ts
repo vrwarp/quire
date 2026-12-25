@@ -11,6 +11,7 @@ vi.mock('../src/engine/storage', () => ({
 
 import { gunzipSync, strFromU8 } from 'fflate';
 import { AudioSyncRecorder } from '../src/engine/audio';
+import { InputTraceRecorder } from '../src/engine/inputRecorder';
 import {
   ArbitrationDecision,
   CHUNK_CAPACITY,
@@ -277,5 +278,56 @@ describe('input trace worker', () => {
     await post({ type: 'persist' });
     expect(handle.flush).toHaveBeenCalledTimes(1);
     expect(handle.getSize()).toBe(3 * RECORD_STRIDE * 8);
+  });
+});
+
+describe('InputTraceRecorder while disabled', () => {
+  const spawned = vi.fn();
+
+  const stubStorage = (getFileHandle: () => Promise<unknown>) => {
+    spawned.mockClear();
+    vi.stubGlobal(
+      'Worker',
+      class {
+        onmessage: ((ev: { data: unknown }) => void) | null = null;
+        constructor() {
+          spawned();
+        }
+        postMessage(msg: { type: string; reqId: number }) {
+          if (msg.type === 'stats') {
+            this.onmessage?.({ data: { type: 'stats', reqId: msg.reqId, stats: { retainedRecords: 9 } } });
+          }
+        }
+      }
+    );
+    Object.defineProperty(navigator, 'storage', {
+      configurable: true,
+      value: { getDirectory: async () => ({ getFileHandle }) },
+    });
+  };
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    Reflect.deleteProperty(navigator, 'storage');
+  });
+
+  it('reports empty stats without spawning a worker when no trace is stored', async () => {
+    stubStorage(async () => {
+      throw new DOMException('missing', 'NotFoundError');
+    });
+    expect((await new InputTraceRecorder().getStats())?.retainedRecords).toBe(0);
+    stubStorage(async () => ({ getFile: async () => ({ size: 0 }) }));
+    expect((await new InputTraceRecorder().getStats())?.retainedRecords).toBe(0);
+    expect(spawned).not.toHaveBeenCalled();
+  });
+
+  it('asks the worker when a trace is stored or its presence is unknown', async () => {
+    stubStorage(async () => ({ getFile: async () => ({ size: 128 }) }));
+    expect((await new InputTraceRecorder().getStats())?.retainedRecords).toBe(9);
+    stubStorage(async () => {
+      throw new DOMException('private browsing', 'SecurityError');
+    });
+    expect((await new InputTraceRecorder().getStats())?.retainedRecords).toBe(9);
+    expect(spawned).toHaveBeenCalledTimes(1);
   });
 });
