@@ -232,3 +232,45 @@ describe('storage worker full-text index', () => {
     expect(sqlite.selectObjects(count)).toEqual([{ note_id: 'b', c: 1 }]);
   });
 });
+
+describe('storage worker page saves', () => {
+  it('indexes a bulk save in one transaction and persists every page', async () => {
+    const note = makeNote('bulk', 40);
+    await rpc('saveNote', { note });
+    expect(sqlLog.filter((q) => q === 'BEGIN')).toHaveLength(1);
+    expect(ftsWrites()).toBe(1);
+    expect(opfs.maxOpen).toBeLessThanOrEqual(8);
+    expect(opfs.open).toBe(0);
+    expect(dir('pages').entries.size).toBe(40);
+    expect(sqlite.selectObjects("SELECT page_id FROM page_index WHERE note_id = 'bulk'")).toHaveLength(40);
+
+    const loaded = await rpc<NoteDocument>('loadNote', { noteId: 'bulk' });
+    expect(Object.keys(loaded.strokesByPage)).toEqual(note.pages.map((p) => p.pageId));
+    expect(loaded.strokesByPage).toEqual(note.strokesByPage);
+    expect(loaded.textBoxesByPage).toEqual(note.textBoxesByPage);
+  });
+
+  it('indexes the pages that reached disk when another page fails to write', async () => {
+    const note = makeNote('partial', 3);
+    await rpc('saveNote', { note: makeNote('partial', 0) });
+    const locked = await dir('pages').getFileHandle('partial_p1.qbin', { create: true });
+    locked.locked = true;
+    await expect(rpc('saveNote', { note })).rejects.toThrow('locked');
+    locked.locked = false;
+    expect(opfs.open).toBe(0);
+    expect(await rpc('searchNoteIds', { query: 'textpartialp0' })).toEqual(['partial']);
+    expect(await rpc('searchNoteIds', { query: 'textpartialp1' })).toEqual([]);
+  });
+
+  it('drops the index row when a page becomes empty', async () => {
+    const note = makeNote('empty', 1);
+    await rpc('saveNote', { note });
+    await rpc('savePage', {
+      noteId: 'empty',
+      payload: { pageId: 'empty_p0', strokes: [], textBoxes: [], images: [] },
+    });
+    expect(await rpc('searchNoteIds', { query: 'textemptyp0' })).toEqual([]);
+    const loaded = await rpc<NoteDocument>('loadNote', { noteId: 'empty' });
+    expect(loaded.strokesByPage.empty_p0).toEqual([]);
+  });
+});

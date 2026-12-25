@@ -140,6 +140,32 @@ async function readOpfsSync(
   }
 }
 
+// OPFS lookups are IPC round trips, so serial per-page work is mostly waiting
+const OPFS_CONCURRENCY = 8;
+
+/**
+ * Runs `fn` over `items` with bounded concurrency. Callers must pass items touching distinct
+ * files (sync access handles are exclusive). Never settles while a handle may still be open:
+ * after a failure no new item starts, running ones finish, then the first error is rethrown.
+ */
+async function forEachConcurrent<T>(items: T[], fn: (item: T) => Promise<void>): Promise<void> {
+  let next = 0;
+  let failed = false;
+  let firstError: unknown;
+  const lane = async () => {
+    while (!failed && next < items.length) {
+      try {
+        await fn(items[next++]);
+      } catch (err) {
+        if (!failed) firstError = err;
+        failed = true;
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(OPFS_CONCURRENCY, items.length) }, lane));
+  if (failed) throw firstError;
+}
+
 async function deleteOpfsFile(dir: FileSystemDirectoryHandle, fileName: string): Promise<void> {
   try {
     await dir.removeEntry(sanitizeFileKey(fileName));
@@ -314,6 +340,40 @@ function rowToSummary(row: Record<string, unknown>): NoteSummary {
   };
 }
 
+function upsertNoteRow(summary: NoteSummary): void {
+  db.exec({
+    sql: `INSERT INTO notes(
+            id, title, folder_id, tags_json, is_favorite, scroll_direction,
+            created_at, updated_at, deleted_at, pages_json, audio_sessions_json, hlc_json
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(id) DO UPDATE SET
+            title = excluded.title,
+            folder_id = excluded.folder_id,
+            tags_json = excluded.tags_json,
+            is_favorite = excluded.is_favorite,
+            scroll_direction = excluded.scroll_direction,
+            updated_at = excluded.updated_at,
+            deleted_at = excluded.deleted_at,
+            pages_json = excluded.pages_json,
+            audio_sessions_json = excluded.audio_sessions_json,
+            hlc_json = excluded.hlc_json`,
+    bind: [
+      summary.id,
+      summary.title,
+      summary.folderId,
+      JSON.stringify(summary.tags),
+      summary.isFavorite ? 1 : 0,
+      summary.scrollDirection,
+      summary.createdAt,
+      summary.updatedAt,
+      summary.deletedAt ?? null,
+      JSON.stringify(summary.pages),
+      JSON.stringify(summary.audioSessions),
+      JSON.stringify(summary.hlc),
+    ],
+  });
+}
+
 function collectBlobKeysFromNote(
   pages: PageDescriptor[],
   audioSessions: AudioSession[],
@@ -349,18 +409,17 @@ async function loadPagePayload(pageId: string): Promise<PagePayload> {
   return { pageId, strokes: [], textBoxes: [], images: [] };
 }
 
-async function savePagePayload(
-  noteId: string,
-  payload: PagePayload,
-  compact = false,
-  skipFts = false
-): Promise<void> {
-  await ensureOpfsDirs();
-  const isEmpty =
+function isEmptyPayload(payload: PagePayload): boolean {
+  return (
     payload.strokes.length === 0 &&
     payload.textBoxes.length === 0 &&
-    payload.images.length === 0;
-  if (isEmpty && compact) {
+    payload.images.length === 0
+  );
+}
+
+async function writePageFiles(payload: PagePayload, compact: boolean): Promise<void> {
+  await ensureOpfsDirs();
+  if (isEmptyPayload(payload) && compact) {
     // Empty page has no ink/text/images: remove any stale files instead of writing empty .qbin
     await deleteOpfsFile(pagesDir!, `${payload.pageId}.qbin`);
     await deleteOpfsFile(walDir!, `${payload.pageId}.wal`);
@@ -378,24 +437,33 @@ async function savePagePayload(
       }
     }
   }
+}
 
-  const plainText = payload.textBoxes.map((b) => b.plainText).filter(Boolean).join('\n');
-  if (plainText || !isEmpty) {
-    db.exec({
-      sql: `INSERT INTO page_index(page_id, note_id, plain_text)
-            VALUES (?, ?, ?)
-            ON CONFLICT(page_id) DO UPDATE SET note_id = excluded.note_id, plain_text = excluded.plain_text`,
-      bind: [payload.pageId, noteId, plainText],
-    });
-  } else {
-    db.exec({
-      sql: 'DELETE FROM page_index WHERE page_id = ?',
-      bind: [payload.pageId],
+/** Indexes pages whose files are already on disk, in one transaction, then the note's FTS row. */
+function indexPages(noteId: string, payloads: PagePayload[]): void {
+  if (payloads.length > 0) {
+    db.transaction(() => {
+      for (const payload of payloads) {
+        const plainText = payload.textBoxes.map((b) => b.plainText).filter(Boolean).join('\n');
+        if (plainText || !isEmptyPayload(payload)) {
+          // The WHERE keeps an ink-only save from dirtying (and fsyncing) an identical row
+          db.exec({
+            sql: `INSERT INTO page_index(page_id, note_id, plain_text)
+                  VALUES (?, ?, ?)
+                  ON CONFLICT(page_id) DO UPDATE SET note_id = excluded.note_id, plain_text = excluded.plain_text
+                  WHERE note_id <> excluded.note_id OR plain_text <> excluded.plain_text`,
+            bind: [payload.pageId, noteId, plainText],
+          });
+        } else {
+          db.exec({
+            sql: 'DELETE FROM page_index WHERE page_id = ?',
+            bind: [payload.pageId],
+          });
+        }
+      }
     });
   }
-  if (!skipFts) {
-    rebuildNoteFts(noteId);
-  }
+  rebuildNoteFts(noteId);
 }
 
 async function runBlobGc(): Promise<number> {
@@ -609,37 +677,7 @@ async function handleRpc(method: string, params: Record<string, unknown> = {}): 
 
     case 'saveNoteMetadata': {
       const summary = params.summary as NoteSummary;
-      db.exec({
-        sql: `INSERT INTO notes(
-                id, title, folder_id, tags_json, is_favorite, scroll_direction,
-                created_at, updated_at, deleted_at, pages_json, audio_sessions_json, hlc_json
-              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-              ON CONFLICT(id) DO UPDATE SET
-                title = excluded.title,
-                folder_id = excluded.folder_id,
-                tags_json = excluded.tags_json,
-                is_favorite = excluded.is_favorite,
-                scroll_direction = excluded.scroll_direction,
-                updated_at = excluded.updated_at,
-                deleted_at = excluded.deleted_at,
-                pages_json = excluded.pages_json,
-                audio_sessions_json = excluded.audio_sessions_json,
-                hlc_json = excluded.hlc_json`,
-        bind: [
-          summary.id,
-          summary.title,
-          summary.folderId,
-          JSON.stringify(summary.tags),
-          summary.isFavorite ? 1 : 0,
-          summary.scrollDirection,
-          summary.createdAt,
-          summary.updatedAt,
-          summary.deletedAt ?? null,
-          JSON.stringify(summary.pages),
-          JSON.stringify(summary.audioSessions),
-          JSON.stringify(summary.hlc),
-        ],
-      });
+      upsertNoteRow(summary);
       rebuildNoteFts(summary.id);
       return true;
     }
@@ -648,37 +686,39 @@ async function handleRpc(method: string, params: Record<string, unknown> = {}): 
       const noteId = String(params.noteId);
       const payload = params.payload as PagePayload;
       const compact = Boolean(params.compact);
-      await savePagePayload(noteId, payload, compact);
+      await writePageFiles(payload, compact);
+      indexPages(noteId, [payload]);
       return true;
     }
 
     case 'saveNote': {
       const note = params.note as NoteDocument;
       const dirtyPageIds = params.dirtyPageIds as string[] | undefined;
-      await handleRpc('saveNoteMetadata', { summary: note });
-      const targetPages =
-        dirtyPageIds && dirtyPageIds.length > 0
-          ? note.pages.filter((p) => dirtyPageIds.includes(p.pageId))
-          : note.pages.filter(
-              (p) =>
-                (note.strokesByPage[p.pageId]?.length ?? 0) > 0 ||
-                (note.textBoxesByPage[p.pageId]?.length ?? 0) > 0 ||
-                (note.imagesByPage[p.pageId]?.length ?? 0) > 0
-            );
-      for (const p of targetPages) {
-        await savePagePayload(
+      upsertNoteRow(note);
+      const dirty = dirtyPageIds && dirtyPageIds.length > 0 ? new Set(dirtyPageIds) : null;
+      const targets = new Map<string, PagePayload>();
+      for (const { pageId } of note.pages) {
+        const payload: PagePayload = {
+          pageId,
+          strokes: note.strokesByPage[pageId] ?? [],
+          textBoxes: note.textBoxesByPage[pageId] ?? [],
+          images: note.imagesByPage[pageId] ?? [],
+        };
+        if (dirty ? dirty.has(pageId) : !isEmptyPayload(payload)) targets.set(pageId, payload);
+      }
+      const written = new Set<string>();
+      try {
+        await forEachConcurrent([...targets.values()], async (payload) => {
+          await writePageFiles(payload, !dirtyPageIds);
+          written.add(payload.pageId);
+        });
+      } finally {
+        // Also on failure (e.g. quota): pages that did reach disk must stay indexed
+        indexPages(
           note.id,
-          {
-            pageId: p.pageId,
-            strokes: note.strokesByPage[p.pageId] ?? [],
-            textBoxes: note.textBoxesByPage[p.pageId] ?? [],
-            images: note.imagesByPage[p.pageId] ?? [],
-          },
-          !dirtyPageIds,
-          true
+          [...targets.values()].filter((payload) => written.has(payload.pageId))
         );
       }
-      rebuildNoteFts(note.id);
       return true;
     }
 
