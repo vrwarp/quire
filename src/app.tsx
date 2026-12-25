@@ -31,6 +31,7 @@ import {
   quireStorage,
   searchNotes,
 } from './engine/storage';
+import { diffDirtyPageIds, mergeDirtyPages } from './engine/notePersistence';
 import { generateOrderKey } from './engine/inkMath';
 import { pdfEngine } from './engine/pdfEngine';
 import { getPaperTemplateSvgDataUri } from './engine/paperTemplate';
@@ -133,6 +134,8 @@ export function App() {
   settingsRef.current = settings;
   const noteSummariesRef = useRef<NoteSummary[]>(noteSummaries);
   noteSummariesRef.current = noteSummaries;
+  const storageHealthRef = useRef<StorageHealth | null>(null);
+  storageHealthRef.current = storageHealth;
 
   const showToast = useCallback((msg: string, durationMs = 3200) => {
     setToast(msg);
@@ -149,18 +152,43 @@ export function App() {
     }
   }, []);
 
+  // `dirtyPages: null` writes every page; an empty set writes only the note's metadata row.
   const pendingSavesRef = useRef<
-    Map<string, { note: NoteDocument; dirtyPageIds?: Set<string>; timer: number }>
+    Map<string, { note: NoteDocument; dirtyPages: Set<string> | null; timer: number }>
   >(new Map());
+
+  // Last version of a note loaded from or handed to storage; diffed to find the pages to write.
+  const saveBaselinesRef = useRef<Map<string, NoteDocument>>(new Map());
+
+  const setSaveBaseline = useCallback((note: NoteDocument) => {
+    const baselines = saveBaselinesRef.current;
+    for (const id of baselines.keys()) {
+      if (id !== activeNoteRef.current?.id) baselines.delete(id);
+    }
+    baselines.set(note.id, note);
+  }, []);
+
+  const writeNote = useCallback((note: NoteDocument, dirtyPages: Set<string> | null) => {
+    // The IndexedDB fallback stores whole documents, so only SQLite can take a metadata-only write.
+    const metadataOnly =
+      dirtyPages?.size === 0 && storageHealthRef.current?.backend === 'sqlite-opfs';
+    const write = metadataOnly
+      ? quireStorage.saveNoteMetadata(noteToSummary(note))
+      : quireStorage.saveNote(note, dirtyPages?.size ? [...dirtyPages] : undefined);
+    void write.catch((err) => {
+      // Unknown on-disk state: make the next save rewrite the full note.
+      saveBaselinesRef.current.delete(note.id);
+      throw err;
+    });
+  }, []);
 
   const flushPendingSaves = useCallback(() => {
     for (const [id, entry] of pendingSavesRef.current.entries()) {
       window.clearTimeout(entry.timer);
       pendingSavesRef.current.delete(id);
-      const dirty = entry.dirtyPageIds ? [...entry.dirtyPageIds] : undefined;
-      void quireStorage.saveNote(entry.note, dirty);
+      writeNote(entry.note, entry.dirtyPages);
     }
-  }, []);
+  }, [writeNote]);
 
   const cancelPendingSave = useCallback((noteId: string) => {
     const existing = pendingSavesRef.current.get(noteId);
@@ -168,12 +196,14 @@ export function App() {
       window.clearTimeout(existing.timer);
       pendingSavesRef.current.delete(noteId);
     }
+    saveBaselinesRef.current.delete(noteId);
   }, []);
 
   const openNoteById = useCallback(
     async (noteId: string | null, pushHistory = true) => {
       flushPendingSaves();
       if (!noteId) {
+        saveBaselinesRef.current.clear();
         setActiveNoteId(null);
         setActiveNote(null);
         setSidebarCollapsed(false);
@@ -194,6 +224,7 @@ export function App() {
         setActiveNote(null);
         return;
       }
+      setSaveBaseline(loaded);
       setActiveNoteId(loaded.id);
       setActiveNote(loaded);
       setSidebarCollapsed(true);
@@ -209,7 +240,7 @@ export function App() {
         void quireStorage.saveSettings(nextSettings);
       }
     },
-    [flushPendingSaves]
+    [flushPendingSaves, setSaveBaseline]
   );
 
   // Hydrate SQLite/OPFS StorageSyncWorker + WindowLockCoordinator on cold launch
@@ -234,7 +265,10 @@ export function App() {
         setFolders(loadedFolders);
         if (activeNoteRef.current) {
           const refreshed = await quireStorage.loadNote(activeNoteRef.current.id);
-          if (mounted) setActiveNote(refreshed);
+          if (mounted) {
+            if (refreshed) setSaveBaseline(refreshed);
+            setActiveNote(refreshed);
+          }
         }
         setPausedByOtherTab(false);
       },
@@ -263,6 +297,7 @@ export function App() {
       if (targetId && loadedSummaries.some((n) => n.id === targetId && !n.deletedAt)) {
         const doc = await quireStorage.loadNote(targetId);
         if (mounted && doc && !doc.deletedAt) {
+          setSaveBaseline(doc);
           setActiveNoteId(doc.id);
           setActiveNote(doc);
           setSidebarCollapsed(true);
@@ -274,7 +309,7 @@ export function App() {
       mounted = false;
       coordinator.dispose();
     };
-  }, [flushPendingSaves]);
+  }, [flushPendingSaves, setSaveBaseline]);
 
   // History popstate listener (supports iPadOS swipe-back & browser Back/Forward)
   useEffect(() => {
@@ -396,34 +431,34 @@ export function App() {
         setActiveNote(withHlc);
       }
 
-      const prevEntry = pendingSavesRef.current.get(withHlc.id);
-      const mergedDirty = prevEntry?.dirtyPageIds ? new Set(prevEntry.dirtyPageIds) : new Set<string>();
-      if (dirtyPageIds && dirtyPageIds.length > 0) {
-        dirtyPageIds.forEach((pid) => mergedDirty.add(pid));
-      } else {
-        mergedDirty.clear();
+      // Callers that change page content pass its ids; title, tag, template, reorder and audio
+      // edits pass none. The diff keeps those from re-encoding every page of the note.
+      const baseline = saveBaselinesRef.current.get(withHlc.id);
+      let dirtyPages: Set<string> | null = dirtyPageIds?.length ? new Set(dirtyPageIds) : null;
+      if (baseline) {
+        dirtyPages = new Set([...diffDirtyPageIds(baseline, withHlc), ...(dirtyPageIds ?? [])]);
       }
+      if (baseline || !dirtyPages) setSaveBaseline(withHlc);
+
+      const prevEntry = pendingSavesRef.current.get(withHlc.id);
       if (prevEntry) {
+        dirtyPages = mergeDirtyPages(prevEntry.dirtyPages, dirtyPages);
         window.clearTimeout(prevEntry.timer);
         pendingSavesRef.current.delete(withHlc.id);
       }
 
       if (immediate) {
-        void quireStorage.saveNote(withHlc, mergedDirty.size > 0 ? [...mergedDirty] : undefined);
+        writeNote(withHlc, dirtyPages);
         return;
       }
 
       const timer = window.setTimeout(() => {
         pendingSavesRef.current.delete(withHlc.id);
-        void quireStorage.saveNote(withHlc, mergedDirty.size > 0 ? [...mergedDirty] : undefined);
+        writeNote(withHlc, dirtyPages);
       }, 180);
-      pendingSavesRef.current.set(withHlc.id, {
-        note: withHlc,
-        dirtyPageIds: mergedDirty.size > 0 ? mergedDirty : undefined,
-        timer,
-      });
+      pendingSavesRef.current.set(withHlc.id, { note: withHlc, dirtyPages, timer });
     },
-    []
+    [setSaveBaseline, writeNote]
   );
 
   const persistSummaryOnly = useCallback((summary: NoteSummary) => {
@@ -528,6 +563,7 @@ export function App() {
           ? activeNoteRef.current
           : await quireStorage.loadNote(nid);
       if (target) {
+        if (activeNoteRef.current?.id !== nid) setSaveBaseline(target);
         persistNote(
           {
             ...target,
@@ -542,7 +578,7 @@ export function App() {
       }
     }
     showToast(`Saved audio recording (${formatDuration(durationMs)})`);
-  }, [persistNote, showToast]);
+  }, [persistNote, setSaveBaseline, showToast]);
 
   const activeNotes = useMemo(() => noteSummaries.filter((n) => !n.deletedAt), [noteSummaries]);
 
