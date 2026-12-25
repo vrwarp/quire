@@ -2293,9 +2293,29 @@ export function NoteEditor({
     };
   }, []);
 
+  /** Stops playback for good (not a pause): the next Play loads the selected recording afresh. */
+  const unloadPlayback = () => {
+    audioLoadSeqRef.current += 1;
+    const el = audioElRef.current;
+    if (el) {
+      delete el.dataset.sessionId;
+      el.pause();
+      el.src = '';
+    }
+    if (audioObjectUrlRef.current) {
+      URL.revokeObjectURL(audioObjectUrlRef.current);
+      audioObjectUrlRef.current = null;
+    }
+    setIsPlaying(false);
+    setPlaybackTimeMs(0);
+  };
+
   const toggleRecording = async () => {
     const startedSessionId = await onToggleRecording(note.id);
     if (startedSessionId) {
+      // The bar swaps its playback controls for recording ones: audio left running could not be
+      // stopped, would be picked up by the mic, and would replay (ghost) the ink being written.
+      unloadPlayback();
       setPlaybackSessionId(startedSessionId);
       setAudioBarOpen(true);
     }
@@ -2422,6 +2442,8 @@ export function NoteEditor({
   };
 
   const jumpAudioToStroke = async (sessionId: string, startAudioMs: number) => {
+    // While recording, the bar has no control that could stop the playback again.
+    if (isRecordingThisNote) return;
     setPlaybackSessionId(sessionId);
     setAudioBarOpen(true);
     const el = await ensurePlaybackAudioLoaded(sessionId);

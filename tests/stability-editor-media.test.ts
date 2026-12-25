@@ -219,3 +219,22 @@ describe('inserting an image', () => {
     expect(toasts).toHaveLength(1);
   });
 });
+
+describe('recording and playback together', () => {
+  it('stops playback when a recording starts', async () => {
+    props.onToggleRecording = async () => {
+      note = { ...note, audioSessions: [...note.audioSessions, session('c', 'Rec C')] };
+      props = { ...props, recordingState: 'recording', recordingNoteId: note.id };
+      draw();
+      return 'c';
+    };
+    await mount();
+    button('Play audio').click();
+    await tick();
+    expect(FakeAudio.last!.paused).toBe(false);
+    button('Record Audio').click();
+    await tick();
+    expect(FakeAudio.last!.paused).toBe(true);
+    expect(URL.revokeObjectURL).toHaveBeenCalledTimes(1);
+  });
+});
