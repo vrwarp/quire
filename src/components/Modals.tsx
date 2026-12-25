@@ -1253,10 +1253,11 @@ export function PasswordModal({
 }: {
   fileName: string;
   errorMessage?: string | null;
-  onSubmit: (password: string) => void;
+  onSubmit: (password: string) => void | Promise<void>;
   onCancel: () => void;
 }) {
   const [password, setPassword] = useState('');
+  const [unlocking, setUnlocking] = useState(false);
 
   return (
     <div class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="pw-modal-title">
@@ -1281,7 +1282,10 @@ export function PasswordModal({
         <form
           onSubmit={(e) => {
             e.preventDefault();
-            onSubmit(password);
+            // Unlock + import takes seconds: a second submit would import the PDF twice.
+            if (unlocking) return;
+            setUnlocking(true);
+            void Promise.resolve(onSubmit(password)).finally(() => setUnlocking(false));
           }}
           style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}
         >
@@ -1304,8 +1308,13 @@ export function PasswordModal({
             <button type="button" class="btn-secondary" onClick={onCancel}>
               Cancel
             </button>
-            <button id="btn-submit-pdf-password" type="submit" class="btn-primary">
-              Unlock &amp; Import
+            <button
+              id="btn-submit-pdf-password"
+              type="submit"
+              class="btn-primary"
+              disabled={unlocking}
+            >
+              {unlocking ? 'Unlocking…' : <>Unlock &amp; Import</>}
             </button>
           </div>
         </form>

@@ -1,9 +1,7 @@
 import { h, render } from 'preact';
 import type { VNode } from 'preact';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import {
-  ExportModal,
-} from '../src/components/Modals';
+import { ExportModal, PasswordModal } from '../src/components/Modals';
 import { DEFAULT_SETTINGS, createNewNote } from '../src/engine/storage';
 import type { NoteDocument } from '../src/types';
 
@@ -87,5 +85,28 @@ describe('ExportModal', () => {
     byId('btn-export-vector-pdf').click();
     await vi.waitFor(() => expect(engine.exportNoteToVectorPdf).toHaveBeenCalledTimes(1));
     expect(engine.exportNoteToVectorPdf.mock.calls[0][1].pageIndices).toEqual([1, 2]);
+  });
+});
+
+describe('PasswordModal', () => {
+  it('ignores repeat submits while an unlock is running and re-arms after it settles', async () => {
+    const first = deferred<void>();
+    const onSubmit = vi.fn(() => first.promise);
+    mount(h(PasswordModal, { fileName: 'a.pdf', onSubmit, onCancel: noop }));
+    const submit = () =>
+      root
+        .querySelector('form')!
+        .dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    submit();
+    await settle();
+    submit();
+    await settle();
+    expect(onSubmit).toHaveBeenCalledTimes(1);
+    expect(byId<HTMLButtonElement>('btn-submit-pdf-password').disabled).toBe(true);
+
+    first.resolve();
+    await settle();
+    submit();
+    expect(onSubmit).toHaveBeenCalledTimes(2);
   });
 });
