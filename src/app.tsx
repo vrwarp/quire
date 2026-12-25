@@ -736,8 +736,10 @@ export function App() {
         }
         await quireStorage.saveNote(pdfNote);
       } catch (err) {
-        // No note references the stored PDF: free it instead of leaving an orphan behind
-        await quireStorage.deleteBlob(result.blobKey).catch(() => {});
+        // Free the stored PDF, but only when it is certain that no note references it: a save can
+        // fail after the note row was already written, and that note must keep its bytes
+        const stored = await quireStorage.loadNote(pdfNote.id).catch(() => undefined);
+        if (stored === null) await quireStorage.deleteBlob(result.blobKey).catch(() => {});
         throw err;
       }
       setNoteSummaries((prev) => [noteToSummary(pdfNote), ...prev.filter((n) => n.id !== pdfNote.id)]);
@@ -780,7 +782,10 @@ export function App() {
     cancelPendingSave(noteId);
     setNoteSummaries((prev) => prev.filter((item) => item.id !== noteId));
     try {
-      await Promise.allSettled(importsInFlightRef.current);
+      // Loop: another import may start while we are waiting for the first ones
+      while (importsInFlightRef.current.size > 0) {
+        await Promise.allSettled(importsInFlightRef.current);
+      }
       await quireStorage.hardDeleteNote(noteId);
       setNoteSummaries((prev) => prev.filter((item) => item.id !== noteId));
       showToast(`Permanently deleted "${title}"`);
