@@ -706,7 +706,18 @@ export function App() {
         audioSessions: [],
         hlc: { ts: now, counter: 0, deviceId: 'local' },
       };
-      persistNote(pdfNote, undefined, true);
+      try {
+        if (result.pages.length === 0) throw new Error('The PDF has no readable pages.');
+        if (password && !result.wasEncryptedUnlocked) {
+          throw new Error('An unlocked local copy could not be created.');
+        }
+        await quireStorage.saveNote(pdfNote);
+      } catch (err) {
+        // No note references the stored PDF: free it instead of leaving an orphan behind
+        await quireStorage.deleteBlob(result.blobKey).catch(() => {});
+        throw err;
+      }
+      setNoteSummaries((prev) => [noteToSummary(pdfNote), ...prev.filter((n) => n.id !== pdfNote.id)]);
       setActiveNoteId(pdfNote.id);
       setActiveNote(pdfNote);
       setSidebarCollapsed(true);
@@ -718,27 +729,103 @@ export function App() {
       );
       void refreshStorageHealth();
     },
-    [filter, persistNote, showToast, refreshStorageHealth]
+    [filter, showToast, refreshStorageHealth]
   );
+
+  // Imports store blobs before the note that references them. Permanent deletion runs a blob GC
+  // that would purge those blobs, so it waits for the imports in progress.
+  const importsInFlightRef = useRef<Set<Promise<unknown>>>(new Set());
+  const trackImport = useCallback(<T,>(work: Promise<T>): Promise<T> => {
+    importsInFlightRef.current.add(work);
+    const done = () => {
+      importsInFlightRef.current.delete(work);
+    };
+    work.then(done, done);
+    return work;
+  }, []);
+
+  const handleHardDeleteNote = async (noteId: string, title: string) => {
+    if (audioRecorderRef.current?.activeNoteId === noteId) {
+      showToast('Stop the audio recording in this note before deleting it.');
+      return;
+    }
+    cancelPendingSave(noteId);
+    setNoteSummaries((prev) => prev.filter((item) => item.id !== noteId));
+    try {
+      await Promise.allSettled(importsInFlightRef.current);
+      await quireStorage.hardDeleteNote(noteId);
+      setNoteSummaries((prev) => prev.filter((item) => item.id !== noteId));
+      showToast(`Permanently deleted "${title}"`);
+      void refreshStorageHealth();
+    } catch (err) {
+      logDiagnostic('error', 'storage', 'Permanent delete failed', err);
+      showToast(`Could not delete "${title}": ${(err as Error).message}`);
+      const actual = await quireStorage.loadNoteSummaries().catch(() => null);
+      if (actual) setNoteSummaries(actual);
+    }
+  };
+
+  // Protected PDFs waiting for a password, oldest first; the head is the one being asked about
+  const passwordQueueRef = useRef<Array<{ file: File; bytes: Uint8Array }>>([]);
+  const unlockingFileRef = useRef<File | null>(null);
+  const closePasswordPrompt = () => {
+    passwordQueueRef.current.shift();
+    const next = passwordQueueRef.current[0];
+    setPasswordPrompt(next ? { ...next, errorMessage: null } : null);
+  };
 
   const handleImportFile = useCallback(
     async (file: File) => {
-      const bytes = new Uint8Array(await file.arrayBuffer());
-      if (file.name.toLowerCase().endsWith('.quire')) {
-        try {
-          const { importQuireArchive } = await import('./engine/exportEngine');
-          const summary = await importQuireArchive(bytes);
+      const isArchive = file.name.toLowerCase().endsWith('.quire');
+      if (!isArchive && file.size > 200 * 1024 * 1024) {
+        // Same limit as pdfEngine, checked before reading: buffering the file can kill an iPad tab
+        showToast('PDF exceeds 200 MB safety limit. Please split or compress the PDF first.');
+        return;
+      }
+      let bytes: Uint8Array;
+      try {
+        bytes = new Uint8Array(await file.arrayBuffer());
+      } catch (err) {
+        logDiagnostic('error', 'import', `Failed to read ${file.name}`, err);
+        showToast(`Could not read "${file.name}": ${(err as Error).message}`);
+        return;
+      }
+      if (isArchive) {
+        // Re-reads what the archive changed on disk, including the open note: its in-memory copy
+        // would otherwise overwrite the restored version on the next edit.
+        const reloadFromStorage = async () => {
+          flushPendingSaves();
           const [loadedSummaries, loadedFolders] = await Promise.all([
             quireStorage.loadNoteSummaries(),
             quireStorage.loadAllFolders(),
           ]);
           setNoteSummaries(loadedSummaries);
           setFolders(loadedFolders);
+          const openId = activeNoteRef.current?.id;
+          if (!openId) return;
+          const refreshed = await quireStorage.loadNote(openId);
+          if (refreshed && activeNoteRef.current?.id === openId && !pendingSavesRef.current.has(openId)) {
+            setActiveNote(refreshed);
+          }
+        };
+        try {
+          const { importQuireArchive } = await import('./engine/exportEngine');
+          // Merge against the latest edits, not against what was on disk before the save debounce
+          flushPendingSaves();
+          const summary = await trackImport(importQuireArchive(bytes));
           const first = summary.importedNotes[0];
+          if (summary.kind === 'single-note' && first?.deletedAt) {
+            // The merge can keep a local copy that sits in Recently Deleted: bring it back
+            await quireStorage.saveNoteMetadata({
+              ...noteToSummary(first),
+              deletedAt: null,
+              updatedAt: Date.now(),
+              hlc: tickHLC(first.hlc),
+            });
+          }
+          await reloadFromStorage();
           if (summary.kind === 'single-note' && first) {
-            setActiveNoteId(first.id);
-            setActiveNote(first);
-            setSidebarCollapsed(true);
+            await openNoteById(first.id);
           }
           const conflictMsg =
             summary.conflictCopies.length > 0
@@ -755,23 +842,28 @@ export function App() {
         } catch (err) {
           logDiagnostic('error', 'import', 'Failed to import .quire archive', err);
           showToast(`Failed to import .quire: ${(err as Error).message}`);
+          // Notes restored before the failure are already on disk
+          await reloadFromStorage().catch(() => {});
         }
         return;
       }
 
       try {
-        await finalizePdfImport(bytes, file.name);
+        await trackImport(finalizePdfImport(bytes, file.name));
       } catch (err) {
         const msg = (err as Error).message ?? '';
         if (msg.toLowerCase().includes('password')) {
-          setPasswordPrompt({ file, bytes, errorMessage: null });
+          passwordQueueRef.current.push({ file, bytes });
+          if (passwordQueueRef.current.length === 1) {
+            setPasswordPrompt({ file, bytes, errorMessage: null });
+          }
         } else {
           logDiagnostic('error', 'import', `Failed to open PDF ${file.name}`, err);
           showToast(`Could not open PDF: ${msg}`);
         }
       }
     },
-    [finalizePdfImport, showToast, refreshStorageHealth]
+    [finalizePdfImport, trackImport, flushPendingSaves, openNoteById, showToast, refreshStorageHealth]
   );
 
   // Attach OS `launchQueue` (`file_handlers`) & SW `POST ?share-target=1` handlers once hydrated
@@ -821,7 +913,17 @@ export function App() {
       confirmLabel: 'Delete Folder',
       onConfirm: () => {
         const now = Date.now();
-        affectedNotes.forEach((n) => persistSummaryOnly({ ...n, deletedAt: now }));
+        // Land queued edits first: a pending save still carries `deletedAt: null` and would
+        // silently bring its note back. Re-read the list too, the dialog may have been open a while.
+        flushPendingSaves();
+        const doomed = noteSummariesRef.current.filter(
+          (n) => !n.deletedAt && n.folderId && allIds.has(n.folderId)
+        );
+        doomed.forEach((n) => persistSummaryOnly({ ...n, deletedAt: now }));
+        if (doomed.some((n) => n.id === activeNoteRef.current?.id)) {
+          // Never keep writing into a note that is scheduled for purge
+          void openNoteById(null);
+        }
         setFolders((prev) => prev.filter((f) => !allIds.has(f.id)));
         allIds.forEach((fid) => void quireStorage.deleteFolder(fid));
         if (filter.kind === 'folder' && allIds.has(filter.folderId)) {
@@ -829,11 +931,20 @@ export function App() {
         }
         setConfirmDialog(null);
         showToast(
-          `Deleted folder (${affectedNotes.length} note${affectedNotes.length === 1 ? '' : 's'} moved to Recently Deleted)`
+          `Deleted folder (${doomed.length} note${doomed.length === 1 ? '' : 's'} moved to Recently Deleted)`
         );
       },
     });
   };
+
+  // Page dialogs belong to the note they were opened on: swipe-back must not carry a page index
+  // (or a pending "Delete Page") over to the next note.
+  useLayoutEffect(() => {
+    setPageManagerPageIdx(null);
+    setExportPageIdx(null);
+    setJumpToPageRequest(null);
+    setConfirmDialog(null);
+  }, [activeNoteId]);
 
   // Page Manager actions (FR-PDF-04, FR-INK-07)
   const handleInsertPageAfter = (
@@ -919,16 +1030,21 @@ export function App() {
 
   const handleDeletePage = (index: number) => {
     if (!activeNote || activeNote.pages.length <= 1) return;
+    const noteId = activeNote.id;
+    const pageId = activeNote.pages[index]?.pageId;
+    if (!pageId) return;
     setConfirmDialog({
       title: `Delete Page ${index + 1}?`,
       message: 'This removes the page and any ink or text boxes drawn on it.',
       confirmLabel: 'Delete Page',
       onConfirm: () => {
-        const cur = activeNoteRef.current;
-        if (!cur || cur.pages.length <= 1) return;
-        const nextPages = cur.pages.filter((_, i) => i !== index);
-        persistNote({ ...cur, updatedAt: Date.now(), pages: nextPages }, undefined, true);
         setConfirmDialog(null);
+        // The open note or its pages can change while the dialog is up (swipe-back, tab handoff)
+        const cur = activeNoteRef.current;
+        if (!cur || cur.id !== noteId || cur.pages.length <= 1) return;
+        const nextPages = cur.pages.filter((p) => p.pageId !== pageId);
+        if (nextPages.length === cur.pages.length) return;
+        persistNote({ ...cur, updatedAt: Date.now(), pages: nextPages }, undefined, true);
       },
     });
   };
@@ -957,7 +1073,14 @@ export function App() {
   };
 
   // Full-Library Backup / Restore & Chromium local-folder auto-backup
+  const backupInFlightRef = useRef(false);
   const handleExportFullBackup = async (preferShare: boolean) => {
+    // Each run holds the whole library in memory several times over: never run two at once
+    if (backupInFlightRef.current) {
+      showToast('A backup is already being created…');
+      return;
+    }
+    backupInFlightRef.current = true;
     try {
       flushPendingSaves();
       const {
@@ -992,6 +1115,8 @@ export function App() {
     } catch (err) {
       logDiagnostic('error', 'backup', 'Full-library backup failed', err);
       showToast(`Backup failed: ${(err as Error).message}`);
+    } finally {
+      backupInFlightRef.current = false;
     }
   };
 
@@ -1082,8 +1207,21 @@ export function App() {
       showToast('Stop audio recording before updating Quire.');
       return;
     }
-    // applyUpdate reloads the page, which kills the storage worker and any write still running in it
-    void flushPendingSaves().finally(() => pwaUpdate.applyUpdate());
+    showToast('Saving notes before updating…');
+    // Reloading kills the storage worker with any write still queued in it. The flush settles once
+    // every note write has; the read then waits out metadata and settings writes posted before it.
+    void flushPendingSaves()
+      .then(() => {
+        if (saveQueue.pendingNotes().length > 0) throw new Error('Note saves are still failing');
+        return quireStorage.loadSettings();
+      })
+      .then(
+        () => pwaUpdate.applyUpdate(),
+        (err) => {
+          logDiagnostic('error', 'pwa', 'Update postponed: storage did not confirm saves', err);
+          showToast('Update postponed: your latest changes could not be saved yet.');
+        }
+      );
   }, [pwaUpdate, recordingState, showToast, flushPendingSaves]);
 
   const handleCheckForUpdates = useCallback(async () => {
@@ -1445,13 +1583,8 @@ export function App() {
                                       'This note and any unreferenced PDF, image, or audio attachments will be permanently removed from local storage.',
                                     confirmLabel: 'Delete Forever',
                                     onConfirm: () => {
-                                      cancelPendingSave(n.id);
-                                      setNoteSummaries((prev) => prev.filter((item) => item.id !== n.id));
-                                      void quireStorage.hardDeleteNote(n.id).then(() => {
-                                        void refreshStorageHealth();
-                                      });
                                       setConfirmDialog(null);
-                                      showToast(`Permanently deleted "${n.title}"`);
+                                      void handleHardDeleteNote(n.id, n.title);
                                     },
                                   });
                                 }}
@@ -1636,17 +1769,36 @@ export function App() {
 
       {passwordPrompt && (
         <PasswordModal
+          key={`${passwordPrompt.file.name}:${passwordPrompt.file.lastModified}`}
           fileName={passwordPrompt.file.name}
           errorMessage={passwordPrompt.errorMessage}
-          onCancel={() => setPasswordPrompt(null)}
+          onCancel={closePasswordPrompt}
           onSubmit={async (pw) => {
+            const { file, bytes } = passwordPrompt;
+            if (unlockingFileRef.current === file) return; // double tap would import it twice
+            unlockingFileRef.current = file;
+            const closeIfCurrent = () => {
+              if (passwordQueueRef.current[0]?.file === file) closePasswordPrompt();
+            };
             try {
-              await finalizePdfImport(passwordPrompt.bytes, passwordPrompt.file.name, pw);
-              setPasswordPrompt(null);
-            } catch {
-              setPasswordPrompt((prev) =>
-                prev ? { ...prev, errorMessage: 'Incorrect PDF password. Please try again.' } : null
-              );
+              await trackImport(finalizePdfImport(bytes, file.name, pw));
+              closeIfCurrent();
+            } catch (err) {
+              const msg = (err as Error).message ?? '';
+              if (msg.toLowerCase().includes('password')) {
+                setPasswordPrompt((prev) =>
+                  prev?.file === file
+                    ? { ...prev, errorMessage: 'Incorrect PDF password. Please try again.' }
+                    : prev
+                );
+              } else {
+                // Not a password problem (storage full, worker failure): retrying cannot help
+                logDiagnostic('error', 'import', `Failed to import unlocked PDF ${file.name}`, err);
+                closeIfCurrent();
+                showToast(`Could not import PDF: ${msg}`);
+              }
+            } finally {
+              if (unlockingFileRef.current === file) unlockingFileRef.current = null;
             }
           }}
         />
