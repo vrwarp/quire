@@ -255,7 +255,8 @@ export async function exportPageToPng(
     const tile = await pdfEngine.renderPageTile(
       desc.source.blobKey,
       desc.source.pdfPageNumber,
-      scale,
+      // The renderer rounds to quarter steps: round down here so a capped page stays under the cap
+      Math.floor(scale * 4) / 4,
       desc.source.rotation
     );
     if (tile) ctx.drawImage(tile, 0, 0, w, h);
