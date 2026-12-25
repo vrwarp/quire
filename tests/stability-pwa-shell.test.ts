@@ -1,8 +1,10 @@
 import { h, render } from 'preact';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ErrorBoundary } from '../src/components/ErrorBoundary';
+import { LibrarySidebar } from '../src/components/LibrarySidebar';
 import { registerQuireServiceWorker, type PwaUpdateController } from '../src/engine/pwa';
 import { DEFAULT_SETTINGS, quireStorage } from '../src/engine/storage';
+import type { Folder } from '../src/types';
 
 afterEach(() => {
   vi.restoreAllMocks();
@@ -175,5 +177,59 @@ describe('share target hand-off', () => {
     attachOsFileHandlers(() => {}, onError);
     expect(onError).toHaveBeenCalledTimes(1);
     expect(window.location.search).toBe('');
+  });
+});
+
+describe('LibrarySidebar folders', () => {
+  const folder = (id: string, parentId: string | null): Folder => ({
+    id,
+    name: `Folder ${id}`,
+    parentId,
+    color: '#000',
+    createdAt: 1,
+    deletedAt: null,
+  });
+  const mount = (root: HTMLElement, folders: Folder[], onCreateFolder = vi.fn()) => {
+    const noop = () => {};
+    render(
+      h(LibrarySidebar, {
+        collapsed: false,
+        notes: [],
+        folders,
+        filter: { kind: 'all' },
+        searchQuery: '',
+        themeMode: 'system',
+        onCycleTheme: noop,
+        onSearchChange: noop,
+        onSelectFilter: noop,
+        onNewNote: noop,
+        onTriggerPdfImport: noop,
+        onCreateFolder,
+        onRenameFolder: noop,
+        onDeleteFolder: noop,
+        onMoveNoteToFolder: noop,
+        onOpenSettings: noop,
+      }),
+      root
+    );
+    return onCreateFolder;
+  };
+
+  it('does not create a folder inside a parent that has been deleted', async () => {
+    const root = document.body.appendChild(document.createElement('div'));
+    const onCreate = mount(root, [folder('p', null)]);
+    root.querySelector<HTMLButtonElement>('#btn-add-folder')!.click();
+    await vi.waitFor(() => expect(root.querySelector('select')).not.toBeNull());
+    const select = root.querySelector('select')!;
+    select.value = 'p';
+    select.dispatchEvent(new Event('change', { bubbles: true }));
+    const input = root.querySelector<HTMLInputElement>('#input-new-folder-name')!;
+    input.value = 'New';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    await new Promise((r) => setTimeout(r, 20));
+
+    mount(root, [], onCreate);
+    root.querySelector('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    expect(onCreate).toHaveBeenCalledWith('New', null, expect.any(String));
   });
 });

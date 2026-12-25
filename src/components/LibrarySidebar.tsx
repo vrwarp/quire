@@ -82,8 +82,12 @@ export function LibrarySidebar({
     e.preventDefault();
     const trimmed = folderName.trim();
     if (!trimmed) return;
-    if (getFolderDepth(folderParentId, folders) >= 5) return;
-    onCreateFolder(trimmed, folderParentId, folderColor);
+    // The remembered parent may have been deleted since it was picked
+    const parentId = folders.some((f) => f.id === folderParentId && !f.deletedAt)
+      ? folderParentId
+      : null;
+    if (getFolderDepth(parentId, folders) >= 5) return;
+    onCreateFolder(trimmed, parentId, folderColor);
     setFolderName('');
     setCreatingFolder(false);
   };
