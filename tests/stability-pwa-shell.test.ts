@@ -106,4 +106,26 @@ describe('service worker updates', () => {
     onUpdate.mock.calls[1][0].applyUpdate();
     expect(reload).toHaveBeenCalledTimes(1);
   });
+
+  it('still warms offline assets when the first install outlasts the idle delay', async () => {
+    const { sw, reg } = mockServiceWorker('installed');
+    const active = reg.active!;
+    reg.waiting = null;
+    reg.active = null;
+    sw.controller = null;
+    let becomeReady: (ready: typeof reg) => void = () => {};
+    sw.ready = new Promise((resolve) => {
+      becomeReady = resolve;
+    });
+    vi.stubGlobal('requestIdleCallback', (cb: () => void) => cb());
+    dispose = registerQuireServiceWorker(() => {}, { forceProd: true, updateIntervalMs: 0 });
+    await vi.waitFor(() => expect(reg.update).toHaveBeenCalled());
+
+    reg.active = active;
+    becomeReady(reg);
+    await vi.waitFor(() =>
+      expect(active.postMessage).toHaveBeenCalledWith(expect.objectContaining({ type: 'WARM_TIER2' }))
+    );
+    vi.unstubAllGlobals();
+  });
 });

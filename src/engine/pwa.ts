@@ -109,7 +109,13 @@ export function registerQuireServiceWorker(
 
   const warmTier2 = (reg: ServiceWorkerRegistration) => {
     const sw = reg.active ?? navigator.serviceWorker.controller;
-    if (!sw) return;
+    if (!sw) {
+      // First launch: the precache is still downloading. Warm up once the worker activates.
+      void navigator.serviceWorker.ready.then((ready) => {
+        if (!disposed && ready.active) warmTier2(ready);
+      });
+      return;
+    }
     const base = import.meta.env.BASE_URL || '/';
     const fontUrl = new URL(`${base}fonts/DejaVuSans.ttf`, window.location.origin).href;
     const pdfiumUrl = new URL(pdfiumWasmUrl, window.location.origin).href;
