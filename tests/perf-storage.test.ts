@@ -309,4 +309,26 @@ describe('IndexedDB fallback', () => {
     expect([...stored!]).toEqual([8, 7]);
     expect(stored!.buffer.byteLength).toBe(2);
   });
+
+  it('reads the library once for summaries, health and search, and again after a write', async () => {
+    const mod = await freshStorage();
+    const note = { ...(await threePageNote(mod)), title: 'Alpha' };
+    const expired = { ...note, id: 'old', deletedAt: 1 };
+    await mod.quireStorage.saveNote(note);
+    await mod.quireStorage.saveNote(expired);
+    const sameIds = async (ids: string[]) =>
+      expect((await mod.quireStorage.loadNoteSummaries()).map((n) => n.id)).toEqual(ids);
+
+    await sameIds([note.id]); // purges the expired note, which drops the cached rows
+    expect(await mod.quireStorage.loadNote('old')).toBeNull();
+    idb.reads.length = 0;
+    expect(await mod.quireStorage.loadNoteSummaries()).toEqual([mod.noteToSummary(note)]);
+    expect((await mod.quireStorage.getStorageHealth()).noteCount).toBe(1);
+    expect(await mod.quireStorage.searchNoteIds('alph')).toEqual([note.id]);
+    expect(idb.reads.filter((s) => s === 'notes')).toHaveLength(1);
+
+    await mod.quireStorage.saveNote({ ...note, title: 'Beta' });
+    expect(await mod.quireStorage.searchNoteIds('alph')).toEqual([]);
+    expect(await mod.quireStorage.searchNoteIds('beta')).toEqual([note.id]);
+  });
 });

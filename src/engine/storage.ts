@@ -243,6 +243,11 @@ interface PersistedPage {
   images: WeakRef<object>;
 }
 
+type LibraryRow = NoteSummary & Pick<NoteDocument, 'textBoxesByPage'>;
+
+const isExpired = (n: NoteSummary) =>
+  Boolean(n.deletedAt && n.deletedAt < Date.now() - 30 * 24 * 60 * 60 * 1000);
+
 class QuireStorage {
   private worker: Worker | null = null;
   private rpcId = 0;
@@ -262,6 +267,8 @@ class QuireStorage {
   // Recording so far per blob key, for IndexedDB fallback only
   private fallbackAudioStreams = new Map<string, Uint8Array>();
   private fallbackThumbs = new Map<string, Uint8Array>();
+  // Note rows without ink for the IndexedDB fallback library, dropped on every note write
+  private fallbackLibrary: Promise<LibraryRow[]> | null = null;
   // Content last confirmed on disk per page (note state is immutable, so identity means unchanged).
   // Weak, so tracking never keeps a closed note's ink alive.
   private persistedPages = new Map<string, PersistedPage>();
@@ -493,6 +500,7 @@ class QuireStorage {
   }
 
   async resumeAfterLockHandoff(): Promise<void> {
+    this.fallbackLibrary = null;
     if (this.backend === 'sqlite-opfs' && this.worker) {
       this.forgetPersistedPages(); // the other tab may have written since
       await this.callWorker('resume');
@@ -707,6 +715,7 @@ class QuireStorage {
     }
     const db = await this.openLegacyDB();
     await new Promise<void>((resolve, reject) => {
+      this.fallbackLibrary = null;
       const tx = db.transaction(STORE_NOTES, 'readwrite');
       tx.objectStore(STORE_NOTES).put(note);
       tx.oncomplete = () => resolve();
@@ -774,13 +783,43 @@ class QuireStorage {
     }
   }
 
+  /** Walks the notes one at a time, so the library never holds every note's strokes at once. */
+  private readFallbackLibrary(): Promise<LibraryRow[]> {
+    this.fallbackLibrary ??= this.openLegacyDB()
+      .then(
+        (db) =>
+          new Promise<LibraryRow[]>((resolve, reject) => {
+            const rows: LibraryRow[] = [];
+            const req = db.transaction(STORE_NOTES, 'readonly').objectStore(STORE_NOTES).openCursor();
+            req.onsuccess = () => {
+              const cursor = req.result;
+              if (!cursor) return resolve(rows);
+              const note = cursor.value as NoteDocument;
+              rows.push({ ...noteToSummary(note), textBoxesByPage: note.textBoxesByPage });
+              cursor.continue();
+            };
+            req.onerror = () => reject(req.error);
+          })
+      )
+      .catch((err) => {
+        this.fallbackLibrary = null;
+        throw err;
+      });
+    return this.fallbackLibrary;
+  }
+
+  private async loadFallbackLibrary(): Promise<LibraryRow[]> {
+    const all = await this.readFallbackLibrary();
+    for (const n of all.filter(isExpired)) await this.hardDeleteNote(n.id);
+    return all.filter((n) => !isExpired(n));
+  }
+
   async loadNoteSummaries(): Promise<NoteSummary[]> {
     await this.init();
     if (this.backend === 'sqlite-opfs') {
       return await this.callWorker<NoteSummary[]>('loadNoteSummaries');
     }
-    const all = await this.loadAllNotes();
-    return all.map(noteToSummary);
+    return (await this.loadFallbackLibrary()).map(noteToSummary);
   }
 
   async loadNote(noteId: string): Promise<NoteDocument | null> {
@@ -830,6 +869,7 @@ class QuireStorage {
     }
     const db = await this.openLegacyDB();
     await new Promise<void>((resolve, reject) => {
+      this.fallbackLibrary = null;
       const tx = db.transaction(STORE_NOTES, 'readwrite');
       tx.objectStore(STORE_NOTES).delete(noteId);
       tx.oncomplete = () => resolve();
@@ -843,7 +883,7 @@ class QuireStorage {
       return await this.callWorker<string[] | null>('searchNoteIds', { query });
     }
     const [allNotes, allFolders] = await Promise.all([
-      this.loadAllNotes(),
+      this.loadFallbackLibrary(),
       this.loadAllFolders(),
     ]);
     return searchNotes(allNotes, allFolders, query).map((n) => n.id);
