@@ -1,7 +1,13 @@
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { describe, expect, it } from 'vitest';
 import { computeBBox, partialEraseStroke } from '../src/engine/inkMath';
-import { PageSpatialIndex } from '../src/engine/spatialIndex';
-import type { StrokePoint, VectorStroke } from '../src/types';
+import {
+  PageSpatialIndex,
+  computePageLayoutOffsets,
+  findActivePageIndexBinary,
+} from '../src/engine/spatialIndex';
+import type { PageDescriptor, StrokePoint, VectorStroke } from '../src/types';
 
 const makePt = (x: number, y: number, dtMs = 0): StrokePoint => ({
   x,
@@ -85,5 +91,41 @@ describe('partialEraseStroke stability', () => {
   it('still erases segments shorter than the sliver tolerance that lie inside the eraser', () => {
     const pts = Array.from({ length: 5 }, (_, i) => makePt(100 + i * 5e-4, 100, i));
     expect(partialEraseStroke(makeStroke('tiny', pts), 100, 100, 8, () => 'x')).toEqual([]);
+  });
+});
+
+describe('page layout offsets stability', () => {
+  const css = readFileSync(resolve(process.cwd(), 'src/styles/index.css'), 'utf8');
+  const px = (selector: string, prop: string): number[] => {
+    const start = css.indexOf(`\n${selector} {`);
+    const rule = css.slice(start, css.indexOf('}', start));
+    const value = new RegExp(`\\b${prop}: ([^;]+);`).exec(rule)![1];
+    return value.split(' ').map(parseFloat);
+  };
+
+  it('resolves the page really on screen at the end of a 400-page note', () => {
+    const pages: PageDescriptor[] = Array.from({ length: 400 }, (_, i) => ({
+      pageId: `p_${i}`,
+      orderKey: String(i),
+      widthPt: 612,
+      heightPt: 792,
+      source: { kind: 'template', template: 'lined', theme: 'cream' },
+    }));
+    const zoom = 0.5;
+    for (const direction of ['vertical', 'horizontal'] as const) {
+      const gap = px(`.stage-pages-track.dir-${direction}`, 'gap')[0];
+      const padding = px(
+        direction === 'vertical' ? '.stage-scroller' : '.stage-scroller.dir-horizontal',
+        'padding'
+      );
+      const lead = direction === 'vertical' ? padding[0] : padding[3];
+      const dim = (direction === 'vertical' ? 792 : 612) * zoom;
+      const offsets = computePageLayoutOffsets(pages, zoom, direction);
+      for (const i of [0, 1, 200, 390]) {
+        const start = lead + i * (dim + gap);
+        expect(offsets.starts[i]).toBe(start);
+        expect(findActivePageIndexBinary(offsets, start + dim / 2)).toBe(i);
+      }
+    }
   });
 });

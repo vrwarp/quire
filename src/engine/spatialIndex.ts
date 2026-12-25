@@ -139,8 +139,10 @@ export function computePageLayoutOffsets(
   pages: PageDescriptor[],
   zoom: number,
   direction: ScrollDirection,
-  gapPx = 22,
-  leadingPadPx = 28
+  // Must match the gap of `.stage-pages-track` and the leading padding of `.stage-scroller` in
+  // index.css: a gap error adds up page by page and unmounts the canvases on screen in long notes.
+  gapPx = direction === 'vertical' ? 24 : 28,
+  leadingPadPx = direction === 'vertical' ? 80 : 36
 ): PageLayoutOffsets {
   const n = pages.length;
   const starts = new Float64Array(n);
