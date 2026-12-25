@@ -516,6 +516,21 @@ export function NoteEditor({
     refreshLassoOverlay();
   }, [zoom, syncActiveStrokeGeometry, refreshLassoOverlay]);
 
+  // Leaving the note with the pencil still down (Back tapped with the other hand) must not lose the
+  // stroke. Layout cleanup: the page slots are still mounted, passive cleanups run after they go.
+  useLayoutEffect(
+    () => () => {
+      const active = activeStrokeRef.current;
+      active?.pageEl.dispatchEvent(
+        new PointerEvent('pointercancel', {
+          pointerId: active.pointerId,
+          pointerType: active.pointerType,
+        })
+      );
+    },
+    []
+  );
+
   // 1. Mount ProMotion 120 Hz Governor + O(1) Dirty-Rect 2D OffscreenCanvas Worker + 120 Hz Scroll Bus
   useEffect(() => {
     const wrapper = stageWrapperRef.current;
