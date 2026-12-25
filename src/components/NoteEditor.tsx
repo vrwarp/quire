@@ -1376,13 +1376,24 @@ export function NoteEditor({
         const targetPageDesc = nextPages.find((p) => p.pageId === pageId);
         if (targetPageDesc) {
           window.clearTimeout(thumbTimerRef.current);
-          thumbTimerRef.current = window.setTimeout(() => {
+          const refreshThumb = () => {
+            // Redrawing a dense page here would drop frames under a stroke, erase or lasso still
+            // in contact: wait for a quiet moment.
+            if (
+              activeStrokeRef.current ||
+              lassoDrawingRef.current ||
+              lassoDragRef.current.active
+            ) {
+              thumbTimerRef.current = window.setTimeout(refreshThumb, 900);
+              return;
+            }
             void generateAndCacheThumbnail(
               targetPageDesc,
               nextStrokesByPage[pageId] ?? [],
               nextTextBoxesByPage[pageId] ?? []
             );
-          }, 900);
+          };
+          thumbTimerRef.current = window.setTimeout(refreshThumb, 900);
         }
       };
       apply(after);
