@@ -210,3 +210,13 @@ describe('AudioSyncRecorder chunk persistence', () => {
     expect(rec.recordingState).toBe('idle');
   });
 });
+
+describe('AudioSyncRecorder start()', () => {
+  it('releases the microphone when the recorder cannot be created', async () => {
+    FakeRecorder.throwOnConstruct = true;
+    const rec = new AudioSyncRecorder();
+    await expect(rec.start(0, 'n1')).rejects.toThrow('NotSupportedError');
+    expect(tracks[0].stop).toHaveBeenCalled();
+    expect(rec.recordingState).toBe('idle');
+  });
+});

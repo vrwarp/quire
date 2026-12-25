@@ -94,9 +94,26 @@ export class AudioSyncRecorder {
   }
 
   async start(existingSessionCount: number, noteId?: string): Promise<AudioSession> {
-    if (!navigator.mediaDevices?.getUserMedia) {
+    if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
       throw new Error('Microphone access is unavailable in this browser context.');
     }
+    try {
+      return await this.startCapture(existingSessionCount, noteId);
+    } catch (err) {
+      // e.g. MediaRecorder rejected the format after the mic was granted: do not leave it live
+      if (this.visibilityListener) {
+        document.removeEventListener('visibilitychange', this.visibilityListener);
+        this.visibilityListener = null;
+      }
+      this.stream?.getTracks().forEach((t) => t.stop());
+      this.stream = null;
+      this.mediaRecorder = null;
+      this.state = 'idle';
+      throw err;
+    }
+  }
+
+  private async startCapture(existingSessionCount: number, noteId?: string): Promise<AudioSession> {
     this.stream = await navigator.mediaDevices.getUserMedia({
       audio: {
         echoCancellation: true,
@@ -105,7 +122,7 @@ export class AudioSyncRecorder {
       },
     });
 
-    this.mimeType = this.pickSupportedMimeType() || 'audio/webm';
+    this.mimeType = this.pickSupportedMimeType();
     this.noteId = noteId ?? null;
     this.sessionId = createId('aud');
     this.blobKey = `audio_${this.sessionId}`;
@@ -117,6 +134,8 @@ export class AudioSyncRecorder {
     if (this.mimeType) options.mimeType = this.mimeType;
 
     this.mediaRecorder = new MediaRecorder(this.stream, options);
+    // None of our candidates is supported: record in the browser's default format instead
+    if (!this.mimeType) this.mimeType = this.mediaRecorder.mimeType || 'audio/webm';
     this.mediaRecorder.ondataavailable = (ev) => {
       if (ev.data && ev.data.size > 0) {
         const chunk = ev.data;
