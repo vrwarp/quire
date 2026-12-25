@@ -3,7 +3,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { PDFArray, PDFContentStream, PDFDocument, PDFName, PDFRawStream, decodePDFRawStream, degrees } from 'pdf-lib';
 import { buildVectorPdfBytes } from '../src/engine/pdfVectorBuilder';
 import { createNewNote, DEFAULT_SETTINGS } from '../src/engine/storage';
-import type { NoteDocument, StrokePoint, VectorStroke } from '../src/types';
+import { getPaperTemplateGeometry, getPaperTemplateSvgDataUri } from '../src/engine/paperTemplate';
+import type { NoteDocument, PaperTheme, StrokePoint, VectorStroke } from '../src/types';
 
 const PNG_1PX = Uint8Array.from(
   atob(
@@ -304,5 +305,31 @@ describe('pdfVectorBuilder stability', () => {
       expect(ys).toHaveLength(2);
       expect(ys[0] - ys[1]).toBeGreaterThan(20 * 1.35 * 1.5);
     });
+  });
+});
+
+describe('paperTemplate stability', () => {
+  it('terminates for infinite or absurd page sizes from a damaged archive', () => {
+    for (const template of ['lined', 'grid', 'dotted'] as const) {
+      const geom = getPaperTemplateGeometry(template, JSON.parse('1e999'), 1e12);
+      const count =
+        geom.kind === 'lined'
+          ? geom.ruleYsPt.length
+          : geom.kind === 'grid'
+          ? geom.horizontalYsPt.length + geom.verticalXsPt.length
+          : geom.kind === 'dotted'
+          ? geom.xsPt.length + geom.ysPt.length
+          : 0;
+      expect(count).toBeGreaterThan(10);
+      expect(count).toBeLessThan(2000);
+    }
+  });
+
+  it('falls back to light paper for an unknown theme instead of throwing', async () => {
+    const theme = 'sepia' as unknown as PaperTheme;
+    expect(getPaperTemplateSvgDataUri('lined', theme)).toContain('data:image/svg+xml');
+    const note = createNewNote(DEFAULT_SETTINGS, null, 'T');
+    note.pages[0].source = { kind: 'template', template: 'lined', theme };
+    expect((await build(note)).byteLength).toBeGreaterThan(500);
   });
 });

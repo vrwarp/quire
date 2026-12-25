@@ -106,7 +106,7 @@ function drawPaperTemplatePdf(page: PDFPage, desc: PageDescriptor): void {
   if (desc.source.kind !== 'template') return;
   const { template, theme } = desc.source;
   const { widthPt: w, heightPt: h } = desc;
-  const palette = PAPER_THEME_PALETTE[theme];
+  const palette = PAPER_THEME_PALETTE[theme] ?? PAPER_THEME_PALETTE.light;
 
   page.drawRectangle({
     x: 0,
