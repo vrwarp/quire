@@ -239,3 +239,19 @@ describe('PageSlot canvas memory', () => {
     expect(canvases.map((c) => c.width * c.height)).toEqual([0, 0, 0, 0]);
   });
 });
+
+describe('PageSlot under canvas memory pressure', () => {
+  it('draws the ink once a 2D context becomes available again', async () => {
+    const fill = vi.fn();
+    contextAvailable = false;
+    await show({ page: templatePage, strokes: [stroke('p1', 'pen')] });
+    const pen = [...host.querySelectorAll('canvas')].at(-1)!;
+    contexts.set(pen, new Proxy({ fill } as Record<string, unknown>, {
+      get: (t, k: string) => t[k] ?? (() => undefined),
+      set: () => true,
+    }));
+    contextAvailable = true;
+    await act(async () => void (await new Promise((r) => setTimeout(r, 1100))));
+    expect(fill).toHaveBeenCalled();
+  });
+});

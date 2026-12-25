@@ -130,8 +130,15 @@ export function PageSlot({
 
   const [pdfLinks, setPdfLinks] = useState<PdfLinkAnnotation[]>([]);
   const [imageUrls, setImageUrls] = useState<Record<string, string>>({});
-  // Bumped to re-request the PDF tile when the one we hold can no longer be drawn
-  const [pdfTileEpoch, setPdfTileEpoch] = useState(0);
+  // Bumped to redraw layers whose pixels, tile or 2D context were lost
+  const [redrawEpoch, setRedrawEpoch] = useState(0);
+
+  const redrawTimerRef = useRef(0);
+  const scheduleRedraw = useCallback(() => {
+    window.clearTimeout(redrawTimerRef.current);
+    redrawTimerRef.current = window.setTimeout(() => setRedrawEpoch((n) => n + 1), 1000);
+  }, []);
+  useEffect(() => () => window.clearTimeout(redrawTimerRef.current), []);
 
   const paperTheme: PaperTheme = effectivePaperTheme;
   const paperClass =
@@ -182,7 +189,7 @@ export function PageSlot({
       // backgrounded. Drawing a closed bitmap throws (and sizing to it blanks the page), so keep
       // the current pixels and fetch a fresh tile instead.
       pdfBitmapRef.current = null;
-      setPdfTileEpoch((n) => n + 1);
+      setRedrawEpoch((n) => n + 1);
       return;
     }
     if (pdfCanvas.width !== bitmap.width || pdfCanvas.height !== bitmap.height) {
@@ -190,7 +197,10 @@ export function PageSlot({
       pdfCanvas.height = bitmap.height;
     }
     const ctx = pdfCanvas.getContext('2d');
-    if (!ctx) return;
+    if (!ctx) {
+      scheduleRedraw();
+      return;
+    }
     ctx.globalCompositeOperation = 'source-over';
     ctx.drawImage(bitmap, 0, 0);
     // In Night Canvas PDF mode, keep highlighters on the separate un-inverted hlCanvasRef layer
@@ -201,7 +211,7 @@ export function PageSlot({
       ctx.drawImage(hlCanvasRef.current, 0, 0, pdfCanvas.width, pdfCanvas.height);
       ctx.restore();
     }
-  }, []);
+  }, [scheduleRedraw]);
 
   // The sub-tile sits above the full-page canvas, so it needs the highlighters composited in too
   const compositeSubTileWithHighlighters = useCallback((hasHighlighters: boolean, shouldInvert: boolean) => {
@@ -346,7 +356,7 @@ export function PageSlot({
     page.heightPt,
     zoom,
     invertPdf,
-    pdfTileEpoch,
+    redrawEpoch,
     compositePdfWithHighlighters,
     compositeSubTileWithHighlighters,
   ]);
@@ -398,7 +408,7 @@ export function PageSlot({
         sameStrokeRefs(prevHl.strokes, visibleHlStrokes);
 
       if (!hlUnchanged) {
-        renderDryHighlighterLayer(
+        const drawn = renderDryHighlighterLayer(
           hlCanvasRef.current,
           visibleHlStrokes,
           page.widthPt,
@@ -406,14 +416,19 @@ export function PageSlot({
           scale,
           paperTheme
         );
-        prevHlStateRef.current = {
-          strokes: visibleHlStrokes,
-          widthPt: page.widthPt,
-          heightPt: page.heightPt,
-          scale,
-          paperTheme,
-          invertPdf,
-        };
+        // Never record a layer as current when it was not drawn, or it would stay blank until the
+        // next edit or zoom: retry once Safari has had a chance to free canvas memory.
+        prevHlStateRef.current = drawn
+          ? {
+              strokes: visibleHlStrokes,
+              widthPt: page.widthPt,
+              heightPt: page.heightPt,
+              scale,
+              paperTheme,
+              invertPdf,
+            }
+          : null;
+        if (!drawn) scheduleRedraw();
         if (page.source.kind === 'pdf') {
           compositePdfWithHighlighters(visibleHlStrokes.length > 0, invertPdf);
           compositeSubTileWithHighlighters(visibleHlStrokes.length > 0, invertPdf);
@@ -460,8 +475,9 @@ export function PageSlot({
           }
         }
 
+        let drawn = didIncrementalAppend;
         if (!didIncrementalAppend) {
-          renderDryPenLayer(
+          drawn = renderDryPenLayer(
             penCanvasRef.current,
             visiblePenStrokes,
             page.widthPt,
@@ -475,15 +491,18 @@ export function PageSlot({
           );
         }
 
-        prevPenStateRef.current = {
-          strokes: visiblePenStrokes,
-          widthPt: page.widthPt,
-          heightPt: page.heightPt,
-          scale,
-          paperTheme,
-          replaySessionId,
-          replayTimeMs: replaySessionId ? replayTimeMs : 0,
-        };
+        prevPenStateRef.current = drawn
+          ? {
+              strokes: visiblePenStrokes,
+              widthPt: page.widthPt,
+              heightPt: page.heightPt,
+              scale,
+              paperTheme,
+              replaySessionId,
+              replayTimeMs: replaySessionId ? replayTimeMs : 0,
+            }
+          : null;
+        if (!drawn) scheduleRedraw();
       }
     }
   }, [
@@ -498,6 +517,8 @@ export function PageSlot({
     invertPdf,
     replaySessionId,
     replayTimeMs,
+    redrawEpoch,
+    scheduleRedraw,
     compositePdfWithHighlighters,
     compositeSubTileWithHighlighters,
   ]);

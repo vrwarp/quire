@@ -145,6 +145,7 @@ function getHighlighterScratch(pxW: number, pxH: number): HTMLCanvasElement {
  * Renders a page's dry Highlighter layer with single-layer non-darkening semantics (FR-INK-02):
  * Each color group is rendered at full alpha into a shared scratch buffer and composited once,
  * so overlapping passes never darken or muddy underlying dark ink / PDF text.
+ * Returns false when the browser refused a 2D context (memory pressure) and nothing was drawn.
  */
 export function renderDryHighlighterLayer(
   canvas: HTMLCanvasElement,
@@ -154,7 +155,7 @@ export function renderDryHighlighterLayer(
   scale: number,
   paperTheme: PaperTheme,
   hiddenIds?: Set<string>
-): void {
+): boolean {
   const highlighters = strokes.filter(
     (s) => s.tool === 'highlighter' && (!hiddenIds || hiddenIds.size === 0 || !hiddenIds.has(s.id))
   );
@@ -165,7 +166,7 @@ export function renderDryHighlighterLayer(
     } else {
       canvas.getContext('2d')?.clearRect(0, 0, 1, 1);
     }
-    return;
+    return true;
   }
 
   const pxW = Math.max(1, Math.round(widthPt * scale));
@@ -175,7 +176,7 @@ export function renderDryHighlighterLayer(
     canvas.height = pxH;
   }
   const ctx = canvas.getContext('2d');
-  if (!ctx) return;
+  if (!ctx) return false;
   ctx.clearRect(0, 0, pxW, pxH);
 
   // Group by color so repeated passes of the same highlighter color stay single-layer flat alpha
@@ -188,7 +189,7 @@ export function renderDryHighlighterLayer(
 
   const scratch = getHighlighterScratch(pxW, pxH);
   const sctx = scratch.getContext('2d');
-  if (!sctx) return;
+  if (!sctx) return false;
 
   for (const [color, group] of byColor.entries()) {
     sctx.clearRect(0, 0, pxW, pxH);
@@ -221,6 +222,7 @@ export function renderDryHighlighterLayer(
     ctx.drawImage(scratch, 0, 0);
     ctx.restore();
   }
+  return true;
 }
 
 /**
@@ -252,6 +254,7 @@ export function appendDryPenStroke(
 
 /**
  * Renders a page's dry Pen layer with optional audio replay ghosting.
+ * Returns false when the browser refused a 2D context (memory pressure) and nothing was drawn.
  */
 export function renderDryPenLayer(
   canvas: HTMLCanvasElement,
@@ -265,7 +268,7 @@ export function renderDryPenLayer(
     replaySessionId?: string | null;
     replayTimeMs?: number;
   }
-): void {
+): boolean {
   const penStrokes = strokes.filter(
     (s) => s.tool === 'pen' && (!options?.hiddenIds || !options.hiddenIds.has(s.id))
   );
@@ -276,7 +279,7 @@ export function renderDryPenLayer(
     } else {
       canvas.getContext('2d')?.clearRect(0, 0, 1, 1);
     }
-    return;
+    return true;
   }
 
   const pxW = Math.max(1, Math.round(widthPt * scale));
@@ -286,7 +289,7 @@ export function renderDryPenLayer(
     canvas.height = pxH;
   }
   const ctx = canvas.getContext('2d');
-  if (!ctx) return;
+  if (!ctx) return false;
   ctx.clearRect(0, 0, pxW, pxH);
 
   ctx.save();
@@ -311,4 +314,5 @@ export function renderDryPenLayer(
     }
   }
   ctx.restore();
+  return true;
 }
