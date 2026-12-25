@@ -14,13 +14,14 @@ vi.mock('../src/engine/storage', () => ({
 }));
 vi.mock('@embedpdf/pdfium/pdfium.wasm?url', () => ({ default: 'pdfium.wasm' }));
 
-const native = vi.hoisted(() => ({ events: [] as string[], trapNextRender: false }));
+const native = vi.hoisted(() => ({ events: [] as string[], trapNextRender: false, inits: 0 }));
 vi.mock('@embedpdf/pdfium', async (importOriginal) => {
   const orig = await importOriginal<typeof import('@embedpdf/pdfium')>();
   return {
     ...orig,
     init: async (opts: Parameters<typeof orig.init>[0]) => {
       const mod = await orig.init(opts);
+      native.inits++;
       const { FPDF_ClosePage, FPDF_CloseDocument, FPDF_RenderPageBitmap } = mod;
       mod.FPDF_ClosePage = (p) => (native.events.push('closePage'), FPDF_ClosePage(p));
       mod.FPDF_CloseDocument = (d) => (native.events.push('closeDocument'), FPDF_CloseDocument(d));
@@ -162,6 +163,24 @@ describe('pdf.worker (real PDFium)', () => {
     const res = await call('renderTile', { blobKey: 'r', bytes: await doc.save(), pageNumber: 1, scale: 1 });
     expect(res.ok).toBe(true);
     expect(native.events).toEqual(['closePage', 'closeDocument']);
+  });
+
+  it('drops a grown WASM heap on background and restarts without the network', async () => {
+    const doc = await PDFDocument.create();
+    doc.addPage([50, 50]);
+    const bytes = await doc.save();
+    const big = new Uint8Array(80 * 1024 * 1024);
+    big.set(bytes, big.length - bytes.length);
+    expect(await call('renderTile', { blobKey: 'small', bytes, pageNumber: 1, scale: 1 })).toMatchObject({ ok: true });
+    const before = native.inits;
+    await call('evictAll');
+    await call('renderTile', { blobKey: 'small', bytes, pageNumber: 1, scale: 1 });
+    expect(native.inits).toBe(before); // small heap is kept
+    await call('inspectAndUnlock', { bytes: big });
+    await call('evictAll');
+    fetchMock.mockRejectedValue(new TypeError('offline'));
+    expect(await call('renderTile', { blobKey: 'small', bytes, pageNumber: 1, scale: 1 })).toMatchObject({ ok: true });
+    expect(native.inits).toBe(before + 1);
   });
 
   it('replaces the PDFium instance after a trap', async () => {

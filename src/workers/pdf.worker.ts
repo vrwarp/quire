@@ -52,6 +52,10 @@ interface OpenDocEntry {
 }
 
 let pdfiumPromise: Promise<WrappedPdfiumModule> | null = null;
+/** Kept so that replacing the PDFium instance (trap, background trim) also works offline. */
+let wasmBinary: ArrayBuffer | null = null;
+/** A WASM heap never shrinks, so on background an instance grown past this is discarded. */
+const MAX_IDLE_HEAP_BYTES = 64 * 1024 * 1024;
 const openDocs = new Map<string, OpenDocEntry>();
 const MAX_OPEN_DOCS = 2;
 /** PDFium reports the file's own /Count, which a damaged PDF can overstate by orders of magnitude. */
@@ -59,14 +63,16 @@ const MAX_IMPORT_PAGES = 20_000;
 /** iPadOS refuses canvases above 16,777,216 px, and larger rasters risk exhausting WASM memory. */
 const MAX_TILE_PIXELS = 4096 * 4096;
 
-async function getPdfium(): Promise<WrappedPdfiumModule> {
+function getPdfium(): Promise<WrappedPdfiumModule> {
   if (!pdfiumPromise) {
     pdfiumPromise = (async () => {
-      const resp = await fetch(pdfiumWasmUrl);
-      if (!resp.ok) {
-        throw new Error(`Failed to fetch PDFium WASM (${resp.status})`);
+      if (!wasmBinary) {
+        const resp = await fetch(pdfiumWasmUrl);
+        if (!resp.ok) {
+          throw new Error(`Failed to fetch PDFium WASM (${resp.status})`);
+        }
+        wasmBinary = await resp.arrayBuffer();
       }
-      const wasmBinary = await resp.arrayBuffer();
       const mod = await initPdfium({ wasmBinary });
       mod.PDFiumExt_Init();
       return mod;
@@ -74,6 +80,7 @@ async function getPdfium(): Promise<WrappedPdfiumModule> {
     // A failed init (e.g. the WASM fetch while offline) must not be cached, so the next request retries
     pdfiumPromise.catch(() => {
       pdfiumPromise = null;
+      wasmBinary = null; // may be a truncated download or a captive-portal page
     });
   }
   return pdfiumPromise;
@@ -191,13 +198,22 @@ async function handleRequest(
   method: PdfWorkerRequest['method'],
   params: Record<string, unknown> = {}
 ): Promise<{ result: unknown; transfer: Transferable[] }> {
-  const mod = await getPdfium();
+  if (method === 'evictAll' && !pdfiumPromise) return { result: true, transfer: [] };
+
+  let source = getPdfium();
+  let mod = await source;
+  // The instance may have been discarded while this request was queued behind its startup
+  while (source !== pdfiumPromise) {
+    source = getPdfium();
+    mod = await source;
+  }
 
   if (method === 'evictAll') {
     for (const entry of openDocs.values()) {
       closeDocEntry(mod, entry);
     }
     openDocs.clear();
+    if (getHeapU8(mod).byteLength > MAX_IDLE_HEAP_BYTES) pdfiumPromise = null;
     return { result: true, transfer: [] };
   }
 
