@@ -7,7 +7,10 @@ import {
   PDFPage,
   BlendMode,
   StandardFonts,
+  concatTransformationMatrix,
   degrees,
+  popGraphicsState,
+  pushGraphicsState,
   rgb,
   type PDFFont,
 } from 'pdf-lib';
@@ -335,6 +338,41 @@ function copySourcePage(src: SourcePdf, pageIndex: number, outPdf: PDFDocument):
   return PDFPage.of(node, ctx.register(node), outPdf);
 }
 
+interface DisplaySpace {
+  width: number;
+  height: number;
+  matrix: [number, number, number, number, number, number];
+}
+
+/**
+ * Annotations are stored relative to the page as PDFium displays it: cropped to CropBox ∩ MediaBox
+ * and turned by /Rotate. Returns that size plus the matrix from it (origin bottom-left) to the
+ * page's own user space.
+ */
+function getDisplaySpace(page: PDFPage): DisplaySpace {
+  // PDF rectangles may list any two opposite corners.
+  const norm = (r: { x: number; y: number; width: number; height: number }) => ({
+    x: Math.min(r.x, r.x + r.width),
+    y: Math.min(r.y, r.y + r.height),
+    width: Math.abs(r.width),
+    height: Math.abs(r.height),
+  });
+  const media = norm(page.getMediaBox());
+  const crop = norm(page.getCropBox());
+  let x0 = Math.max(media.x, crop.x);
+  let y0 = Math.max(media.y, crop.y);
+  let w = Math.min(media.x + media.width, crop.x + crop.width) - x0;
+  let h = Math.min(media.y + media.height, crop.y + crop.height) - y0;
+  if (!(w > 0 && h > 0)) {
+    ({ x: x0, y: y0, width: w, height: h } = media);
+  }
+  const turns = (((Math.round(page.getRotation().angle / 90) % 4) + 4) % 4) as 0 | 1 | 2 | 3;
+  if (turns === 1) return { width: h, height: w, matrix: [0, 1, -1, 0, x0 + w, y0] };
+  if (turns === 2) return { width: w, height: h, matrix: [-1, 0, 0, -1, x0 + w, y0 + h] };
+  if (turns === 3) return { width: h, height: w, matrix: [0, -1, 1, 0, x0, y0 + h] };
+  return { width: w, height: h, matrix: [1, 0, 0, 1, x0, y0] };
+}
+
 export async function buildVectorPdfBytes(input: VectorPdfBuildInput): Promise<Uint8Array> {
   const { note, blobs, includeBackground, pageIndices, unicodeFontBytes, onProgress } = input;
   const outPdf = await PDFDocument.create();
@@ -372,6 +410,7 @@ export async function buildVectorPdfBytes(input: VectorPdfBuildInput): Promise<U
 
     const desc = note.pages[idx];
     let pdfPage: PDFPage;
+    let displaySpace: DisplaySpace | null = null;
 
     if (desc.source.kind === 'pdf') {
       const { blobKey, pdfPageNumber, rotation } = desc.source;
@@ -381,18 +420,21 @@ export async function buildVectorPdfBytes(input: VectorPdfBuildInput): Promise<U
         loadedSourcePdfs.set(blobKey, src);
       }
       let copied: PDFPage | null = null;
+      let space: DisplaySpace | null = null;
       if (src) {
         try {
           copied = copySourcePage(src, pdfPageNumber - 1, outPdf);
           if (rotation) {
-            copied.setRotation(degrees(rotation));
+            copied.setRotation(degrees(copied.getRotation().angle + rotation));
           }
+          space = getDisplaySpace(copied);
         } catch {
           copied = null;
         }
       }
-      if (copied) {
+      if (copied && space) {
         pdfPage = outPdf.addPage(copied);
+        displaySpace = space;
       } else {
         // Keep the user's annotations exportable, and say on the page itself what is missing.
         pdfPage = outPdf.addPage([desc.widthPt, desc.heightPt]);
@@ -411,8 +453,11 @@ export async function buildVectorPdfBytes(input: VectorPdfBuildInput): Promise<U
       }
     }
 
-    const pageWidth = pdfPage.getWidth();
-    const pageHeight = pdfPage.getHeight();
+    const pageWidth = displaySpace?.width ?? pdfPage.getWidth();
+    const pageHeight = displaySpace?.height ?? pdfPage.getHeight();
+    if (displaySpace) {
+      pdfPage.pushOperators(pushGraphicsState(), concatTransformationMatrix(...displaySpace.matrix));
+    }
     const paperTheme: PaperTheme = desc.source.kind === 'template' ? desc.source.theme : 'light';
 
     // 1. Embedded images (with crop & WebP normalization)
@@ -599,6 +644,8 @@ export async function buildVectorPdfBytes(input: VectorPdfBuildInput): Promise<U
         }
       }
     }
+
+    if (displaySpace) pdfPage.pushOperators(popGraphicsState());
   }
 
   onProgress?.(96, 'Finalizing PDF stream…');

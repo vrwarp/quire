@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { PDFArray, PDFDocument, PDFName, PDFRawStream, decodePDFRawStream } from 'pdf-lib';
+import { PDFArray, PDFDocument, PDFName, PDFRawStream, decodePDFRawStream, degrees } from 'pdf-lib';
 import { buildVectorPdfBytes } from '../src/engine/pdfVectorBuilder';
 import { createNewNote, DEFAULT_SETTINGS } from '../src/engine/storage';
 import type { NoteDocument, StrokePoint, VectorStroke } from '../src/types';
@@ -98,5 +98,34 @@ describe('pdfVectorBuilder stability', () => {
     // Pages 0 and 12 are copies of the same source page; only the second one has ink.
     expect(await pageContent(out, 0)).not.toMatch(/ c\n/);
     expect(await pageContent(out, 12)).toMatch(/ c\n/);
+  });
+
+  it('places ink in the displayed area of rotated and cropped source pages', async () => {
+    const src = await PDFDocument.create();
+    const rotated = src.addPage([200, 300]);
+    rotated.drawText('r');
+    rotated.setRotation(degrees(90));
+    const cropped = src.addPage([400, 500]);
+    cropped.drawText('c');
+    cropped.setCropBox(50, 60, 200, 300);
+    // Displayed sizes: 300x200 (turned) and 200x300 (cropped).
+    const note = pdfNote([1, 2]);
+    note.strokesByPage = {
+      p0: [stroke([pt(10, 20)])],
+      p1: [stroke([pt(10, 20)])],
+    };
+    const out = await build(note, { src: await src.save() });
+    // 10 right / 20 down from the displayed top-left corner, in the page's own user space.
+    const at = async (page: number) => {
+      const content = await pageContent(out, page);
+      const cms = [...content.matchAll(/^([-\d. ]+) cm$/gm)].map((m) => m[1].split(' ').map(Number));
+      const [a, b, c, d, e, f] = cms[0];
+      const h = page === 0 ? 200 : 300;
+      expect(content).toContain(`9.1 ${h - 20} m`); // left edge of the r=0.9 dot
+      return [a * 10 + c * (h - 20) + e, b * 10 + d * (h - 20) + f];
+    };
+    // Turned clockwise: the displayed top-left is the page's bottom-left.
+    expect(await at(0)).toEqual([20, 10]);
+    expect(await at(1)).toEqual([60, 340]);
   });
 });
