@@ -481,6 +481,10 @@ export function NoteEditor({
 
   const sendToWetWorker = useCallback(
     (msg: InkWorkerMessage) => {
+      // A stroke being drawn owns the wet surface. An unrelated blanket clear (the replay effect
+      // sends one on every zoom or page change) would drop its points in the worker, which then
+      // ignores the rest of the stroke; whoever ends a stroke resets activeStrokeRef first.
+      if (msg.type === 'clear' && msg.seq === undefined && activeStrokeRef.current) return;
       postToWetSurface(msg);
       if (msg.type === 'lasso-overlay') {
         lassoOverlayRef.current = msg.liftedStrokes.length > 0 ? msg : null;
@@ -516,6 +520,21 @@ export function NoteEditor({
     syncActiveStrokeGeometry();
     refreshLassoOverlay();
   }, [zoom, syncActiveStrokeGeometry, refreshLassoOverlay]);
+
+  // Leaving the note with the pencil still down (Back tapped with the other hand) must not lose the
+  // stroke. Layout cleanup: the page slots are still mounted, passive cleanups run after they go.
+  useLayoutEffect(
+    () => () => {
+      const active = activeStrokeRef.current;
+      active?.pageEl.dispatchEvent(
+        new PointerEvent('pointercancel', {
+          pointerId: active.pointerId,
+          pointerType: active.pointerType,
+        })
+      );
+    },
+    []
+  );
 
   // 1. Mount ProMotion 120 Hz Governor + O(1) Dirty-Rect 2D OffscreenCanvas Worker + 120 Hz Scroll Bus
   useEffect(() => {
@@ -1105,8 +1124,8 @@ export function NoteEditor({
         const nextZoom = isNearFit ? clampZoom(fitZoom * 2) : fitZoom;
         setFitWidthMode(!isNearFit);
         // Keep the tapped spot under the finger as far as the new layout allows
-        pendingScrollRestoreRef.current =
-          nextZoom === curZoom ? null : { anchor, settle: false };
+        // (at the zoom limit nothing changes: an unused anchor would misplace the next zoom)
+        if (nextZoom !== curZoom) pendingScrollRestoreRef.current = { anchor, settle: false };
         setZoom(nextZoom);
         inputTraceRecorder.recordDecision(
           ArbitrationDecision.DOUBLE_TAP_ZOOM,

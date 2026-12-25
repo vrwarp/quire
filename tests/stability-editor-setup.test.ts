@@ -396,4 +396,27 @@ describe('pinch lifecycle', () => {
     pointer('pointerup', 140, 130, 'mouse');
     expect(firstPageStrokes()).toHaveLength(1);
   });
+
+  it('saves the stroke in progress when the note is closed under the pencil', () => {
+    draw();
+    pointer('pointerdown', 100, 100);
+    pointer('pointermove', 140, 130);
+    act(() => render(null, host));
+    expect(saves).toHaveLength(1);
+    expect(firstPageStrokes()).toHaveLength(1);
+  });
+
+  it('does not wipe the live stroke when the zoom is refitted mid-stroke', () => {
+    draw();
+    const posted = FakeInkWorker.all.find((w) => w.posted.some((m) => m.type === 'init'))!.posted;
+    pointer('pointerdown', 100, 100);
+    const start = posted.findIndex((m) => m.type === 'wet-start');
+    Object.defineProperty(scroller(), 'clientWidth', { configurable: true, get: () => 1272 });
+    const widthBefore = pageEl().style.width;
+    act(() => resizeCallbacks.forEach((cb) => cb()));
+    expect(pageEl().style.width).not.toBe(widthBefore);
+    expect(posted.slice(start).filter((m) => m.type === 'clear')).toHaveLength(0);
+    pointer('pointerup', 100, 100);
+    expect(firstPageStrokes()).toHaveLength(1);
+  });
 });
