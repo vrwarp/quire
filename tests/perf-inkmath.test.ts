@@ -9,6 +9,7 @@ import {
   pointToSegmentDistSq,
   strokeHalfWidth,
   strokeInLasso,
+  StylusKinematicPredictor,
 } from '../src/engine/inkMath';
 import type { StrokePoint, VectorStroke } from '../src/types';
 
@@ -396,5 +397,27 @@ describe('inkMath performance rewrites stay equivalent', () => {
     }
     expect(cut).toBeGreaterThan(500);
     expect(grazed).toBeGreaterThan(50);
+  });
+
+  it('predicts from the last sample only, and starts over after reset', () => {
+    const rnd = makeRandom(53);
+    const pts = randomStroke(rnd, 40, 5, false);
+    const reused = new StylusKinematicPredictor();
+    pts.forEach((p, i) => reused.pushSample(p, i * 4));
+    reused.reset();
+    expect(reused.predict(pts[0], [], 16)).toEqual([]);
+
+    const fresh = new StylusKinematicPredictor();
+    pts.forEach((p, i) => {
+      reused.pushSample(p, 1000 + i * 4);
+      fresh.pushSample(p, 1000 + i * 4);
+      expect(reused.predict(p, [], 16)).toEqual(fresh.predict(p, [], 16));
+    });
+
+    // Constant velocity has no curvature or acceleration, so the lead is exactly v * horizon
+    const line = new StylusKinematicPredictor();
+    for (let i = 0; i < 10; i++) line.pushSample({ ...pts[0], x: i * 2, y: 0 }, i * 4);
+    const out = line.predict({ ...pts[0], x: 18, y: 0 }, [], 12);
+    expect(out.map((p) => p.x)).toEqual([20, 22, 24].map((x) => expect.closeTo(x, 9)));
   });
 });
