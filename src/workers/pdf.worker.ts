@@ -205,6 +205,7 @@ async function handleRequest(
     const { docPtr, dataPtr } = openMemDoc(mod, bytes, password);
     try {
       const pageCount = mod.FPDF_GetPageCount(docPtr);
+      if (pageCount <= 0) throw new Error('This PDF has no pages.');
       const dims: Array<{ widthPt: number; heightPt: number }> = [];
       const wPtr = mod.pdfium.wasmExports.malloc(8);
       const hPtr = mod.pdfium.wasmExports.malloc(8);
