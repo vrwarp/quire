@@ -49,6 +49,7 @@ function mount(settings: Partial<AppSettings> = {}, strokes: VectorStroke[] = []
 const slot = (index = 0) => host.querySelectorAll<HTMLElement>('.page-slot')[index];
 const strokesOf = (pageId: string) => current.strokesByPage[pageId] ?? [];
 
+const resizeCallbacks: ResizeObserverCallback[] = [];
 let clock = 1000;
 function fire(target: EventTarget, type: string, x: number, y: number, init: PointerEventInit = {}) {
   const ev = new PointerEvent(type, {
@@ -76,9 +77,13 @@ function click(selector: string) {
 }
 
 beforeEach(() => {
+  resizeCallbacks.length = 0;
   vi.stubGlobal(
     'ResizeObserver',
     class {
+      constructor(cb: ResizeObserverCallback) {
+        resizeCallbacks.push(cb);
+      }
       observe() {}
       unobserve() {}
       disconnect() {}
@@ -166,6 +171,24 @@ describe('ink stroke lifecycle', () => {
     fire(slot(), 'pointermove', 40, 40);
     act(() => render(null, host));
     expect(strokesOf(pageId)).toHaveLength(1);
+  });
+});
+
+describe('layout changes under a live stroke', () => {
+  it('re-measures the page when a resize refits the zoom mid-stroke', () => {
+    const pageId = mount();
+    const rect = (left: number) => () => ({ left, top: 0, width: 0, height: 0 }) as DOMRect;
+    slot().getBoundingClientRect = rect(100);
+    fire(slot(), 'pointerdown', 150, 50); // zoom 0.5 -> x = 100pt
+    fire(slot(), 'pointermove', 160, 50);
+    const scroller = host.querySelector('#stage-scroller')!;
+    Object.defineProperty(scroller, 'clientWidth', { value: 612 + 72 });
+    slot().getBoundingClientRect = rect(40);
+    act(() => resizeCallbacks.forEach((cb) => cb([], null as never)));
+    fire(slot(), 'pointermove', 160, 50); // zoom 1 -> still x = 120pt
+    fire(slot(), 'pointerup', 160, 50);
+    const xs = strokesOf(pageId)[0].points.map((p) => Math.round(p.x));
+    expect(xs).toEqual([100, 120, 120]);
   });
 });
 
