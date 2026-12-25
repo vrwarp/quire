@@ -185,12 +185,18 @@ export function PageManagerModal({
   useEffect(() => {
     let active = true;
     void (async () => {
+      const pages = note.pages.slice(0, 60);
+      for (const p of pages) {
+        if (!getCachedThumbUrl(p.pageId)) await loadThumbUrl(p.pageId);
+        if (!active) return;
+      }
+      // Read the URLs only now: regenerating a thumbnail during the loads revokes its old URL.
       const next: Record<string, string> = {};
-      for (const p of note.pages.slice(0, 60)) {
-        const url = getCachedThumbUrl(p.pageId) ?? (await loadThumbUrl(p.pageId));
+      for (const p of pages) {
+        const url = getCachedThumbUrl(p.pageId);
         if (url) next[p.pageId] = url;
       }
-      if (active) setThumbUrls(next);
+      setThumbUrls(next);
     })();
     return () => {
       active = false;
@@ -312,6 +318,13 @@ export function PageManagerModal({
                     <img
                       src={thumbUrl}
                       alt={`Page ${idx + 1} preview`}
+                      onError={() =>
+                        setThumbUrls((prev) => {
+                          const next = { ...prev };
+                          delete next[p.pageId];
+                          return next;
+                        })
+                      }
                       style={{
                         position: 'absolute',
                         inset: 0,

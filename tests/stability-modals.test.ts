@@ -222,4 +222,33 @@ describe('PageManagerModal', () => {
     expect(onInsertPageAfter.mock.calls[0][0]).toBe(2);
     expect(onChangePageTemplate.mock.calls[0][0]).toBe(2);
   });
+
+  it('shows live thumbnail URLs when one is regenerated during loading', async () => {
+    const cache = new Map([['pg_0', 'blob:old']]);
+    const slow = deferred<string | null>();
+    thumbs.getCachedThumbUrl.mockImplementation((id) => cache.get(id) ?? null);
+    thumbs.loadThumbUrl.mockImplementation(() => slow.promise);
+    mount(pageManager({ note: makeNote(2) }));
+    await vi.waitFor(() => expect(thumbs.loadThumbUrl).toHaveBeenCalledTimes(1));
+    cache.set('pg_0', 'blob:new'); // generateAndCacheThumbnail revoked blob:old
+    slow.resolve(null);
+    await vi.waitFor(() => expect(root.querySelector('img')).not.toBeNull());
+    expect(root.querySelector('img')!.getAttribute('src')).toBe('blob:new');
+
+    root.querySelector('img')!.dispatchEvent(new Event('error'));
+    await settle();
+    expect(root.querySelector('img')).toBeNull();
+  });
+
+  it('stops reading thumbnails from storage once closed', async () => {
+    const slow = deferred<string | null>();
+    thumbs.loadThumbUrl.mockImplementation(() => slow.promise);
+    mount(pageManager({ note: makeNote(30) }));
+    await vi.waitFor(() => expect(thumbs.loadThumbUrl).toHaveBeenCalledTimes(1));
+    mount(null);
+    await new Promise((r) => setTimeout(r, 60)); // passive effect cleanups run after paint
+    slow.resolve(null);
+    await settle();
+    expect(thumbs.loadThumbUrl).toHaveBeenCalledTimes(1);
+  });
 });
