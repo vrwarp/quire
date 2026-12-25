@@ -22,7 +22,6 @@ class FakeWorker {
   static all: FakeWorker[] = [];
   static calls: Array<{ worker: number; method: string; params: Record<string, unknown> }> = [];
   static tileSize = 100;
-  static held: Array<() => void> | null = null;
   onmessage: ((ev: { data: unknown }) => void) | null = null;
   onerror: ((ev: { message: string }) => void) | null = null;
   open = new Set<string>();
@@ -30,9 +29,9 @@ class FakeWorker {
 
   postMessage({ id, method, params = {} }: PdfWorkerRequest): void {
     FakeWorker.calls.push({ worker: this.index, method, params });
-    const reply = () => this.onmessage?.({ data: { id, ok: true, result: this.run(method, params) } });
-    if (FakeWorker.held) FakeWorker.held.push(reply);
-    else setTimeout(reply, 0);
+    setTimeout(() => {
+      this.onmessage?.({ data: { id, ok: true, result: this.run(method, params) } });
+    }, 0);
   }
 
   terminate(): void {}
@@ -70,7 +69,6 @@ beforeEach(() => {
   FakeWorker.all = [];
   FakeWorker.calls = [];
   FakeWorker.tileSize = 100;
-  FakeWorker.held = null;
   loadBlob.mockReset();
   loadBlob.mockImplementation(async () => new Uint8Array(1024));
   vi.stubGlobal('Worker', FakeWorker);
@@ -125,6 +123,13 @@ describe('pdfEngine scheduling', () => {
     await Promise.all(Array.from({ length: 5 }, (_, i) => engine.renderPageTile('big', i + 1, 1)));
     expect(FakeWorker.all.length).toBe(1);
     expect(sentBytes()).toEqual([0]);
+  });
+
+  it('does not open a second copy just to read links', async () => {
+    const engine = await freshEngine();
+    await Promise.all(Array.from({ length: 5 }, (_, i) => engine.getPageLinks('a', i + 1)));
+    expect(FakeWorker.all.length).toBe(1);
+    expect(loadBlob).toHaveBeenCalledTimes(1);
   });
 
   it('resolves null for a missing blob and keeps serving other requests', async () => {

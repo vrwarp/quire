@@ -139,13 +139,14 @@ class PdfEngine {
     return this.pool.length < this.poolSize ? this.spawnSlot() : null;
   }
 
-  private slotForBlob(blobKey: string): WorkerSlot | null {
+  private slotForJob({ blobKey, method }: DocJob): WorkerSlot | null {
     const known = this.pool.filter((s) => s.knownBlobs.has(blobKey));
     const ready = known.find((s) => !s.busy);
     if (ready) return ready;
-    // Open a second copy only when that is known to be cheap; until then wait for the first
+    // Open a second copy only for a tile, and only when known to be cheap; else wait for the first
     const size = this.blobSizes.get(blobKey) ?? Infinity;
-    if (known.length > 0 && size > MAX_REPLICATED_PDF_BYTES) return null;
+    const mayReplicate = method === 'renderTile' && size <= MAX_REPLICATED_PDF_BYTES;
+    if (known.length > 0 && !mayReplicate) return null;
     return this.idleSlot();
   }
 
@@ -187,7 +188,7 @@ class PdfEngine {
       }
       let slot: WorkerSlot | null;
       try {
-        slot = this.slotForBlob(job.blobKey);
+        slot = this.slotForJob(job);
       } catch (err) {
         this.queue.splice(i, 1);
         job.reject(err instanceof Error ? err : new Error(String(err)));
