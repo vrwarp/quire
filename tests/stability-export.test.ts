@@ -203,6 +203,18 @@ describe('.quire import never destroys local ink', () => {
     expect((await quireStorage.loadNote(note.id))!.deletedAt).toBeNull();
     expect(await strokeIds(note.id)).toEqual(['ink']);
   });
+
+  it('restores a copy when the local version of the note is unreadable', async () => {
+    const damaged = createNewNote(DEFAULT_SETTINGS, null, 'Damaged');
+    const other = createNewNote(DEFAULT_SETTINGS, null, 'Other');
+    const pid = damaged.pages[0].pageId;
+    damaged.strokesByPage[pid] = [stroke('ink', pid)];
+    await quireStorage.saveNote(damaged);
+    fake.unreadableNotes.add(damaged.id);
+    const res = await importQuireArchive(archive({ kind: 'quire-library-backup', notes: [damaged, other] }));
+    expect(res.importedNotes.map((n) => n.title)).toEqual(['Damaged — Restored Copy', 'Other']);
+    expect(await strokeIds(res.importedNotes[0].id)).toEqual(['ink']);
+  });
 });
 
 describe('.quire import of damaged archives', () => {

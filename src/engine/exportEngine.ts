@@ -686,7 +686,21 @@ export async function importQuireArchive(
       (pageId) => (pageOwner.get(pageId) ?? archived.id) !== archived.id
     );
     for (const p of incoming.pages) pageOwner.set(p.pageId, incoming.id);
-    const existing = await quireStorage.loadNote(incoming.id);
+    let existing: NoteDocument | null;
+    try {
+      existing = await quireStorage.loadNote(incoming.id);
+    } catch (err) {
+      // The local note is damaged, probably why this backup is being restored: bring the archived
+      // version in next to it instead of failing the import or overwriting what is still there
+      logDiagnostic('error', 'import', `Local note ${incoming.id} is unreadable; restoring a copy`, err);
+      const copy = withFreshPageIds(
+        { ...incoming, id: createId('note'), title: `${incoming.title} — Restored Copy` },
+        () => true
+      );
+      await quireStorage.saveNote(copy);
+      importedNotes.push(copy);
+      continue;
+    }
     if (!existing) {
       await quireStorage.saveNote(incoming);
       importedNotes.push(incoming);
