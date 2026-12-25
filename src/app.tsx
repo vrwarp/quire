@@ -618,7 +618,18 @@ export function App() {
         audioSessions: [],
         hlc: { ts: now, counter: 0, deviceId: 'local' },
       };
-      persistNote(pdfNote, undefined, true);
+      try {
+        if (result.pages.length === 0) throw new Error('The PDF has no readable pages.');
+        if (password && !result.wasEncryptedUnlocked) {
+          throw new Error('An unlocked local copy could not be created.');
+        }
+        await quireStorage.saveNote(pdfNote);
+      } catch (err) {
+        // No note references the stored PDF: free it instead of leaving an orphan behind
+        await quireStorage.deleteBlob(result.blobKey).catch(() => {});
+        throw err;
+      }
+      setNoteSummaries((prev) => [noteToSummary(pdfNote), ...prev.filter((n) => n.id !== pdfNote.id)]);
       setActiveNoteId(pdfNote.id);
       setActiveNote(pdfNote);
       setSidebarCollapsed(true);
@@ -630,7 +641,7 @@ export function App() {
       );
       void refreshStorageHealth();
     },
-    [filter, persistNote, showToast, refreshStorageHealth]
+    [filter, showToast, refreshStorageHealth]
   );
 
   // Imports store blobs before the note that references them. Permanent deletion runs a blob GC

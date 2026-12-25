@@ -288,4 +288,24 @@ describe('App library stability', () => {
     expect(root.querySelector('#input-pdf-password')).toBeNull();
     expect(root.querySelector('.toast-banner')!.textContent).toContain('QuotaExceededError');
   });
+
+  it('reports a PDF whose note cannot be saved and frees its stored bytes', async () => {
+    await mount();
+    pdf.importPdfBytes.mockImplementation(async () => importedPdf('b2'));
+    storage.saveNote.mockRejectedValueOnce(new Error('disk full'));
+    pick(fileOf('deck.pdf'));
+    await settle(40);
+    expect(root.querySelector('.toast-banner')!.textContent).toContain('disk full');
+    expect(storage.deleteBlob).toHaveBeenCalledWith('b2');
+    expect(root.querySelector('#editor-stub')).toBeNull();
+  });
+
+  it('refuses a PDF without pages instead of creating an unusable note', async () => {
+    await mount();
+    pdf.importPdfBytes.mockImplementation(async () => ({ ...importedPdf('b3'), pages: [], pageCount: 0 }));
+    pick(fileOf('empty.pdf'));
+    await settle(40);
+    expect(db.size).toBe(0);
+    expect(storage.deleteBlob).toHaveBeenCalledWith('b3');
+  });
 });
