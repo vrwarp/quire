@@ -255,7 +255,7 @@ class QuireStorage {
   private privateModeWarning = false;
   private migratedFromV1 = false;
   private persistGranted = false;
-  private persistRequested = false;
+  private persistRequest: Promise<boolean> | null = null;
 
   // Fallback IndexedDB handle (used in Private Browsing or Vitest/jsdom, and for v1 migration reads)
   private legacyDbPromise: Promise<IDBDatabase> | null = null;
@@ -324,7 +324,8 @@ class QuireStorage {
   }
 
   private async doInit(): Promise<void> {
-    await this.ensurePersistentStorage();
+    // Not awaited: some browsers show a permission prompt, which must not hold up opening the library
+    void this.ensurePersistentStorage();
 
     const canUseWorkerOpfs =
       typeof Worker !== 'undefined' &&
@@ -486,17 +487,17 @@ class QuireStorage {
   }
 
   async ensurePersistentStorage(): Promise<boolean> {
-    if (this.persistRequested) return this.persistGranted;
-    this.persistRequested = true;
-    try {
-      if (navigator.storage?.persist) {
-        this.persistGranted = await navigator.storage.persist();
-        return this.persistGranted;
+    this.persistRequest ??= (async () => {
+      try {
+        if (navigator.storage?.persist) {
+          this.persistGranted = await navigator.storage.persist();
+        }
+      } catch {
+        // Ignore in non-supporting browsers
       }
-    } catch {
-      // Ignore in non-supporting browsers
-    }
-    return false;
+      return this.persistGranted;
+    })();
+    return this.persistRequest;
   }
 
   async getStorageHealth(): Promise<StorageHealth> {

@@ -140,6 +140,16 @@ describe('storage worker RPC payloads', () => {
     ).toEqual(['a', 'b', 'c']);
   });
 
+  it('opens storage without waiting for the persistence permission', async () => {
+    Object.defineProperty(navigator, 'storage', {
+      configurable: true,
+      value: { getDirectory: async () => ({}), persist: () => new Promise(() => {}) },
+    });
+    const mod = await freshStorage();
+    await mod.quireStorage.init();
+    expect(callsTo('init')).toHaveLength(1);
+  });
+
   it('never posts ink with a metadata write', async () => {
     const mod = await freshStorage();
     const note = await threePageNote(mod);
