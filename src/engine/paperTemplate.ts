@@ -163,20 +163,40 @@ export function getPaperTemplateGeometry(
   };
 }
 
-/**
- * Builds SVG path strings for crisp area-antialiased vector rendering (single `<path>` per layer).
- */
-export function buildPaperTemplateSvgPaths(
-  template: PaperTemplate,
-  widthPt = 612,
-  heightPt = 792
-): {
+interface PaperTemplateSvgPaths {
   rulesPath: string;
   marginPath: string;
   ruleStrokeWidthPt: number;
   marginStrokeWidthPt: number;
   dotted?: DottedTemplateGeometry;
-} {
+}
+
+const svgPathsCache = new Map<string, PaperTemplateSvgPaths>();
+
+/**
+ * Returns SVG path strings for crisp area-antialiased vector rendering (single `<path>` per layer).
+ * The result is shared by every page of the same template and size: treat it as read-only.
+ */
+export function buildPaperTemplateSvgPaths(
+  template: PaperTemplate,
+  widthPt = 612,
+  heightPt = 792
+): PaperTemplateSvgPaths {
+  const key = `${template}:${widthPt}:${heightPt}`;
+  let paths = svgPathsCache.get(key);
+  if (!paths) {
+    if (svgPathsCache.size >= 32) svgPathsCache.clear();
+    paths = computePaperTemplateSvgPaths(template, widthPt, heightPt);
+    svgPathsCache.set(key, paths);
+  }
+  return paths;
+}
+
+function computePaperTemplateSvgPaths(
+  template: PaperTemplate,
+  widthPt: number,
+  heightPt: number
+): PaperTemplateSvgPaths {
   const geom = getPaperTemplateGeometry(template, widthPt, heightPt);
   if (geom.kind === 'lined') {
     const rulesPath = geom.ruleYsPt.map((y) => `M0 ${y}H${widthPt}`).join('');
