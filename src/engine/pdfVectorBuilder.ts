@@ -86,8 +86,10 @@ function finiteOr(value: number, fallback: number): number {
  * cost the user the whole export. Drops only the unusable points of such a stroke.
  */
 function sanitizeStroke(stroke: VectorStroke): VectorStroke {
-  const isValid = (p: { x: number; y: number }) => Number.isFinite(p.x) && Number.isFinite(p.y);
+  const isValid = (p: { x: number; y: number }) =>
+    Number.isFinite(p?.x) && Number.isFinite(p?.y);
   if (
+    Array.isArray(stroke.points) &&
     typeof stroke.color === 'string' &&
     Number.isFinite(stroke.width) &&
     stroke.points.every(isValid)
@@ -98,7 +100,7 @@ function sanitizeStroke(stroke: VectorStroke): VectorStroke {
     ...stroke,
     color: typeof stroke.color === 'string' ? stroke.color : '#18181b',
     width: finiteOr(stroke.width, 2),
-    points: stroke.points.filter(isValid),
+    points: Array.isArray(stroke.points) ? stroke.points.filter(isValid) : [],
   };
 }
 
@@ -443,6 +445,8 @@ function getDisplaySpace(page: PDFPage): DisplaySpace {
   if (!(w > 0 && h > 0)) {
     ({ x: x0, y: y0, width: w, height: h } = media);
   }
+  // A zero-area page makes the highlighter group divide by zero; the caller substitutes a page.
+  if (!(w > 0 && h > 0)) throw new Error('Source page has no area');
   const turns = (((Math.round(page.getRotation().angle / 90) % 4) + 4) % 4) as 0 | 1 | 2 | 3;
   if (turns === 1) return { width: h, height: w, matrix: [0, 1, -1, 0, x0 + w, y0] };
   if (turns === 2) return { width: w, height: h, matrix: [-1, 0, 0, -1, x0 + w, y0 + h] };

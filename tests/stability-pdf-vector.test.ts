@@ -388,3 +388,33 @@ describe('paperTemplate stability', () => {
     expect((await build(note)).byteLength).toBeGreaterThan(500);
   });
 });
+
+describe('pdfVectorBuilder damaged input', () => {
+  it('exports ink over a source page with a zero-area MediaBox', async () => {
+    const src = await PDFDocument.create();
+    const page = src.addPage([200, 300]);
+    page.drawText('one');
+    page.setMediaBox(0, 0, 0, 0);
+    const note = pdfNote([1]);
+    note.strokesByPage = { p0: [stroke([pt(1, 1), pt(50, 50)], { tool: 'highlighter' })] };
+
+    const out = await build(note, { src: await src.save() });
+
+    const [exported] = (await PDFDocument.load(out)).getPages();
+    expect(exported.getWidth()).toBe(200);
+  });
+
+  it('exports the note when a stroke has no points array or holds a null point', async () => {
+    const note = createNewNote(DEFAULT_SETTINGS, null, 'T');
+    note.strokesByPage = {
+      [note.pages[0].pageId]: [
+        stroke(undefined as unknown as StrokePoint[]),
+        stroke([null as unknown as StrokePoint, pt(1, 1), pt(9, 9)]),
+      ],
+    };
+
+    const out = await build(note);
+
+    expect((await PDFDocument.load(out)).getPageCount()).toBe(note.pages.length);
+  });
+});
