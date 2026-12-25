@@ -429,3 +429,29 @@ describe('.quire import and attachments', () => {
     expect(fake.blobs.get('audio-bad')).toEqual(new Uint8Array([7]));
   });
 });
+
+describe('PNG export of a PDF page', () => {
+  afterEach(() => vi.restoreAllMocks());
+
+  const exportPdfPage = async (blobKey: string) => {
+    const { createNewNote, DEFAULT_SETTINGS } = await import('../src/engine/storage');
+    const { pdfEngine } = await import('../src/engine/pdfEngine');
+    const { exportPageToPng } = await import('../src/engine/exportEngine');
+    const ctx = new Proxy({}, { get: () => () => undefined, set: () => true });
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(ctx as never);
+    vi.spyOn(HTMLCanvasElement.prototype, 'toBlob').mockImplementation((cb) => cb(new Blob(['png'])));
+    vi.spyOn(pdfEngine, 'renderPageTile').mockResolvedValue(null);
+    const note = createNewNote(DEFAULT_SETTINGS, null, 'Slides');
+    note.pages[0].source = { kind: 'pdf', blobKey, pdfPageNumber: 1, rotation: 0, fileName: 's.pdf' };
+    return exportPageToPng(note, 0, true);
+  };
+
+  it('fails instead of exporting a blank background when the renderer fails', async () => {
+    fake.blobs.set('pdf_present', new Uint8Array([1]));
+    await expect(exportPdfPage('pdf_present')).rejects.toThrow('could not be drawn');
+  });
+
+  it('still exports the ink when the PDF itself is gone', async () => {
+    await expect(exportPdfPage('pdf_missing')).resolves.toBeInstanceOf(Blob);
+  });
+});

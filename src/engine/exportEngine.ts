@@ -259,7 +259,12 @@ export async function exportPageToPng(
       Math.floor(scale * 4) / 4,
       desc.source.rotation
     );
-    if (tile) ctx.drawImage(tile, 0, 0, w, h);
+    if (tile) {
+      ctx.drawImage(tile, 0, 0, w, h);
+    } else if (await quireStorage.loadBlob(desc.source.blobKey).catch(() => null)) {
+      // The PDF is there but its renderer failed: a blank page must not pass for a good export
+      throw new Error('The PDF page could not be drawn. Please try again.');
+    }
   } else if (includeBackground) {
     drawPaperTemplateCanvas(ctx, desc.source.template, paperTheme, desc.widthPt, desc.heightPt, scale, {
       fillBackground: true,
