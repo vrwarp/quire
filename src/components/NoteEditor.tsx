@@ -2718,11 +2718,11 @@ export function NoteEditor({
       clearLasso();
       return;
     }
+    const box = computeBBox(lifted.flatMap((s) => s.points), 0);
     const lift = () => {
       if (lassoDragRef.current.active) return;
       const pageEl = scroller.querySelector<HTMLDivElement>(`[data-page-id="${page.pageId}"]`);
       if (!pageEl) return;
-      const box = computeBBox(lifted.flatMap((s) => s.points), 0);
       lassoBBoxRef.current = box;
       lassoDragRef.current.anchorX = (box.minX + box.maxX) / 2;
       lassoDragRef.current.anchorY = (box.minY + box.maxY) / 2;
@@ -2875,6 +2875,9 @@ export function NoteEditor({
     recordingBusyRef.current = true;
     try {
       await onStopRecording();
+    } catch (err) {
+      // The recorder keeps its state, so Stop can be tapped again
+      onToast(`Could not finish the recording: ${(err as Error)?.message || 'storage error'}. Tap Stop again.`);
     } finally {
       recordingBusyRef.current = false;
       setDimCurtain(false);
@@ -3076,7 +3079,7 @@ export function NoteEditor({
       ...noteRef.current,
       updatedAt: Date.now(),
       imagesByPage: { ...noteRef.current.imagesByPage, [page.pageId]: [...prev, newImg] },
-    });
+    }, [page.pageId]);
     setSelectedImageId(newImg.id);
     onToast('Inserted image onto page');
   };
@@ -3475,7 +3478,7 @@ export function NoteEditor({
                         ...noteRef.current.textBoxesByPage,
                         [pid]: prev.map((b) => (b.id === box.id ? box : b)),
                       },
-                    });
+                    }, [pid]);
                   }}
                   onDeleteTextBox={(pid, id) => {
                     const prev = noteRef.current.textBoxesByPage[pid] ?? [];
@@ -3486,7 +3489,7 @@ export function NoteEditor({
                         ...noteRef.current.textBoxesByPage,
                         [pid]: prev.filter((b) => b.id !== id),
                       },
-                    });
+                    }, [pid]);
                     setSelectedTextBoxId(null);
                   }}
                   onSelectImage={setSelectedImageId}
@@ -3499,7 +3502,7 @@ export function NoteEditor({
                         ...noteRef.current.imagesByPage,
                         [pid]: prev.map((i) => (i.id === img.id ? img : i)),
                       },
-                    });
+                    }, [pid]);
                   }}
                   onDeleteImage={(pid, id) => {
                     const prev = noteRef.current.imagesByPage[pid] ?? [];
@@ -3510,7 +3513,7 @@ export function NoteEditor({
                         ...noteRef.current.imagesByPage,
                         [pid]: prev.filter((i) => i.id !== id),
                       },
-                    });
+                    }, [pid]);
                     setSelectedImageId(null);
                   }}
                   onJumpToPdfPage={(pdfPageNum) => {

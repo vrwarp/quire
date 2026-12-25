@@ -52,6 +52,7 @@ let host: HTMLDivElement;
 let note: NoteDocument;
 let toasts: string[];
 let updates: NoteDocument[];
+let dirty: Array<string[] | undefined>;
 let props: Record<string, unknown>;
 
 const draw = () => render(h(NoteEditor as never, { ...props, note } as never), host);
@@ -84,6 +85,7 @@ beforeEach(() => {
   FakeAudio.nextPlayError = null;
   toasts = [];
   updates = [];
+  dirty = [];
   note = createNewNote(DEFAULT_SETTINGS, null);
   note.audioSessions = [session('a', 'Rec A'), session('b', 'Rec B')];
   props = {
@@ -99,8 +101,9 @@ beforeEach(() => {
     onStopRecording: async () => {},
     onToggleSidebar: () => {},
     onBackToLibrary: () => {},
-    onUpdateNote: (next: NoteDocument) => {
+    onUpdateNote: (next: NoteDocument, dirtyPageIds?: string[]) => {
       updates.push(next);
+      dirty.push(dirtyPageIds);
       note = next;
       draw();
     },
@@ -204,6 +207,14 @@ describe('inserting an image', () => {
     await tick();
     expect(updates).toHaveLength(0);
     expect(toasts[0]).toContain('Quota exceeded');
+  });
+
+  it('names the page it changed, so a stroke saved right after cannot drop it', async () => {
+    await mount();
+    pick();
+    await tick();
+    expect(updates).toHaveLength(1);
+    expect(dirty[0]).toEqual([note.pages[0].pageId]);
   });
 
   it('does not save a stale note when the image lands after the note was closed', async () => {
@@ -390,5 +401,21 @@ describe('lasso selection', () => {
     draw();
     await tick(130);
     expect(host.querySelector('.lasso-actions')).toBeNull();
+  });
+});
+
+describe('a failing stop', () => {
+  it('is reported and can be retried', async () => {
+    const onStopRecording = vi.fn(async () => {
+      throw new Error('flush failed');
+    });
+    props = { ...props, onStopRecording, recordingState: 'recording', recordingNoteId: note.id };
+    await mount();
+    const stop = host.querySelector<HTMLButtonElement>('#btn-stop-recording')!;
+    stop.click();
+    await tick();
+    expect(toasts[0]).toContain('flush failed');
+    stop.click();
+    expect(onStopRecording).toHaveBeenCalledTimes(2);
   });
 });
