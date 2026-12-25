@@ -1739,6 +1739,7 @@ export function NoteEditor({
     // Eraser tool (Analytical Precision Partial or Whole-Stroke + live 120 Hz cursor ring)
     if (tool === 'eraser') {
       const radiusPt = getEraserRadiusPt();
+      eraserSweepRef.current = null;
       applyEraserAt(page.pageId, xPt, yPt);
       sendToWetWorker({
         type: 'eraser-cursor',
@@ -2250,6 +2251,40 @@ export function NoteEditor({
     commitInkStroke(active);
   };
 
+  // One eraser sweep is one undo step. A step per erased dab would let a single long sweep push
+  // everything, its own beginning included, out of the capped undo stack.
+  const eraserSweepRef = useRef<{ before: VectorStroke[]; command: UndoCommand } | null>(null);
+
+  const eraseStrokes = (
+    pageId: string,
+    updater: (prev: VectorStroke[]) => VectorStroke[],
+    label: string
+  ) => {
+    const before = noteRef.current.strokesByPage[pageId] ?? [];
+    const after = updater(before);
+    const sweep = eraserSweepRef.current;
+    const continues = sweep !== null && undoStackRef.current.at(-1) === sweep.command;
+    mutatePageStrokes(pageId, () => after, label);
+    if (!continues) {
+      const command = undoStackRef.current.at(-1);
+      eraserSweepRef.current = command ? { before, command } : null;
+      return;
+    }
+    const restore = (list: VectorStroke[]) => {
+      const redo = redoStackRef.current;
+      mutatePageStrokes(pageId, () => list, label);
+      undoStackRef.current.pop();
+      redoStackRef.current = redo;
+    };
+    const command: UndoCommand = {
+      description: label,
+      undo: () => restore(sweep.before),
+      redo: () => restore(after),
+    };
+    undoStackRef.current.splice(-2, 2, command);
+    eraserSweepRef.current = { before: sweep.before, command };
+  };
+
   const applyEraserAt = (pageId: string, xPt: number, yPt: number) => {
     const radius = getEraserRadiusPt();
     const strokes = noteRef.current.strokesByPage[pageId] ?? [];
@@ -2265,11 +2300,7 @@ export function NoteEditor({
         if (hitTestStroke(s, xPt, yPt, radius)) hitIds.add(s.id);
       }
       if (hitIds.size === 0) return;
-      mutatePageStrokes(
-        pageId,
-        (prev) => prev.filter((s) => !hitIds.has(s.id)),
-        'Erase stroke'
-      );
+      eraseStrokes(pageId, (prev) => prev.filter((s) => !hitIds.has(s.id)), 'Erase stroke');
     } else {
       const candidateIds = new Set(candidates.map((c) => c.id));
       let changed = false;
@@ -2288,7 +2319,7 @@ export function NoteEditor({
         }
       }
       if (changed) {
-        mutatePageStrokes(pageId, () => next, 'Partial vector erase');
+        eraseStrokes(pageId, () => next, 'Partial vector erase');
       }
     }
   };

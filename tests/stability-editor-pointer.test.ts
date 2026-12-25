@@ -208,6 +208,30 @@ describe('gestures ending outside the page they started on', () => {
   });
 });
 
+describe('eraser sweep', () => {
+  it('is undone and redone as one step, however many dabs it took', () => {
+    const pageId = mount();
+    fire(slot(), 'pointerdown', 10, 50);
+    for (let x = 20; x <= 300; x += 10) fire(slot(), 'pointermove', x, 50);
+    fire(slot(), 'pointerup', 300, 50);
+    const ids = () => strokesOf(pageId).map((s) => s.id);
+    const original = ids();
+    click('[aria-label="Eraser Tool"]');
+    fire(slot(), 'pointerdown', 50, 50);
+    for (let x = 60; x <= 250; x += 10) fire(slot(), 'pointermove', x, 50);
+    fire(slot(), 'pointerup', 250, 50);
+    const erased = ids();
+    expect(erased).not.toEqual(original);
+    click('#btn-undo');
+    expect(ids()).toEqual(original);
+    click('#btn-redo');
+    expect(ids()).toEqual(erased);
+    click('#btn-undo');
+    click('#btn-undo');
+    expect(ids()).toEqual([]);
+  });
+});
+
 describe('mouse gestures', () => {
   const mouse = { pointerType: 'mouse' };
 
