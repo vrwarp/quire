@@ -219,4 +219,22 @@ describe('App lifecycle', () => {
     expect(created).not.toBe(slow.id);
     expect(editorProps().note.id).toBe(created);
   });
+
+  it('finishes a pending save before pausing storage for another window', async () => {
+    const note = makeNote('Lecture');
+    notes.set(note.id, note);
+    await mount(note.id);
+    const order: string[] = [];
+    vi.spyOn(quireStorage, 'saveNote').mockImplementation(async () => {
+      await settle(30);
+      order.push('saved');
+    });
+    vi.spyOn(quireStorage, 'pauseForLockHandoff').mockImplementation(async () => void order.push('paused'));
+    editorProps().onUpdateNote({ ...editorProps().note, title: 'Last stroke' }, [note.pages[0].pageId]);
+    const other = new BroadcastChannel('quire-window-lock-v1');
+    other.postMessage({ type: 'claim-lock', tabId: 'other-window', ts: Date.now() });
+    await settle(120);
+    other.close();
+    expect(order).toEqual(['saved', 'paused']);
+  });
 });
