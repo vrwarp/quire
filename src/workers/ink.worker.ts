@@ -140,10 +140,11 @@ function resizeBackingStore(w: number, h: number, nextDpr: number) {
   if (!canvas) return;
   const pxW = Math.max(1, Math.round(cssWidth * dpr));
   const pxH = Math.max(1, Math.round(cssHeight * dpr));
-  if (canvas.width !== pxW || canvas.height !== pxH) {
-    canvas.width = pxW;
-    canvas.height = pxH;
-  }
+  // A resize that rounds to the same backing store wipes nothing, so what is on screen is still
+  // dirty: forgetting it here would leave that ink behind as a ghost no later clear can remove.
+  if (canvas.width === pxW && canvas.height === pxH) return;
+  canvas.width = pxW;
+  canvas.height = pxH;
   lastDirtyRect = null;
   fullSurfaceDirty = false;
 }

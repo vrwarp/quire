@@ -1,0 +1,142 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { InkWorkerMessage } from '../src/workers/ink.worker';
+import type { StrokePoint, VectorStroke } from '../src/types';
+
+type InkScope = {
+  onmessage: ((ev: { data: InkWorkerMessage }) => void) | null;
+  postMessage: (msg: unknown) => void;
+};
+
+/** Minimal surface model: remembers what was painted since the last wipe that covered it. */
+class FakeCanvas {
+  ops: string[] = [];
+  onFill: (() => void) | null = null;
+  private w = 300;
+  private h = 150;
+  private readonly ctx: unknown;
+
+  constructor() {
+    const record = (name: string) => {
+      this.ops.push(name);
+      this.onFill?.();
+    };
+    this.ctx = new Proxy({} as Record<string, unknown>, {
+      get: (target, key: string) => {
+        if (key in target) return target[key];
+        if (key === 'clearRect') return () => this.ops.push('clear');
+        if (key === 'fill') return () => record(`paint:${String(target.fillStyle)}`);
+        if (key === 'stroke') return () => record(`paint:${String(target.strokeStyle)}`);
+        return () => undefined;
+      },
+    });
+  }
+  get width() {
+    return this.w;
+  }
+  set width(v: number) {
+    this.w = v;
+    this.ops.push('clear');
+  }
+  get height() {
+    return this.h;
+  }
+  set height(v: number) {
+    this.h = v;
+    this.ops.push('clear');
+  }
+  getContext() {
+    return this.ctx;
+  }
+  /** Colours visible now, i.e. painted after the most recent wipe. */
+  visible(): string[] {
+    const painted = this.ops.slice(this.ops.lastIndexOf('clear') + 1);
+    return [...new Set(painted.map((op) => op.slice('paint:'.length)))];
+  }
+}
+
+const INK = '#123456';
+const LIFTED = '#654321';
+const camera = { offsetX: 0, offsetY: 0, zoom: 1 };
+const pt = (x: number, y: number): StrokePoint => ({
+  x,
+  y,
+  pressure: 0.5,
+  altitude: 1,
+  azimuth: 0,
+  dtMs: 0,
+});
+const wetStart = (seq: number): InkWorkerMessage => ({
+  type: 'wet-start',
+  seq,
+  tool: 'pen',
+  color: INK,
+  width: 3,
+  paperTheme: 'cream',
+  point: pt(20, 20),
+  ...camera,
+});
+const wetAppend = (seq: number, x: number): InkWorkerMessage => ({
+  type: 'wet-append',
+  seq,
+  newPoints: [pt(x, 20)],
+  predicted: [],
+  ...camera,
+});
+const liftedStroke = {
+  id: 's1',
+  pageId: 'p1',
+  tool: 'pen',
+  color: LIFTED,
+  width: 3,
+  points: [pt(10, 10), pt(40, 40)],
+  bbox: { minX: 10, minY: 10, maxX: 40, maxY: 40 },
+} as VectorStroke;
+const lassoOverlay = (): InkWorkerMessage => ({
+  type: 'lasso-overlay',
+  paperTheme: 'cream',
+  polygon: [],
+  bbox: liftedStroke.bbox,
+  liftedStrokes: [liftedStroke],
+  dx: 0,
+  dy: 0,
+  scale: 1,
+  anchorX: 25,
+  anchorY: 25,
+  ...camera,
+});
+
+describe('ink worker stability', () => {
+  const scope = self as unknown as InkScope;
+  const realPost = scope.postMessage;
+  let canvas: FakeCanvas;
+  const send = (msg: InkWorkerMessage) => scope.onmessage?.({ data: msg });
+
+  beforeEach(async () => {
+    vi.resetModules();
+    scope.postMessage = () => undefined;
+    await import('../src/workers/ink.worker');
+    canvas = new FakeCanvas();
+    send({
+      type: 'init',
+      canvas: canvas as unknown as OffscreenCanvas,
+      width: 200,
+      height: 100,
+      dpr: 2,
+    });
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    scope.onmessage = null;
+    scope.postMessage = realPost;
+  });
+
+  it('still clears wet ink after a sub-pixel resize that keeps the same backing store', () => {
+    send(wetStart(1));
+    expect(canvas.visible()).toContain(INK);
+    send({ type: 'resize', width: 200.1, height: 100, dpr: 2 });
+    send({ type: 'clear', seq: 1 });
+    expect(canvas.visible()).toEqual([]);
+  });
+});
