@@ -199,6 +199,9 @@ export function App() {
     saveBaselinesRef.current.delete(noteId);
   }, []);
 
+  // Pages known to have no stored thumbnail (generated ones land in the memory cache first).
+  const missingThumbsRef = useRef<Set<string>>(new Set());
+
   // While a note is open, strokes only move its updatedAt/hlc in the hidden library list. Hold
   // those back until the note closes instead of re-filtering and re-sorting the library per stroke.
   const deferredClocksRef = useRef<Map<string, Pick<NoteSummary, 'updatedAt' | 'hlc'>>>(new Map());
@@ -283,6 +286,7 @@ export function App() {
         if (!mounted) return;
         setSettings(loadedSettings);
         deferredClocksRef.current.clear();
+        missingThumbsRef.current.clear();
         setNoteSummaries(loadedSummaries);
         setFolders(loadedFolders);
         if (activeNoteRef.current) {
@@ -354,18 +358,28 @@ export function App() {
   useEffect(() => {
     if (!hydrated || activeNoteId) return;
     let active = true;
-    void (async () => {
-      const next: Record<string, string> = {};
-      for (const n of noteSummaries.slice(0, 48)) {
-        const firstPageId = n.pages[0]?.pageId;
-        if (!firstPageId) continue;
-        const url = getCachedThumbUrl(firstPageId) ?? (await loadThumbUrl(firstPageId));
-        if (url) next[firstPageId] = url;
+    const missing = missingThumbsRef.current;
+    const pageIds = noteSummaries.slice(0, 48).flatMap((n) => n.pages[0]?.pageId ?? []);
+    const loaded: Array<[string, string]> = [];
+    let nextIdx = 0;
+    const loadLane = async () => {
+      while (active && nextIdx < pageIds.length) {
+        const pageId = pageIds[nextIdx++];
+        const url =
+          getCachedThumbUrl(pageId) ?? (missing.has(pageId) ? null : await loadThumbUrl(pageId));
+        if (url) loaded.push([pageId, url]);
+        else missing.add(pageId);
       }
-      if (active && Object.keys(next).length > 0) {
-        setThumbUrls((prev) => ({ ...prev, ...next }));
-      }
-    })();
+    };
+    // A few lanes, not all 48 at once: a tapped note's load queues behind these in the worker.
+    void Promise.all([loadLane(), loadLane(), loadLane(), loadLane()]).then(() => {
+      if (!active) return;
+      setThumbUrls((prev) =>
+        loaded.some(([pageId, url]) => prev[pageId] !== url)
+          ? { ...prev, ...Object.fromEntries(loaded) }
+          : prev
+      );
+    });
     return () => {
       active = false;
     };
