@@ -12,10 +12,20 @@ import { createId, getDeviceId } from './storage';
 
 export function tickHLC(prev: HLC, now = Date.now()): HLC {
   const deviceId = getDeviceId();
-  if (now > prev.ts) {
+  const { ts, counter } = readHLC(prev);
+  if (now > ts) {
     return { ts: now, counter: 0, deviceId };
   }
-  return { ts: prev.ts, counter: prev.counter + 1, deviceId };
+  return { ts, counter: counter + 1, deviceId };
+}
+
+/** Clocks come from imported archives and old databases: they can be missing or malformed. */
+function readHLC(hlc: Partial<HLC> | null | undefined): HLC {
+  return {
+    ts: Number.isFinite(hlc?.ts) ? hlc!.ts! : 0,
+    counter: Number.isFinite(hlc?.counter) ? hlc!.counter! : 0,
+    deviceId: typeof hlc?.deviceId === 'string' ? hlc.deviceId : 'unknown',
+  };
 }
 
 export interface SyncMergeResult {
@@ -23,49 +33,59 @@ export interface SyncMergeResult {
   conflictCopy: NoteDocument | null;
 }
 
-/** True when some shared page has ink on each side that the other side lacks. */
-function hasDivergedPage(local: NoteDocument, remote: NoteDocument): boolean {
-  const remotePageIds = new Set(remote.pages.map((p) => p.pageId));
-  for (const { pageId } of local.pages) {
-    if (!remotePageIds.has(pageId)) continue;
-    const localStrokes = local.strokesByPage[pageId] ?? [];
-    const remoteStrokes = remote.strokesByPage[pageId] ?? [];
-
-    // Usual case: unchanged page, or one side only appended. No id sets needed.
-    const sharedLen = Math.min(localStrokes.length, remoteStrokes.length);
-    let i = 0;
-    while (i < sharedLen && localStrokes[i].id === remoteStrokes[i].id) i++;
-    if (i === sharedLen) continue;
-
-    const remoteIds = new Set(remoteStrokes.map((s) => s.id));
-    if (!localStrokes.some((s) => !remoteIds.has(s.id))) continue;
-    const localIds = new Set(localStrokes.map((s) => s.id));
-    if (remoteStrokes.some((s) => !localIds.has(s.id))) return true;
+function collectContentIds(note: NoteDocument): Set<string> {
+  const ids = new Set<string>();
+  for (const { pageId } of note.pages) {
+    for (const s of note.strokesByPage?.[pageId] ?? []) ids.add(s.id);
+    for (const b of note.textBoxesByPage?.[pageId] ?? []) ids.add(b.id);
+    for (const i of note.imagesByPage?.[pageId] ?? []) ids.add(i.id);
   }
-  return false;
+  return ids;
+}
+
+function hasContentMissingFrom(note: NoteDocument, other: NoteDocument): boolean {
+  const otherPageIds = new Set(other.pages.map((p) => p.pageId));
+  let otherIds: Set<string> | null = null;
+  const missing = (items?: Array<{ id: string }>, otherItems?: Array<{ id: string }>): boolean => {
+    for (let i = 0; i < (items?.length ?? 0); i++) {
+      // Usual case: unchanged page, or one side only appended. No id set needed.
+      if (otherItems?.[i]?.id === items![i].id) continue;
+      otherIds ??= collectContentIds(other);
+      if (!otherIds.has(items![i].id)) return true;
+    }
+    return false;
+  };
+  return note.pages.some(({ pageId }) => {
+    const shared = otherPageIds.has(pageId) ? other : null;
+    return (
+      missing(note.strokesByPage?.[pageId], shared?.strokesByPage?.[pageId]) ||
+      missing(note.textBoxesByPage?.[pageId], shared?.textBoxesByPage?.[pageId]) ||
+      missing(note.imagesByPage?.[pageId], shared?.imagesByPage?.[pageId])
+    );
+  });
 }
 
 export function mergeNoteVersions(local: NoteDocument, remote: NoteDocument): SyncMergeResult {
-  // Identical HLC -> no-op
-  if (
-    local.hlc.ts === remote.hlc.ts &&
-    local.hlc.counter === remote.hlc.counter &&
-    local.hlc.deviceId === remote.hlc.deviceId
-  ) {
-    return { merged: local, conflictCopy: null };
-  }
+  const localHlc = readHLC(local.hlc);
+  const remoteHlc = readHLC(remote.hlc);
+  // Take the newer version, unless that would silently drop ink, text or images: either content
+  // stored on this device, or content that only the other device's older version has.
+  // An identical clock means identical content, unless a page was lost on this device: then the
+  // backup is the only good version left.
+  const sameVersion =
+    remoteHlc.ts === localHlc.ts &&
+    remoteHlc.counter === localHlc.counter &&
+    remoteHlc.deviceId === localHlc.deviceId;
+  const remoteIsNewer = sameVersion
+    ? hasContentMissingFrom(remote, local)
+    : remoteHlc.ts > localHlc.ts ||
+      (remoteHlc.ts === localHlc.ts && remoteHlc.counter > localHlc.counter);
+  const losesContent = remoteIsNewer
+    ? hasContentMissingFrom(local, remote)
+    : localHlc.deviceId !== remoteHlc.deviceId && hasContentMissingFrom(remote, local);
 
-  // Same device or strict linear progression with identical page stroke counts -> fast-forward newer
-  const hasConcurrentPageConflict =
-    local.hlc.deviceId !== remote.hlc.deviceId && hasDivergedPage(local, remote);
-
-  if (!hasConcurrentPageConflict) {
-    const winner =
-      remote.hlc.ts > local.hlc.ts ||
-      (remote.hlc.ts === local.hlc.ts && remote.hlc.counter > local.hlc.counter)
-        ? remote
-        : local;
-    return { merged: winner, conflictCopy: null };
+  if (!losesContent) {
+    return { merged: remoteIsNewer ? remote : local, conflictCopy: null };
   }
 
   // Non-destructive conflict copy creation (CUJ 6)
@@ -78,7 +98,7 @@ export function mergeNoteVersions(local: NoteDocument, remote: NoteDocument): Sy
   const conflictCopy: NoteDocument = {
     ...remote,
     id: createId('note'),
-    title: `${remote.title} — Conflict Copy [${remote.hlc.deviceId.slice(0, 8)}, ${dateLabel}]`,
+    title: `${remote.title} — Conflict Copy [${remoteHlc.deviceId.slice(0, 8)}, ${dateLabel}]`,
     updatedAt: Date.now(),
     hlc: tickHLC(local.hlc),
   };
@@ -87,24 +107,18 @@ export function mergeNoteVersions(local: NoteDocument, remote: NoteDocument): Sy
 }
 
 /**
- * The same note with new page ids. Storage keys page files by `pageId` alone, so a conflict copy
- * saved under the original ids would overwrite the local note's ink, and deleting it would delete
- * that note's pages. Ink points are shared, not cloned.
+ * Gives every page of `note` a new id. Storage keys page files by `pageId` alone, so a copy saved
+ * under the original ids would overwrite the original's ink, and deleting it would delete that
+ * note's pages. Ink points are shared, not cloned.
  */
-export function withNewPageIds(note: NoteDocument): NoteDocument {
-  const newIds = new Map(note.pages.map((p) => [p.pageId, createId('pg')]));
-  const rekey = <T extends { pageId: string }>(byPage: Record<string, T[]>): Record<string, T[]> => {
-    const out: Record<string, T[]> = {};
-    for (const [oldId, pageId] of newIds) {
-      out[pageId] = (byPage[oldId] ?? []).map((item) => ({ ...item, pageId }));
-    }
-    return out;
-  };
-  return {
-    ...note,
-    pages: note.pages.map((p) => ({ ...p, pageId: newIds.get(p.pageId)! })),
-    strokesByPage: rekey(note.strokesByPage),
-    textBoxesByPage: rekey(note.textBoxesByPage),
-    imagesByPage: rekey(note.imagesByPage),
-  };
+export function withFreshPageIds(note: NoteDocument): NoteDocument {
+  const copy: NoteDocument = { ...note, strokesByPage: {}, textBoxesByPage: {}, imagesByPage: {} };
+  copy.pages = note.pages.map((page) => {
+    const pageId = createId('pg');
+    copy.strokesByPage[pageId] = (note.strokesByPage?.[page.pageId] ?? []).map((s) => ({ ...s, pageId }));
+    copy.textBoxesByPage[pageId] = (note.textBoxesByPage?.[page.pageId] ?? []).map((b) => ({ ...b, pageId }));
+    copy.imagesByPage[pageId] = (note.imagesByPage?.[page.pageId] ?? []).map((i) => ({ ...i, pageId }));
+    return { ...page, pageId };
+  });
+  return copy;
 }

@@ -25,7 +25,10 @@ for (const entry of self.__WB_MANIFEST) {
 
 // Tier-1 eager precache (App Shell, InkWorker, StorageWorker, sqlite3.wasm, icons)
 cleanupOutdatedCaches();
-precacheAndRoute(precacheEntries);
+// Query strings carry no meaning for static shell files. Without this, `/?shared=1` misses the
+// precache and falls through to the runtime cache, which serves an index.html from an older
+// release whose hashed chunks no longer exist (blank screen) or nothing at all when offline.
+precacheAndRoute(precacheEntries, { ignoreURLParametersMatching: [/./] });
 clientsClaim();
 
 // Tier-2 downloads in progress. The warm-up and the PDF workers can ask for the same 4.6 MB file at
@@ -111,12 +114,18 @@ self.addEventListener('fetch', (event) => {
   ) {
     event.respondWith(
       (async () => {
+        let outcome = '1';
         try {
           const formData = await request.formData();
-          const file = formData.get('file');
-          if (file instanceof File) {
-            const cache = await caches.open(SHARE_STAGING_CACHE);
-            const stagedUrl = new URL('./__shared_file__', self.registration.scope).href;
+          const files = formData.getAll('file').filter((f): f is File => f instanceof File);
+          const cache = await caches.open(SHARE_STAGING_CACHE);
+          for (const file of files) {
+            // Unique key per file: a multi-file share, or a second share made before the app
+            // imported the first, must not overwrite an earlier file.
+            const stagedUrl = new URL(
+              `./__shared_file__-${crypto.randomUUID()}`,
+              self.registration.scope
+            ).href;
             const headers = new Headers({
               'Content-Type': file.type || 'application/octet-stream',
               'X-Quire-File-Name': encodeURIComponent(file.name || 'shared-file'),
@@ -125,9 +134,10 @@ self.addEventListener('fetch', (event) => {
             await cache.put(stagedUrl, new Response(file, { headers }));
           }
         } catch {
-          // Non-fatal; redirect back to app
+          // Unreadable upload or storage quota: tell the app so it can tell the user
+          outcome = 'failed';
         }
-        return Response.redirect(new URL('./?shared=1', self.registration.scope).href, 303);
+        return Response.redirect(new URL(`./?shared=${outcome}`, self.registration.scope).href, 303);
       })()
     );
   }

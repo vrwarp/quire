@@ -91,6 +91,10 @@ export type InkWorkerMessage =
     }
   | { type: 'clear'; seq?: number };
 
+type EraserCursorMessage = Extract<InkWorkerMessage, { type: 'eraser-cursor' }>;
+type LassoOverlayMessage = Extract<InkWorkerMessage, { type: 'lasso-overlay' }>;
+type ReplayFrameMessage = Extract<InkWorkerMessage, { type: 'replay-frame' }>;
+
 interface DirtyRect {
   x: number;
   y: number;
@@ -115,8 +119,26 @@ let wetMinX = Infinity;
 let wetMinY = Infinity;
 let wetMaxX = -Infinity;
 let wetMaxY = -Infinity;
+let wetVisible = false;
+let wetOffsetX = 0;
+let wetOffsetY = 0;
+let wetZoom = 1;
+let wetPredicted: StrokePoint[] = [];
+
+// Other elements sharing the surface with the wet stroke until the next clear
+let overlay: EraserCursorMessage | LassoOverlayMessage | null = null;
+let replay: ReplayFrameMessage | null = null;
+
 let lastDirtyRect: DirtyRect | null = null;
 let fullSurfaceDirty = false;
+
+// A very long stroke or a page-sized lasso selection can cost more than one 120 Hz frame to paint.
+// Painting once per message would then grow the queue without bound: ink trails seconds behind the
+// pen and stays on screen long after lift. While over budget, queued messages share one paint.
+const PAINT_BUDGET_MS = 8;
+let lastPaintMs = 0;
+let prevPaintMs = 0;
+let catchUpTimer = 0;
 
 /** Present times of the last second as a ring (240 Hz worst case fits comfortably). */
 const PRESENT_RING = 512;
@@ -156,12 +178,16 @@ function resizeBackingStore(w: number, h: number, nextDpr: number) {
   if (!canvas) return;
   const pxW = Math.max(1, Math.round(cssWidth * dpr));
   const pxH = Math.max(1, Math.round(cssHeight * dpr));
-  if (canvas.width !== pxW || canvas.height !== pxH) {
-    canvas.width = pxW;
-    canvas.height = pxH;
-  }
+  // A resize that rounds to the same backing store wipes nothing, so what is on screen is still
+  // dirty: forgetting it here would leave that ink behind as a ghost no later clear can remove.
+  if (canvas.width === pxW && canvas.height === pxH) return;
+  canvas.width = pxW;
+  canvas.height = pxH;
   lastDirtyRect = null;
   fullSurfaceDirty = false;
+  // Resizing wiped the surface. The main thread only posts again on the next pointer event, and
+  // strokes lifted by the lasso are not drawn anywhere else, so bring the content back now.
+  if (wetVisible || overlay || replay) requestPaint();
 }
 
 function clearPreviousDirty() {
@@ -176,6 +202,20 @@ function clearPreviousDirty() {
     ctx.clearRect(lastDirtyRect.x, lastDirtyRect.y, lastDirtyRect.w, lastDirtyRect.h);
     lastDirtyRect = null;
   }
+}
+
+/** Several elements can share one frame, so their bounds add up until the next clear. */
+function markDirty(rect: DirtyRect | null) {
+  if (!rect) return;
+  if (!lastDirtyRect) {
+    lastDirtyRect = rect;
+    return;
+  }
+  const x = Math.min(lastDirtyRect.x, rect.x);
+  const y = Math.min(lastDirtyRect.y, rect.y);
+  const x1 = Math.max(lastDirtyRect.x + lastDirtyRect.w, rect.x + rect.w);
+  const y1 = Math.max(lastDirtyRect.y + lastDirtyRect.h, rect.y + rect.h);
+  lastDirtyRect = { x, y, w: x1 - x, h: y1 - y };
 }
 
 function expandWetBounds(pt: StrokePoint) {
@@ -213,9 +253,7 @@ function computeDirtyRect(
 }
 
 /** Device-pixel bounds of the replayed strokes including their 8 px glow. */
-function computeReplayDirtyRect(
-  msg: Extract<InkWorkerMessage, { type: 'replay-frame' }>
-): DirtyRect | null {
+function computeReplayDirtyRect(msg: ReplayFrameMessage): DirtyRect | null {
   if (!canvas) return null;
   let minX = Infinity;
   let minY = Infinity;
@@ -249,9 +287,7 @@ function computeReplayDirtyRect(
 }
 
 /** Device-pixel bounds of the lasso marquee; the pad covers its 1.5 px line at miter limit 10. */
-function computeMarqueeDirtyRect(
-  msg: Extract<InkWorkerMessage, { type: 'lasso-overlay' }>
-): DirtyRect | null {
+function computeMarqueeDirtyRect(msg: LassoOverlayMessage): DirtyRect | null {
   if (!canvas || msg.polygon.length < 2) return null;
   let minX = Infinity;
   let minY = Infinity;
@@ -531,30 +567,144 @@ function drawWetPenOutline(c: OffscreenCanvasRenderingContext2D, tip: StrokePoin
   c.fill();
 }
 
-function renderWetFrame(
-  offsetX: number,
-  offsetY: number,
-  zoom: number,
-  predicted: StrokePoint[]
-) {
-  if (!ctx || !canvas || wetPoints.length === 0) return;
-  const t0 = performance.now();
-
-  clearPreviousDirty();
+function drawEraserCursor(msg: EraserCursorMessage) {
+  if (!ctx || !canvas) return;
+  const cx = msg.offsetX + msg.x * msg.zoom;
+  const cy = msg.offsetY + msg.y * msg.zoom;
+  const rCss = Math.max(4, msg.radiusPt * msg.zoom);
 
   ctx.save();
   ctx.scale(dpr, dpr);
-  ctx.translate(offsetX, offsetY);
-  ctx.scale(zoom, zoom);
+  ctx.beginPath();
+  ctx.arc(cx, cy, rCss, 0, Math.PI * 2);
+  ctx.fillStyle = 'rgba(200, 90, 50, 0.12)';
+  ctx.fill();
+  ctx.lineWidth = 2.5;
+  ctx.strokeStyle = 'rgba(255, 255, 255, 0.88)';
+  ctx.stroke();
+  ctx.lineWidth = 1.4;
+  ctx.strokeStyle = 'rgba(24, 24, 27, 0.82)';
+  ctx.stroke();
+  ctx.restore();
+
+  const padPx = Math.ceil((rCss + 6) * dpr);
+  const x0 = Math.max(0, Math.floor(cx * dpr) - padPx);
+  const y0 = Math.max(0, Math.floor(cy * dpr) - padPx);
+  const x1 = Math.min(canvas.width, Math.ceil(cx * dpr) + padPx);
+  const y1 = Math.min(canvas.height, Math.ceil(cy * dpr) + padPx);
+  if (x1 > x0 && y1 > y0) markDirty({ x: x0, y: y0, w: x1 - x0, h: y1 - y0 });
+}
+
+function drawLassoOverlay(msg: LassoOverlayMessage) {
+  if (!ctx || !canvas) return;
+  if (msg.liftedStrokes.length === 0) markDirty(computeMarqueeDirtyRect(msg));
+  else fullSurfaceDirty = true;
+  ctx.save();
+  ctx.scale(dpr, dpr);
+  ctx.translate(msg.offsetX, msg.offsetY);
+  ctx.scale(msg.zoom, msg.zoom);
+
+  if (msg.liftedStrokes.length > 0) {
+    ctx.save();
+    ctx.translate(msg.anchorX + msg.dx, msg.anchorY + msg.dy);
+    ctx.scale(msg.scale, msg.scale);
+    ctx.translate(-msg.anchorX, -msg.anchorY);
+    for (const stroke of msg.liftedStrokes) {
+      drawVectorStroke(ctx, stroke, msg.paperTheme);
+    }
+    ctx.restore();
+  }
+
+  const invZoom = 1 / Math.max(0.5, msg.zoom);
+
+  if (msg.liftedStrokes.length > 0 && msg.bbox) {
+    // Draw crisp selection bounding box + 4 corner resize handles
+    const pad = 6 * invZoom;
+    const minX = msg.anchorX + (msg.bbox.minX - msg.anchorX) * msg.scale + msg.dx - pad;
+    const minY = msg.anchorY + (msg.bbox.minY - msg.anchorY) * msg.scale + msg.dy - pad;
+    const maxX = msg.anchorX + (msg.bbox.maxX - msg.anchorX) * msg.scale + msg.dx + pad;
+    const maxY = msg.anchorY + (msg.bbox.maxY - msg.anchorY) * msg.scale + msg.dy + pad;
+
+    ctx.save();
+    ctx.fillStyle = 'rgba(200, 90, 50, 0.06)';
+    ctx.strokeStyle = '#c85a32';
+    ctx.lineWidth = 1.5 * invZoom;
+    ctx.setLineDash([5 * invZoom, 4 * invZoom]);
+    ctx.beginPath();
+    ctx.rect(minX, minY, maxX - minX, maxY - minY);
+    ctx.fill();
+    ctx.stroke();
+
+    ctx.setLineDash([]);
+    const handleR = 5.5 * invZoom;
+    const corners = [
+      { x: minX, y: minY },
+      { x: maxX, y: minY },
+      { x: maxX, y: maxY },
+      { x: minX, y: maxY },
+    ];
+    for (const c of corners) {
+      ctx.beginPath();
+      ctx.arc(c.x, c.y, handleR, 0, Math.PI * 2);
+      ctx.fillStyle = '#ffffff';
+      ctx.fill();
+      ctx.lineWidth = 1.8 * invZoom;
+      ctx.strokeStyle = '#c85a32';
+      ctx.stroke();
+    }
+    ctx.restore();
+  } else if (msg.polygon.length >= 2) {
+    ctx.save();
+    ctx.translate(msg.dx, msg.dy);
+    ctx.strokeStyle = '#c85a32';
+    ctx.fillStyle = 'rgba(200, 90, 50, 0.08)';
+    ctx.lineWidth = 1.5 * invZoom;
+    ctx.setLineDash([5 * invZoom, 4 * invZoom]);
+    ctx.beginPath();
+    ctx.moveTo(msg.polygon[0].x, msg.polygon[0].y);
+    for (let i = 1; i < msg.polygon.length; i++) {
+      ctx.lineTo(msg.polygon[i].x, msg.polygon[i].y);
+    }
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  ctx.restore();
+}
+
+function drawReplay(msg: ReplayFrameMessage) {
+  if (!ctx || !canvas || msg.activeStrokes.length === 0) return;
+  markDirty(computeReplayDirtyRect(msg));
+  ctx.save();
+  ctx.scale(dpr, dpr);
+  ctx.translate(msg.offsetX, msg.offsetY);
+  ctx.scale(msg.zoom, msg.zoom);
+
+  for (const item of msg.activeStrokes) {
+    drawVectorStroke(ctx, item.stroke, msg.paperTheme, {
+      maxDtMs: item.elapsedDtMs,
+      glowColor: 'rgba(200, 90, 50, 0.55)',
+    });
+  }
+
+  ctx.restore();
+}
+
+function drawWetStroke() {
+  if (!ctx || !canvas || wetPoints.length === 0) return;
+  ctx.save();
+  ctx.scale(dpr, dpr);
+  ctx.translate(wetOffsetX, wetOffsetY);
+  ctx.scale(wetZoom, wetZoom);
 
   const committed = wetPoints.length;
-  if (wetTool === 'pen' && committed + predicted.length >= 3) {
-    updateWetOutline(predicted);
-    const last = predicted.length > 0 ? predicted[predicted.length - 1] : wetPoints[committed - 1];
+  if (wetTool === 'pen' && committed + wetPredicted.length >= 3) {
+    updateWetOutline(wetPredicted);
+    const last = wetPredicted[wetPredicted.length - 1] ?? wetPoints[committed - 1];
     drawWetPenOutline(ctx, last);
   } else {
     // Borrow the array for the transient tip rather than copying the whole stroke each frame
-    for (let i = 0; i < predicted.length; i++) wetPoints.push(predicted[i]);
+    for (let i = 0; i < wetPredicted.length; i++) wetPoints.push(wetPredicted[i]);
     drawVectorStroke(
       ctx,
       { tool: wetTool, color: wetColor, width: wetWidth, points: wetPoints },
@@ -563,10 +713,48 @@ function renderWetFrame(
     wetPoints.length = committed;
   }
 
-  lastDirtyRect = computeDirtyRect(predicted, offsetX, offsetY, zoom);
+  markDirty(computeDirtyRect(wetPredicted, wetOffsetX, wetOffsetY, wetZoom));
 
   ctx.restore();
+}
+
+/** Repaints everything that shares the surface, so no element's frame wipes another one. */
+function paintScene() {
+  self.clearTimeout(catchUpTimer);
+  catchUpTimer = 0;
+  const t0 = performance.now();
+  clearPreviousDirty();
+  if (replay) drawReplay(replay);
+  if (overlay?.type === 'lasso-overlay') drawLassoOverlay(overlay);
+  else if (overlay) drawEraserCursor(overlay);
+  if (wetVisible) drawWetStroke();
+  prevPaintMs = lastPaintMs;
+  lastPaintMs = performance.now() - t0;
   recordPresent(t0);
+}
+
+/** Paints right away, or once after the already queued messages when painting cannot keep up. */
+function requestPaint() {
+  // During audio replay frames arrive on top of the pen's messages, so each gets half the budget
+  const budgetMs = replay ? PAINT_BUDGET_MS / 2 : PAINT_BUDGET_MS;
+  // One slow paint right after a cheap one is a hiccup (GC, cold code), not a scene too big to keep
+  // up with: holding the next frame back for it would only add latency.
+  if (lastPaintMs <= budgetMs || prevPaintMs <= budgetMs / 4) paintScene();
+  else if (catchUpTimer === 0) catchUpTimer = self.setTimeout(paintScene, 0);
+}
+
+function renderWetFrame(
+  offsetX: number,
+  offsetY: number,
+  zoom: number,
+  predicted: StrokePoint[]
+) {
+  wetOffsetX = offsetX;
+  wetOffsetY = offsetY;
+  wetZoom = zoom;
+  wetPredicted = predicted;
+  wetVisible = true;
+  requestPaint();
 }
 
 self.onmessage = (event: MessageEvent<InkWorkerMessage>) => {
@@ -575,6 +763,17 @@ self.onmessage = (event: MessageEvent<InkWorkerMessage>) => {
   if (msg.type === 'init') {
     canvas = msg.canvas;
     ctx = canvas.getContext('2d', { desynchronized: true } as CanvasRenderingContext2DSettings);
+    // Out of canvas memory: failing here makes the editor draw live ink on the main thread instead
+    if (!ctx) throw new Error('2D context unavailable in the ink worker');
+    // A fresh surface shows nothing yet
+    overlay = null;
+    replay = null;
+    wetVisible = false;
+    wetPoints = [];
+    resetWetCache();
+    lastDirtyRect = null;
+    fullSurfaceDirty = false;
+    lastPaintMs = prevPaintMs = 0;
     resizeBackingStore(msg.width, msg.height, msg.dpr);
     self.postMessage({ type: 'ready', backend: '2d-offscreen' });
     return;
@@ -590,20 +789,27 @@ self.onmessage = (event: MessageEvent<InkWorkerMessage>) => {
   if (msg.type === 'clear') {
     // Ignore delayed post-commit clear if a newer wet stroke has already started
     if (msg.seq !== undefined && msg.seq !== activeSeq) return;
-    clearPreviousDirty();
-    resetWetCache();
-    wetPoints = [];
-    wetMinX = Infinity;
-    wetMinY = Infinity;
-    wetMaxX = -Infinity;
-    wetMaxY = -Infinity;
+    wetVisible = false;
+    // A clear without seq only wipes the surface: the replay effect also posts one when playback
+    // ends or the active page / zoom changes, possibly in the middle of a stroke. Keep the points,
+    // so the next append for this seq (never sent once a stroke was cancelled) restores the ink.
+    if (msg.seq !== undefined) {
+      resetWetCache();
+      wetPoints = [];
+    } else {
+      overlay = null;
+      replay = null;
+    }
+    if (overlay || replay?.activeStrokes.length) paintScene();
+    else clearPreviousDirty();
     return;
   }
 
   if (msg.type === 'wet-start') {
     activeSeq = msg.seq;
-    clearPreviousDirty();
     resetWetCache();
+    overlay = null;
+    lastPaintMs = prevPaintMs = 0; // A new stroke is cheap again: its first dot must not wait
     wetTool = msg.tool;
     wetColor = msg.color;
     wetWidth = msg.width;
@@ -634,143 +840,24 @@ self.onmessage = (event: MessageEvent<InkWorkerMessage>) => {
     return;
   }
 
-  if (msg.type === 'eraser-cursor') {
-    const t0 = performance.now();
-    clearPreviousDirty();
-    const cx = msg.offsetX + msg.x * msg.zoom;
-    const cy = msg.offsetY + msg.y * msg.zoom;
-    const rCss = Math.max(4, msg.radiusPt * msg.zoom);
-
-    ctx.save();
-    ctx.scale(dpr, dpr);
-    ctx.beginPath();
-    ctx.arc(cx, cy, rCss, 0, Math.PI * 2);
-    ctx.fillStyle = 'rgba(200, 90, 50, 0.12)';
-    ctx.fill();
-    ctx.lineWidth = 2.5;
-    ctx.strokeStyle = 'rgba(255, 255, 255, 0.88)';
-    ctx.stroke();
-    ctx.lineWidth = 1.4;
-    ctx.strokeStyle = 'rgba(24, 24, 27, 0.82)';
-    ctx.stroke();
-    ctx.restore();
-
-    const padPx = Math.ceil((rCss + 6) * dpr);
-    const x0 = Math.max(0, Math.floor(cx * dpr) - padPx);
-    const y0 = Math.max(0, Math.floor(cy * dpr) - padPx);
-    const x1 = Math.min(canvas.width, Math.ceil(cx * dpr) + padPx);
-    const y1 = Math.min(canvas.height, Math.ceil(cy * dpr) + padPx);
-    lastDirtyRect = x1 > x0 && y1 > y0 ? { x: x0, y: y0, w: x1 - x0, h: y1 - y0 } : null;
-    recordPresent(t0);
-    return;
-  }
-
-  if (msg.type === 'lasso-overlay') {
-    const t0 = performance.now();
-    clearPreviousDirty();
-    if (msg.liftedStrokes.length === 0) {
-      lastDirtyRect = computeMarqueeDirtyRect(msg);
-    } else {
-      fullSurfaceDirty = true;
-    }
-    ctx.save();
-    ctx.scale(dpr, dpr);
-    ctx.translate(msg.offsetX, msg.offsetY);
-    ctx.scale(msg.zoom, msg.zoom);
-
-    if (msg.liftedStrokes.length > 0) {
-      ctx.save();
-      ctx.translate(msg.anchorX + msg.dx, msg.anchorY + msg.dy);
-      ctx.scale(msg.scale, msg.scale);
-      ctx.translate(-msg.anchorX, -msg.anchorY);
-      for (const stroke of msg.liftedStrokes) {
-        drawVectorStroke(ctx, stroke, msg.paperTheme);
-      }
-      ctx.restore();
-    }
-
-    const invZoom = 1 / Math.max(0.5, msg.zoom);
-
-    if (msg.liftedStrokes.length > 0 && msg.bbox) {
-      // Draw crisp selection bounding box + 4 corner resize handles
-      const pad = 6 * invZoom;
-      const minX = msg.anchorX + (msg.bbox.minX - msg.anchorX) * msg.scale + msg.dx - pad;
-      const minY = msg.anchorY + (msg.bbox.minY - msg.anchorY) * msg.scale + msg.dy - pad;
-      const maxX = msg.anchorX + (msg.bbox.maxX - msg.anchorX) * msg.scale + msg.dx + pad;
-      const maxY = msg.anchorY + (msg.bbox.maxY - msg.anchorY) * msg.scale + msg.dy + pad;
-
-      ctx.save();
-      ctx.fillStyle = 'rgba(200, 90, 50, 0.06)';
-      ctx.strokeStyle = '#c85a32';
-      ctx.lineWidth = 1.5 * invZoom;
-      ctx.setLineDash([5 * invZoom, 4 * invZoom]);
-      ctx.beginPath();
-      ctx.rect(minX, minY, maxX - minX, maxY - minY);
-      ctx.fill();
-      ctx.stroke();
-
-      ctx.setLineDash([]);
-      const handleR = 5.5 * invZoom;
-      const corners = [
-        { x: minX, y: minY },
-        { x: maxX, y: minY },
-        { x: maxX, y: maxY },
-        { x: minX, y: maxY },
-      ];
-      for (const c of corners) {
-        ctx.beginPath();
-        ctx.arc(c.x, c.y, handleR, 0, Math.PI * 2);
-        ctx.fillStyle = '#ffffff';
-        ctx.fill();
-        ctx.lineWidth = 1.8 * invZoom;
-        ctx.strokeStyle = '#c85a32';
-        ctx.stroke();
-      }
-      ctx.restore();
-    } else if (msg.polygon.length >= 2) {
-      ctx.save();
-      ctx.translate(msg.dx, msg.dy);
-      ctx.strokeStyle = '#c85a32';
-      ctx.fillStyle = 'rgba(200, 90, 50, 0.08)';
-      ctx.lineWidth = 1.5 * invZoom;
-      ctx.setLineDash([5 * invZoom, 4 * invZoom]);
-      ctx.beginPath();
-      ctx.moveTo(msg.polygon[0].x, msg.polygon[0].y);
-      for (let i = 1; i < msg.polygon.length; i++) {
-        ctx.lineTo(msg.polygon[i].x, msg.polygon[i].y);
-      }
-      ctx.stroke();
-      ctx.restore();
-    }
-
-    ctx.restore();
-    recordPresent(t0);
-    return;
-  }
-
   if (msg.type === 'replay-frame') {
-    // Most of a recording has no stroke in progress: leave a blank surface alone so playback
-    // does not re-present (and re-composite) an empty layer ~120 times a second.
+    const wasBlank = !replay?.activeStrokes.length;
+    replay = msg;
     if (msg.activeStrokes.length === 0) {
-      clearPreviousDirty();
-      return;
+      // Most of a recording has no stroke in progress: leave the surface alone so playback does
+      // not re-present (and re-composite) an unchanged layer ~120 times a second.
+      if (wasBlank) return;
+      if (!wetVisible && !overlay) {
+        clearPreviousDirty();
+        return;
+      }
     }
-    const t0 = performance.now();
-    clearPreviousDirty();
-    lastDirtyRect = computeReplayDirtyRect(msg);
-    ctx.save();
-    ctx.scale(dpr, dpr);
-    ctx.translate(msg.offsetX, msg.offsetY);
-    ctx.scale(msg.zoom, msg.zoom);
-
-    for (const item of msg.activeStrokes) {
-      drawVectorStroke(ctx, item.stroke, msg.paperTheme, {
-        maxDtMs: item.elapsedDtMs,
-        glowColor: 'rgba(200, 90, 50, 0.55)',
-      });
-    }
-
-    ctx.restore();
-    recordPresent(t0);
+    requestPaint();
+    return;
   }
+
+  // Eraser ring or lasso: takes the surface over from a finished or cancelled stroke
+  overlay = msg;
+  wetVisible = false;
+  requestPaint();
 };

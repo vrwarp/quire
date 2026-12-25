@@ -148,7 +148,7 @@ describe('decodePageQbin', () => {
       decodePageQbin(bytes).strokes.map((s) => s.points.map((p) => p.x));
     expect(xs(qbin)).toEqual([[0, 1, 2], [], [0, 1, 2, 3]]);
     expect(xs(qbin.subarray(0, qbin.length - 20))).toEqual([[0, 1, 2], [], [0, 1]]);
-    expect(xs(qbin.subarray(0, qbin.length - 5 * 16))).toEqual([[0, 1], [], []]);
+    expect(xs(qbin.subarray(0, qbin.length - 5 * 16))).toEqual([[0, 1], []]);
   });
 });
 
@@ -190,14 +190,14 @@ describe('mergeNoteVersions conflict detection', () => {
     ['both appended', ['a', 'b'], ['a', 'c'], true],
     ['erased here, appended there', ['a', 'b', 'c'], ['a', 'c', 'd'], true],
   ])('%s', (_label, localIds, remoteIds, conflict) => {
-    const local = note('A', 1, { p0: ['z'], p1: localIds, onlyLocal: ['x'] });
+    const local = note('A', 1, { p0: ['z'], p1: localIds });
     const remote = note('B', 2, { p0: ['z'], p1: remoteIds, onlyRemote: ['y'] });
     const { merged, conflictCopy } = mergeNoteVersions(local, remote);
     expect(conflictCopy !== null).toBe(conflict);
     expect(merged).toBe(conflict ? local : remote);
-    // Same device: never a conflict, newest wins
+    // Even on the same device, a newer version never silently drops ink that only local has
     const sameDevice = { ...remote, hlc: { ...remote.hlc, deviceId: 'A' } };
-    expect(mergeNoteVersions(local, sameDevice)).toEqual({ merged: sameDevice, conflictCopy: null });
+    expect(mergeNoteVersions(local, sameDevice).conflictCopy !== null).toBe(conflict);
   });
 });
 

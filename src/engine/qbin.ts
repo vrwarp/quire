@@ -160,7 +160,9 @@ export function decodePageQbin(bytes: Uint8Array): PagePayload {
 
   return {
     pageId: meta.pageId,
-    strokes,
+    // A torn snapshot keeps its metadata but loses the tail of the point data. Strokes left with
+    // no points are invisible: drop them so the page does not look complete to a backup restore.
+    strokes: strokes.filter((s, i) => s.points.length > 0 || !meta.strokes[i].pointCount),
     textBoxes: meta.textBoxes ?? [],
     images: meta.images ?? [],
   };
@@ -192,28 +194,48 @@ export function encodeWalFrame(qbinBytes: Uint8Array): Uint8Array {
  * Scans an append-only WAL buffer and returns the last complete, checksum-valid `.qbin` frame.
  */
 export function decodeLatestWalFrame(walBytes: Uint8Array): PagePayload | null {
-  const frameOffsets: number[] = [];
   const view = new DataView(walBytes.buffer, walBytes.byteOffset, walBytes.byteLength);
 
+  const frameAt = (offset: number): Uint8Array | null => {
+    if (offset < 0 || offset + 8 > walBytes.byteLength) return null;
+    const len = view.getUint32(offset, true);
+    if (len === 0 || offset + 8 + len > walBytes.byteLength) return null;
+    const slice = walBytes.subarray(offset + 8, offset + 8 + len);
+    return fnv1a32(slice) === view.getUint32(offset + 4, true) ? slice : null;
+  };
+
+  // Every frame is a full page snapshot. In an intact WAL the length fields lead to the frame that
+  // ends the file, so only that one needs its checksum computed.
   let offset = 0;
+  let newestOffset = -1;
   while (offset + 8 <= walBytes.byteLength) {
     const len = view.getUint32(offset, true);
-    if (len === 0 || offset + 8 + len > walBytes.byteLength) {
-      break; // Truncated tail frame from crash
-    }
-    frameOffsets.push(offset);
+    if (len === 0 || offset + 8 + len > walBytes.byteLength) break;
+    newestOffset = offset;
     offset += 8 + len;
   }
 
-  // Every frame is a full page snapshot, so only the newest valid one needs its checksum computed
-  for (let i = frameOffsets.length - 1; i >= 0; i--) {
-    const start = frameOffsets[i] + 8;
-    const slice = walBytes.subarray(start, start + view.getUint32(start - 8, true));
-    if (fnv1a32(slice) === view.getUint32(start - 4, true)) {
-      return decodePageQbin(slice);
-    }
+  const newest = offset === walBytes.byteLength ? frameAt(newestOffset) : null;
+  if (newest) return decodePageQbin(newest);
+
+  // Torn frame from a crash or a full disk. Later sessions append after it, so its length field
+  // cannot be trusted: check every frame, and look for the next one instead of dropping newer ink.
+  let latestSlice: Uint8Array | null = null;
+  offset = 0;
+  while (offset + 8 <= walBytes.byteLength) {
+    const slice = frameAt(offset);
+    if (slice) latestSlice = slice;
+    offset = slice ? offset + 8 + slice.byteLength : findNextWalFrame(view, offset + 1);
   }
-  return null;
+  return latestSlice ? decodePageQbin(latestSlice) : null;
+}
+
+/** Offset of the next possible frame (its payload starts with the .qbin magic), or the end. */
+function findNextWalFrame(view: DataView, from: number): number {
+  for (let offset = from; offset + 12 <= view.byteLength; offset++) {
+    if (view.getUint32(offset + 8, true) === MAGIC) return offset;
+  }
+  return view.byteLength;
 }
 
 function fnv1a32(bytes: Uint8Array): number {

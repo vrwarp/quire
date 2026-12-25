@@ -59,6 +59,8 @@ export const LINED_MARGIN_X_PT = 63;
 export const GRID_STEP_PT = 26;
 export const DOTTED_STEP_PT = 24;
 export const DOTTED_RADIUS_PT = 1.15;
+/** Largest page side PDF allows; a damaged page size beyond it must not loop (nearly) forever. */
+const MAX_TEMPLATE_SIDE_PT = 14400;
 
 export interface LinedTemplateGeometry {
   kind: 'lined';
@@ -118,8 +120,8 @@ export function getPaperTemplateGeometry(
   widthPt = 612,
   heightPt = 792
 ): PaperTemplateGeometry {
-  const w = Math.max(1, widthPt);
-  const h = Math.max(1, heightPt);
+  const w = Math.min(MAX_TEMPLATE_SIDE_PT, Math.max(1, widthPt));
+  const h = Math.min(MAX_TEMPLATE_SIDE_PT, Math.max(1, heightPt));
 
   if (template === 'blank') {
     return { kind: 'blank' };
@@ -252,7 +254,7 @@ export function getPaperTemplateSvgDataUri(
   const cached = svgDataUriCache.get(key);
   if (cached) return cached;
 
-  const palette = PAPER_THEME_PALETTE[theme];
+  const palette = PAPER_THEME_PALETTE[theme] ?? PAPER_THEME_PALETTE.light;
   const { rulesPath, marginPath, ruleStrokeWidthPt, marginStrokeWidthPt, dotted } =
     buildPaperTemplateSvgPaths(template, widthPt, heightPt);
 
@@ -302,7 +304,7 @@ export function drawPaperTemplateCanvas(
 ): void {
   const fillBg = options?.fillBackground ?? true;
   const drawRules = options?.drawRules ?? true;
-  const palette = PAPER_THEME_PALETTE[theme];
+  const palette = PAPER_THEME_PALETTE[theme] ?? PAPER_THEME_PALETTE.light;
 
   if (fillBg) {
     ctx.save();

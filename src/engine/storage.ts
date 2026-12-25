@@ -32,6 +32,14 @@ const STORE_FOLDERS = 'folders';
 const STORE_BLOBS = 'blobs';
 const STORE_META = 'meta';
 
+// Backoff while another window (or the page we just reloaded from) still holds the OPFS handles
+const LOCK_RETRY_DELAYS_MS = [250, 750, 1500];
+const WORKER_LOAD_ERROR = 'Storage worker failed to load';
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 export const DEFAULT_SETTINGS: AppSettings = {
   hasCompletedOnboarding: false,
   defaultTemplate: 'lined',
@@ -165,7 +173,7 @@ export function pickDirtyPages(note: NoteDocument, pageIds: Iterable<string>): N
 }
 
 export function normalizeLoadedSettings(stored: Record<string, unknown> | null | undefined): AppSettings {
-  if (!stored) {
+  if (!stored || typeof stored !== 'object') {
     return {
       ...DEFAULT_SETTINGS,
       toolPresets: cloneDefaultToolPresets(),
@@ -207,6 +215,14 @@ export function normalizeLoadedSettings(stored: Record<string, unknown> | null |
       ? cleanStored.tapGestureTiming
       : DEFAULT_SETTINGS.tapGestureTiming;
 
+  // The editor slices these lists on every render, so a null or mistyped value would crash it
+  const colorList = (value: unknown, fallback: readonly string[]): string[] => {
+    const colors = Array.isArray(value) ? value.filter((c) => typeof c === 'string') : [];
+    return colors.length > 0 ? colors : [...fallback];
+  };
+  const finite = (value: unknown, fallback: number): number =>
+    typeof value === 'number' && Number.isFinite(value) ? value : fallback;
+
   const rawBackup = (stored.backup as Record<string, unknown> | undefined) ?? {};
   return {
     ...DEFAULT_SETTINGS,
@@ -217,6 +233,16 @@ export function normalizeLoadedSettings(stored: Record<string, unknown> | null |
     tapGestureTiming,
     toolPresets,
     activePresetId: activePreset.id,
+    penColorPresets: colorList(cleanStored.penColorPresets, CURATED_PEN_COLORS),
+    highlighterColorPresets: colorList(
+      cleanStored.highlighterColorPresets,
+      CURATED_HIGHLIGHTER_COLORS
+    ),
+    predictionLookaheadMs: finite(
+      cleanStored.predictionLookaheadMs,
+      DEFAULT_SETTINGS.predictionLookaheadMs
+    ),
+    audioPreRollMs: finite(cleanStored.audioPreRollMs, DEFAULT_SETTINGS.audioPreRollMs),
     showTelemetryHud:
       typeof cleanStored.showTelemetryHud === 'boolean' ? cleanStored.showTelemetryHud : false,
     recordInputTrace:
@@ -233,6 +259,31 @@ export function normalizeLoadedSettings(stored: Record<string, unknown> | null |
         typeof rawBackup.localFolderName === 'string' ? rawBackup.localFolderName : null,
       autoBackupLocalFolder: Boolean(rawBackup.autoBackupLocalFolder),
     },
+  };
+}
+
+// Set while the IndexedDB fallback holds work that SQLite has not imported yet
+const FALLBACK_FLAG_KEY = 'quire-fallback-writes';
+const FALLBACK_MARKER_PREFIX = 'fallback:';
+
+function copyRecoveredNote(note: NoteDocument): NoteDocument {
+  // Page content is stored per pageId, so a copy must not share page IDs with the original
+  const pageIds = new Map(note.pages.map((p) => [p.pageId, createId('pg')]));
+  const remap = <T extends { pageId: string }>(byPage: Record<string, T[]>): Record<string, T[]> => {
+    const out: Record<string, T[]> = {};
+    for (const [oldId, pageId] of pageIds) {
+      out[pageId] = (byPage?.[oldId] ?? []).map((item) => ({ ...item, pageId }));
+    }
+    return out;
+  };
+  return {
+    ...note,
+    id: createId('note'),
+    title: `${note.title} (recovered)`,
+    pages: note.pages.map((p) => ({ ...p, pageId: pageIds.get(p.pageId)! })),
+    strokesByPage: remap(note.strokesByPage),
+    textBoxesByPage: remap(note.textBoxesByPage),
+    imagesByPage: remap(note.imagesByPage),
   };
 }
 
@@ -261,6 +312,16 @@ class QuireStorage {
   private migratedFromV1 = false;
   private persistGranted = false;
   private persistRequest: Promise<boolean> | null = null;
+  // Non-null while another window owns the OPFS lock; `promise` settles once we resume
+  private resumeGate: { promise: Promise<void>; open: () => void } | null = null;
+  private pausedAt = 0;
+  private heldSavedTs = new Map<string, number>();
+  private handoffEpoch = 0;
+  // Latest version of each note saved while paused, written once we own the lock again
+  private heldNotes = new Map<
+    string,
+    { note: NoteDocument; dirty: Set<string> | null; done: Promise<void>; settle: (err?: unknown) => void }
+  >();
 
   // Fallback IndexedDB handle (used in Private Browsing or Vitest/jsdom, and for v1 migration reads)
   private legacyDbPromise: Promise<IDBDatabase> | null = null;
@@ -287,7 +348,7 @@ class QuireStorage {
 
   private openLegacyDB(): Promise<IDBDatabase> {
     if (this.legacyDbPromise) return this.legacyDbPromise;
-    this.legacyDbPromise = new Promise((resolve, reject) => {
+    const opening = new Promise<IDBDatabase>((resolve, reject) => {
       if (typeof indexedDB === 'undefined') {
         reject(new Error('IndexedDB unavailable'));
         return;
@@ -308,10 +369,85 @@ class QuireStorage {
           db.createObjectStore(STORE_META);
         }
       };
-      req.onsuccess = () => resolve(req.result);
-      req.onerror = () => reject(req.error);
+      req.onsuccess = () => {
+        const db = req.result;
+        // iPadOS can kill the IndexedDB server while the app is suspended: reopen on next use
+        db.onclose = () => this.dropLegacyDB(opening);
+        db.onversionchange = () => {
+          db.close();
+          this.dropLegacyDB(opening);
+        };
+        resolve(db);
+      };
+      req.onerror = () => reject(req.error ?? new Error('IndexedDB open failed'));
     });
-    return this.legacyDbPromise;
+    this.legacyDbPromise = opening;
+    opening.catch(() => this.dropLegacyDB(opening));
+    return opening;
+  }
+
+  private dropLegacyDB(opening: Promise<IDBDatabase>): void {
+    if (this.legacyDbPromise === opening) this.legacyDbPromise = null;
+  }
+
+  private async withLegacyTx<T>(
+    storeNames: string | string[],
+    mode: IDBTransactionMode,
+    body: (tx: IDBTransaction, resolve: (value: T) => void) => void
+  ): Promise<T> {
+    let db = await this.openLegacyDB();
+    let tx: IDBTransaction;
+    try {
+      tx = db.transaction(storeNames, mode);
+    } catch (err) {
+      if ((err as DOMException | null)?.name !== 'InvalidStateError') throw err;
+      this.legacyDbPromise = null;
+      db = await this.openLegacyDB();
+      tx = db.transaction(storeNames, mode);
+    }
+    return await new Promise<T>((resolve, reject) => {
+      // Every failure ends in abort; a quota error at commit time fires nothing else
+      tx.onabort = () => reject(tx.error ?? new Error('IndexedDB transaction aborted'));
+      body(tx, resolve);
+    });
+  }
+
+  private writeLegacy(
+    storeNames: string | string[],
+    body: (tx: IDBTransaction) => void
+  ): Promise<void> {
+    return this.withLegacyTx<void>(storeNames, 'readwrite', (tx, resolve) => {
+      // Dropped once the transaction is queued: a read started from here on sees its result
+      if (storeNames.includes(STORE_NOTES)) this.fallbackLibrary = null;
+      tx.oncomplete = () => resolve();
+      body(tx);
+    });
+  }
+
+  /** Read-modify-write in one transaction, so a save landing in between is never reverted. */
+  private updateLegacyNote(
+    noteId: string,
+    update: (existing: NoteDocument) => NoteDocument
+  ): Promise<void> {
+    return this.writeLegacy(this.markedStores(STORE_NOTES), (tx) => {
+      const store = tx.objectStore(STORE_NOTES);
+      const req = store.get(noteId);
+      req.onsuccess = () => {
+        if (!req.result) return;
+        store.put(update(req.result as NoteDocument));
+        this.markFallbackWrite(tx, `note:${noteId}`);
+      };
+    });
+  }
+
+  private readLegacy<T>(
+    storeName: string,
+    request: (store: IDBObjectStore) => IDBRequest
+  ): Promise<T | undefined> {
+    return this.withLegacyTx<T | undefined>(storeName, 'readonly', (tx, resolve) => {
+      const req = request(tx.objectStore(storeName));
+      req.onsuccess = () => resolve(req.result as T | undefined);
+    });
   }
 
   private callWorker<T>(
@@ -339,6 +475,54 @@ class QuireStorage {
     return this.initPromise;
   }
 
+  private async startWorker(): Promise<void> {
+    const worker = new Worker(new URL('../workers/storage.worker.ts', import.meta.url), {
+      type: 'module',
+      name: 'quire-storage-worker',
+    });
+    let ready = false;
+    worker.onmessage = (ev: MessageEvent<StorageRpcResponse>) => {
+      const { id, ok, result, error } = ev.data;
+      const entry = this.pendingRpc.get(id);
+      if (!entry) return;
+      this.pendingRpc.delete(id);
+      if (ok) entry.resolve(result);
+      else entry.reject(new Error(error || 'Storage worker RPC error'));
+    };
+    worker.onerror = (ev) => {
+      logDiagnostic('error', 'storage.worker', 'Worker runtime error', ev.message);
+      // A worker whose script never loaded can't answer 'init': fail it instead of hanging launch
+      if (!ready) {
+        const pending = [...this.pendingRpc.values()];
+        this.pendingRpc.clear();
+        pending.forEach((entry) => entry.reject(new Error(WORKER_LOAD_ERROR)));
+      }
+    };
+    this.worker = worker;
+    await this.callWorker('init');
+    ready = true;
+  }
+
+  /**
+   * The previous page (reload) or another window can hold the exclusive OPFS handles for a moment.
+   * Falling back to IndexedDB then would open an empty library, so retry transient failures.
+   */
+  private async startWorkerWithRetry(): Promise<void> {
+    for (let attempt = 0; ; attempt++) {
+      try {
+        return await this.startWorker();
+      } catch (err) {
+        // sqlite-wasm caches a failed VFS install, so every attempt needs a fresh worker
+        this.worker?.terminate();
+        this.worker = null;
+        const message = err instanceof Error ? err.message : String(err);
+        const transient = message === WORKER_LOAD_ERROR || /access handles? |AccessHandle is active|modif/i.test(message);
+        if (!transient || attempt >= LOCK_RETRY_DELAYS_MS.length) throw err;
+        await delay(LOCK_RETRY_DELAYS_MS[attempt]);
+      }
+    }
+  }
+
   private async doInit(): Promise<void> {
     if (typeof window !== 'undefined') {
       const flush = () => this.flushQueuedSettings();
@@ -355,27 +539,12 @@ class QuireStorage {
 
     if (canUseWorkerOpfs) {
       try {
-        const worker = new Worker(new URL('../workers/storage.worker.ts', import.meta.url), {
-          type: 'module',
-          name: 'quire-storage-worker',
-        });
-        worker.onmessage = (ev: MessageEvent<StorageRpcResponse>) => {
-          const { id, ok, result, error } = ev.data;
-          const entry = this.pendingRpc.get(id);
-          if (!entry) return;
-          this.pendingRpc.delete(id);
-          if (ok) entry.resolve(result);
-          else entry.reject(new Error(error || 'Storage worker RPC error'));
-        };
-        worker.onerror = (ev) => {
-          logDiagnostic('error', 'storage.worker', 'Worker runtime error', ev.message);
-        };
-        this.worker = worker;
-        await this.callWorker('init');
+        await this.startWorkerWithRetry();
         this.backend = 'sqlite-opfs';
         this.privateModeWarning = false;
         logDiagnostic('info', 'storage', 'Initialized SQLite WASM (opfs-sahpool) + OPFS worker');
         await this.migrateFromLegacyV1IfNeeded();
+        await this.recoverFallbackWrites();
         return;
       } catch (err) {
         logDiagnostic(
@@ -401,39 +570,52 @@ class QuireStorage {
       const alreadyDone = await this.callWorker<boolean>('getMeta', { key: 'migrated_v1' });
       if (alreadyDone) return;
 
-      const db = await this.openLegacyDB();
-      const readAll = <T>(storeName: string): Promise<T[]> =>
-        new Promise((resolve, reject) => {
-          const tx = db.transaction(storeName, 'readonly');
-          const req = tx.objectStore(storeName).getAll();
-          req.onsuccess = () => resolve((req.result as T[]) ?? []);
-          req.onerror = () => reject(req.error);
-        });
+      // Finished items are recorded: a retry after a partial failure must never re-import (and so
+      // revert) something the user has edited or deleted since. Nothing can be edited before init
+      // is done, so the record is due once an item failed; the batches in between only spare a
+      // long migration that gets killed from starting over.
+      const doneKey = 'migrated_v1_items';
+      const done = new Set(
+        (await this.callWorker<string[] | null>('getMeta', { key: doneKey })) ?? []
+      );
+      let failed = 0;
+      let unrecorded = 0;
+      const recordDone = async (): Promise<void> => {
+        await this.callWorker('setMeta', { key: doneKey, value: [...done] });
+        unrecorded = 0;
+      };
+      const migrateItem = async (item: string, run: () => Promise<unknown>): Promise<void> => {
+        if (done.has(item)) return;
+        try {
+          await run();
+          done.add(item);
+          if (++unrecorded >= 25) await recordDone();
+        } catch (err) {
+          failed++;
+          logDiagnostic('error', 'storage.migration', `Could not migrate ${item}; will retry`, err);
+        }
+      };
 
-      const fromStore = <T>(storeName: string, ask: (store: IDBObjectStore) => IDBRequest): Promise<T> =>
-        new Promise((resolve, reject) => {
-          const req = ask(db.transaction(storeName, 'readonly').objectStore(storeName));
-          req.onsuccess = () => resolve(req.result as T);
-          req.onerror = () => reject(req.error);
-        });
-
-      const [legacyNoteKeys, legacyFolders, legacyBlobKeys, legacySettings] = await Promise.all([
-        fromStore<IDBValidKey[]>(STORE_NOTES, (store) => store.getAllKeys()),
-        readAll<Folder>(STORE_FOLDERS),
-        fromStore<IDBValidKey[]>(STORE_BLOBS, (store) => store.getAllKeys()),
-        new Promise<Record<string, unknown> | undefined>((resolve, reject) => {
-          const tx = db.transaction(STORE_META, 'readonly');
-          const req = tx.objectStore(STORE_META).get('settings');
-          req.onsuccess = () => resolve(req.result as Record<string, unknown> | undefined);
-          req.onerror = () => reject(req.error);
-        }),
-      ]);
+      const legacyNoteKeys =
+        (await this.readLegacy<IDBValidKey[]>(STORE_NOTES, (store) => store.getAllKeys())) ?? [];
+      const legacyFolders =
+        (await this.readLegacy<Folder[]>(STORE_FOLDERS, (store) => store.getAll())) ?? [];
+      const legacyBlobKeys =
+        (await this.readLegacy<IDBValidKey[]>(STORE_BLOBS, (store) => store.getAllKeys())) ?? [];
+      const legacySettings = await this.readLegacy<Record<string, unknown>>(STORE_META, (store) =>
+        store.get('settings')
+      );
 
       // Also check legacy OPFS `/quire/blobs` directory
+      let oldBlobs: FileSystemDirectoryHandle | null = null;
       try {
         const root = await navigator.storage.getDirectory();
         const oldQuire = await root.getDirectoryHandle('quire');
-        const oldBlobs = await oldQuire.getDirectoryHandle('blobs');
+        oldBlobs = await oldQuire.getDirectoryHandle('blobs');
+      } catch {
+        // No legacy OPFS blobs directory
+      }
+      if (oldBlobs) {
         const iter = (
           oldBlobs as FileSystemDirectoryHandle & {
             entries: () => AsyncIterable<[string, FileSystemHandle]>;
@@ -441,65 +623,270 @@ class QuireStorage {
         ).entries();
         for await (const [name, handle] of iter) {
           if (handle.kind === 'file') {
-            const file = await (handle as FileSystemFileHandle).getFile();
-            const bytes = new Uint8Array(await file.arrayBuffer());
-            await this.callWorker('saveBlob', { key: name, data: bytes }, [bytes.buffer]);
+            await migrateItem(`opfs-blob:${name}`, async () => {
+              const file = await (handle as FileSystemFileHandle).getFile();
+              const bytes = new Uint8Array(await file.arrayBuffer());
+              await this.callWorker('saveBlob', { key: name, data: bytes }, [bytes.buffer]);
+            });
           }
         }
-      } catch {
-        // No legacy OPFS blobs directory
       }
 
       if (legacyNoteKeys.length > 0 || legacyFolders.length > 0 || legacySettings) {
-        // One at a time: all PDFs and recordings together can exceed an iPad tab's memory limit
-        for (const key of legacyBlobKeys) {
-          const data = await fromStore<unknown>(STORE_BLOBS, (store) => store.get(key));
-          if (data instanceof Uint8Array) {
-            await this.callWorker('saveBlob', { key: String(key), data }, [data.buffer]);
-          }
+        for (const blobKey of legacyBlobKeys) {
+          // One at a time: a library of PDFs and recordings does not fit in memory at once
+          await migrateItem(`blob:${String(blobKey)}`, async () => {
+            const value = await this.readLegacy<unknown>(STORE_BLOBS, (store) => store.get(blobKey));
+            if (!(value instanceof Uint8Array)) return;
+            // IndexedDB returned a private copy, so it can be transferred as it is
+            await this.callWorker('saveBlob', { key: String(blobKey), data: value }, [value.buffer]);
+          });
         }
+        const currentFolders = (await this.callWorker<Folder[] | null>('loadAllFolders')) ?? [];
         for (const folder of legacyFolders) {
-          await this.callWorker('saveFolder', { folder });
+          await migrateItem(`folder:${folder.id}`, async () => {
+            if (currentFolders.some((f) => f.id === folder.id)) return;
+            await this.callWorker('saveFolder', { folder });
+          });
         }
         // Also one at a time: a whole library's ink at once is just as heavy
-        for (const key of legacyNoteKeys) {
-          const note = await fromStore<NoteDocument | undefined>(STORE_NOTES, (store) => store.get(key));
-          if (note) await this.callWorker('saveNote', { note });
+        for (const noteKey of legacyNoteKeys) {
+          await migrateItem(`note:${String(noteKey)}`, async () => {
+            const note = await this.readLegacy<NoteDocument>(STORE_NOTES, (store) =>
+              store.get(noteKey)
+            );
+            if (!note) return;
+            const current = await this.callWorker<NoteDocument | null>('loadNote', {
+              noteId: note.id,
+            });
+            const editedSince =
+              current &&
+              (current.updatedAt !== note.updatedAt ||
+                current.hlc?.ts !== note.hlc?.ts ||
+                current.hlc?.counter !== note.hlc?.counter);
+            if (editedSince) return;
+            await this.callWorker('saveNote', { note });
+          });
         }
         if (legacySettings) {
-          await this.callWorker('saveSettings', {
-            settings: normalizeLoadedSettings(legacySettings),
+          await migrateItem('settings', async () => {
+            if (await this.callWorker('loadSettings')) return;
+            await this.callWorker('saveSettings', {
+              settings: normalizeLoadedSettings(legacySettings),
+            });
           });
         }
         this.migratedFromV1 = true;
         logDiagnostic(
-          'info',
+          failed > 0 ? 'warn' : 'info',
           'storage.migration',
-          `Migrated ${legacyNoteKeys.length} notes and ${legacyFolders.length} folders from quire-local-v1 to SQLite OPFS`
+          `Migrated ${legacyNoteKeys.length} notes and ${legacyFolders.length} folders from quire-local-v1 to SQLite OPFS (${failed} items failed)`
         );
       }
 
+      // Leave the flag unset after a failure so the remaining items are retried next launch
+      if (failed > 0) return await recordDone();
       await this.callWorker('setMeta', { key: 'migrated_v1', value: true });
     } catch (err) {
       logDiagnostic('warn', 'storage.migration', 'Legacy v1 migration skipped/failed', err);
     }
   }
 
+  /** The stores a write to `storeName` needs, with room for its marker when one is due. */
+  private markedStores(storeName: string): string | string[] {
+    return this.privateModeWarning ? [storeName, STORE_META] : storeName;
+  }
+
+  /** Notes a write made while SQLite was unexpectedly unavailable, for recoverFallbackWrites. */
+  private markFallbackWrite(tx: IDBTransaction, item: string): void {
+    if (!this.privateModeWarning) return;
+    tx.objectStore(STORE_META).put(Date.now(), FALLBACK_MARKER_PREFIX + item);
+    try {
+      localStorage.setItem(FALLBACK_FLAG_KEY, '1');
+    } catch {
+      // The markers stay in IndexedDB; only the automatic import on next launch is lost
+    }
+  }
+
+  /**
+   * Imports notes, folders and blobs saved in an earlier session that had to fall back to
+   * IndexedDB (locked OPFS handles, worker load failure). Never overwrites a SQLite note.
+   */
+  private async recoverFallbackWrites(): Promise<void> {
+    try {
+      if (!localStorage.getItem(FALLBACK_FLAG_KEY)) return;
+    } catch {
+      return;
+    }
+    try {
+      const keys = (
+        (await this.readLegacy<IDBValidKey[]>(STORE_META, (store) => store.getAllKeys())) ?? []
+      )
+        .map(String)
+        .filter((key) => key.startsWith(FALLBACK_MARKER_PREFIX));
+      let failed = 0;
+      for (const key of keys) {
+        const item = key.slice(FALLBACK_MARKER_PREFIX.length);
+        const id = item.slice(item.indexOf(':') + 1);
+        try {
+          if (item.startsWith('blob:')) {
+            const value = await this.readLegacy<Uint8Array>(STORE_BLOBS, (store) => store.get(id));
+            if (value) {
+              const copy = new Uint8Array(value);
+              await this.callWorker('saveBlob', { key: id, data: copy }, [copy.buffer]);
+            }
+          } else if (item.startsWith('folder:')) {
+            const folder = await this.readLegacy<Folder>(STORE_FOLDERS, (store) => store.get(id));
+            const current = (await this.callWorker<Folder[] | null>('loadAllFolders')) ?? [];
+            if (folder && !current.some((f) => f.id === id)) {
+              await this.callWorker('saveFolder', { folder });
+            }
+          } else if (item.startsWith('note:')) {
+            const note = await this.readLegacy<NoteDocument>(STORE_NOTES, (store) => store.get(id));
+            const current = note
+              ? await this.callWorker<NoteDocument | null>('loadNote', { noteId: id })
+              : null;
+            const sameVersion =
+              current?.hlc?.ts === note?.hlc?.ts && current?.hlc?.counter === note?.hlc?.counter;
+            // saveNote writes metadata before pages, so an equal version may be a half-finished
+            // import from a failed attempt: write it again
+            if (note && (!current || (sameVersion && current.updatedAt === note.updatedAt))) {
+              await this.callWorker('saveNote', { note });
+            } else if (note && current && !note.deletedAt && !sameVersion) {
+              await this.callWorker('saveNote', { note: copyRecoveredNote(note) });
+            }
+          }
+          await this.writeLegacy(STORE_META, (tx) => {
+            tx.objectStore(STORE_META).delete(key);
+          });
+        } catch (err) {
+          failed++;
+          logDiagnostic('error', 'storage.recovery', `Could not recover ${item}; will retry`, err);
+        }
+      }
+      if (failed === 0) localStorage.removeItem(FALLBACK_FLAG_KEY);
+      logDiagnostic(
+        'info',
+        'storage.recovery',
+        `Recovered ${keys.length - failed} of ${keys.length} items saved in the IndexedDB fallback`
+      );
+    } catch (err) {
+      logDiagnostic('error', 'storage.recovery', 'Fallback recovery failed; will retry', err);
+    }
+  }
+
   async pauseForLockHandoff(): Promise<void> {
-    if (this.backend === 'sqlite-opfs' && this.worker) {
-      this.forgetPersistedPages();
-      this.flushQueuedSettings();
+    this.handoffEpoch++;
+    if (!this.initPromise) return;
+    // Same await depth as every save method: saves issued just before the handoff post first,
+    // and an init still acquiring OPFS handles finishes so there is something to release.
+    await this.init();
+    if (this.backend !== 'sqlite-opfs' || !this.worker) return;
+    if (!this.resumeGate) {
+      let open = () => {};
+      const promise = new Promise<void>((resolve) => {
+        open = resolve;
+      });
+      this.resumeGate = { promise, open };
+      this.pausedAt = Date.now();
+    }
+    this.forgetPersistedPages();
+    this.flushQueuedSettings();
+    try {
       await this.callWorker('pause');
+    } catch (err) {
+      this.openResumeGate();
+      throw err;
     }
   }
 
   async resumeAfterLockHandoff(): Promise<void> {
+    const epoch = this.handoffEpoch;
+    // The other window may have written anything since the pause
     this.fallbackLibrary = null;
     this.missingThumbs.clear();
-    if (this.backend === 'sqlite-opfs' && this.worker) {
-      this.forgetPersistedPages(); // the other tab may have written since
-      await this.callWorker('resume');
+    if (!this.initPromise) return;
+    await this.init();
+    if (this.backend !== 'sqlite-opfs' || !this.worker) return;
+    this.forgetPersistedPages();
+    // The other window may still be flushing (its handles stay locked past the 350ms claim wait)
+    for (let attempt = 0; ; attempt++) {
+      try {
+        await this.callWorker('resume');
+        break;
+      } catch (err) {
+        if (attempt >= LOCK_RETRY_DELAYS_MS.length) throw err;
+        await delay(LOCK_RETRY_DELAYS_MS[attempt]);
+        if (epoch !== this.handoffEpoch) throw err;
+      }
     }
+    while (this.heldNotes.size > 0 && epoch === this.handoffEpoch) await this.flushHeldNotes(epoch);
+    if (epoch === this.handoffEpoch) this.openResumeGate();
+  }
+
+  private holdNote(note: NoteDocument, dirtyPageIds?: string[]): Promise<void> {
+    const dirty = dirtyPageIds && dirtyPageIds.length > 0 ? new Set(dirtyPageIds) : null;
+    const held = this.heldNotes.get(note.id);
+    if (held) {
+      held.note = note;
+      if (dirty && held.dirty) dirty.forEach((id) => held.dirty!.add(id));
+      // A full save skips empty pages, so list them all in case one was erased while held
+      else if (dirty || held.dirty) held.dirty = new Set(note.pages.map((p) => p.pageId));
+      return held.done;
+    }
+    let settle: (err?: unknown) => void = () => {};
+    const done = new Promise<void>((resolve, reject) => {
+      settle = (err) => (err === undefined ? resolve() : reject(err));
+    });
+    this.heldNotes.set(note.id, { note, dirty, done, settle });
+    return done;
+  }
+
+  private async flushHeldNotes(epoch: number): Promise<void> {
+    for (const [id, held] of this.heldNotes) {
+      if (epoch !== this.handoffEpoch) return;
+      const { note, dirty, settle } = held;
+      this.heldNotes.delete(id);
+      try {
+        const current = await this.callWorker<NoteDocument | null>('loadNote', { noteId: id });
+        const theirs = current && current.hlc.ts !== this.heldSavedTs.get(id) ? current : null;
+        if (theirs && theirs.hlc.ts > this.pausedAt) {
+          // The other window edited this note meanwhile: keep both versions
+          await this.callWorker('saveNote', { note: copyRecoveredNote(note) });
+        } else {
+          await this.writeNote(note, dirty ? [...dirty] : undefined);
+          this.heldSavedTs.set(id, note.hlc.ts);
+        }
+        settle();
+      } catch (err) {
+        if (epoch !== this.handoffEpoch && !this.heldNotes.has(id)) {
+          // Yielded again mid-flush: keep it for the next resume
+          this.heldNotes.set(id, held);
+          return;
+        }
+        settle(err);
+      }
+    }
+  }
+
+  /** Reads issued while another window owns the lock (e.g. launch hydration) wait for resume. */
+  private async readWorker<T>(method: string, params?: Record<string, unknown>): Promise<T> {
+    if (this.resumeGate) await this.waitWhilePaused();
+    return await this.callWorker<T>(method, params);
+  }
+
+  private openResumeGate(): void {
+    this.heldSavedTs.clear();
+    this.resumeGate?.open();
+    this.resumeGate = null;
+  }
+
+  /**
+   * Holds writes that belong to this window only (uniquely keyed blobs, live audio chunks) until
+   * it owns the OPFS lock again, instead of letting the paused worker reject and lose them.
+   */
+  private async waitWhilePaused(): Promise<void> {
+    while (this.resumeGate) await this.resumeGate.promise;
   }
 
   async ensurePersistentStorage(): Promise<boolean> {
@@ -537,7 +924,7 @@ class QuireStorage {
     let noteCount = 0;
     let blobCount = 0;
     if (this.backend === 'sqlite-opfs') {
-      const stats = await this.callWorker<{ noteCount: number; blobCount: number }>('getStats');
+      const stats = await this.readWorker<{ noteCount: number; blobCount: number }>('getStats');
       noteCount = stats.noteCount;
       blobCount = stats.blobCount;
     } else {
@@ -563,6 +950,7 @@ class QuireStorage {
     if (this.backend === 'sqlite-opfs') {
       // The buffer is transferred away, so the caller's own bytes need a copy
       const owned = bytes === data ? new Uint8Array(bytes) : bytes;
+      if (this.resumeGate) await this.waitWhilePaused();
       await this.callWorker('saveBlob', { key, data: owned }, [owned.buffer]);
       return;
     }
@@ -572,12 +960,9 @@ class QuireStorage {
   private async putFallbackBlob(key: string, bytes: Uint8Array): Promise<void> {
     // put() clones the whole underlying buffer, so only a partial view needs a compact copy first
     const exact = bytes.byteLength === bytes.buffer.byteLength ? bytes : new Uint8Array(bytes);
-    const db = await this.openLegacyDB();
-    await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(STORE_BLOBS, 'readwrite');
+    await this.writeLegacy(this.markedStores(STORE_BLOBS), (tx) => {
       tx.objectStore(STORE_BLOBS).put(exact, key);
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
+      this.markFallbackWrite(tx, `blob:${key}`);
     });
   }
 
@@ -585,6 +970,7 @@ class QuireStorage {
     await this.init();
     const bytes = chunk instanceof Blob ? new Uint8Array(await chunk.arrayBuffer()) : new Uint8Array(chunk);
     if (this.backend === 'sqlite-opfs') {
+      if (this.resumeGate) await this.waitWhilePaused();
       return await this.callWorker<number>('appendBlobChunk', { key, data: bytes }, [bytes.buffer]);
     }
     const prev = this.fallbackAudioStreams.get(key);
@@ -593,13 +979,21 @@ class QuireStorage {
     if (prev) merged.set(prev);
     merged.set(bytes, offset);
     this.fallbackAudioStreams.set(key, merged);
-    await this.putFallbackBlob(key, merged);
+    try {
+      await this.putFallbackBlob(key, merged);
+    } catch (err) {
+      // The recorder retries failed chunks; keeping this one would duplicate it
+      if (prev) this.fallbackAudioStreams.set(key, prev);
+      else this.fallbackAudioStreams.delete(key);
+      throw err;
+    }
     return merged.byteLength;
   }
 
   async finalizeBlobStream(key: string): Promise<void> {
     await this.init();
     if (this.backend === 'sqlite-opfs') {
+      if (this.resumeGate) await this.waitWhilePaused();
       await this.callWorker('finalizeBlobStream', { key });
       return;
     }
@@ -609,15 +1003,9 @@ class QuireStorage {
   async loadBlob(key: string): Promise<Uint8Array | null> {
     await this.init();
     if (this.backend === 'sqlite-opfs') {
-      return await this.callWorker<Uint8Array | null>('loadBlob', { key });
+      return await this.readWorker<Uint8Array | null>('loadBlob', { key });
     }
-    const db = await this.openLegacyDB();
-    return await new Promise<Uint8Array | null>((resolve, reject) => {
-      const tx = db.transaction(STORE_BLOBS, 'readonly');
-      const req = tx.objectStore(STORE_BLOBS).get(key);
-      req.onsuccess = () => resolve((req.result as Uint8Array) ?? null);
-      req.onerror = () => reject(req.error);
-    });
+    return (await this.readLegacy<Uint8Array>(STORE_BLOBS, (store) => store.get(key))) ?? null;
   }
 
   async deleteBlob(key: string): Promise<void> {
@@ -626,12 +1014,8 @@ class QuireStorage {
       await this.callWorker('deleteBlob', { key });
       return;
     }
-    const db = await this.openLegacyDB();
-    await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(STORE_BLOBS, 'readwrite');
+    await this.writeLegacy(STORE_BLOBS, (tx) => {
       tx.objectStore(STORE_BLOBS).delete(key);
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
     });
   }
 
@@ -650,7 +1034,7 @@ class QuireStorage {
     await this.init();
     if (this.backend === 'sqlite-opfs') {
       if (this.missingThumbs.has(pageId)) return null;
-      const bytes = await this.callWorker<Uint8Array | null>('loadThumbnail', { pageId });
+      const bytes = await this.readWorker<Uint8Array | null>('loadThumbnail', { pageId });
       if (!bytes) this.missingThumbs.add(pageId);
       return bytes;
     }
@@ -694,31 +1078,40 @@ class QuireStorage {
     this.persistedPages.clear();
   }
 
+  /** Loading the library purges expired notes in the worker: their pages are not on disk any more. */
+  private forgetPurgedNotes(remaining: NoteSummary[]): void {
+    const ids = new Set(remaining.map((n) => n.id));
+    for (const [pageId, entry] of this.persistedPages) {
+      if (!ids.has(entry.noteId)) this.persistedPages.delete(pageId);
+    }
+  }
+
+  private async writeNote(note: NoteDocument, dirtyPageIds?: string[]): Promise<void> {
+    // A full save (rename, page move, audio…) only sends pages whose content is not on disk yet;
+    // the worker already ignores pages without content.
+    const pageIds =
+      dirtyPageIds && dirtyPageIds.length > 0
+        ? note.pages.map((p) => p.pageId).filter((id) => dirtyPageIds.includes(id))
+        : note.pages.map((p) => p.pageId).filter((id) => !this.isPagePersisted(note, id));
+    const seq = ++this.pageOpSeq;
+    for (const id of pageIds) {
+      this.persistedPages.delete(id); // unknown until the worker confirms
+      this.lastPageSaveSeq.set(id, seq);
+    }
+    await this.callWorker('saveNote', { note: pickDirtyPages(note, pageIds), dirtyPageIds });
+    this.markPagesPersisted(note, pageIds, seq);
+  }
+
   async saveNote(note: NoteDocument, dirtyPageIds?: string[]): Promise<void> {
     await this.init();
     if (this.backend === 'sqlite-opfs') {
-      // A full save (rename, page move, audio…) only sends pages whose content is not on disk yet;
-      // the worker already ignores pages without content.
-      const pageIds =
-        dirtyPageIds && dirtyPageIds.length > 0
-          ? note.pages.map((p) => p.pageId).filter((id) => dirtyPageIds.includes(id))
-          : note.pages.map((p) => p.pageId).filter((id) => !this.isPagePersisted(note, id));
-      const seq = ++this.pageOpSeq;
-      for (const id of pageIds) {
-        this.persistedPages.delete(id); // unknown until the worker confirms
-        this.lastPageSaveSeq.set(id, seq);
-      }
-      await this.callWorker('saveNote', { note: pickDirtyPages(note, pageIds), dirtyPageIds });
-      this.markPagesPersisted(note, pageIds, seq);
+      if (this.resumeGate) return await this.holdNote(note, dirtyPageIds);
+      await this.writeNote(note, dirtyPageIds);
       return;
     }
-    const db = await this.openLegacyDB();
-    await new Promise<void>((resolve, reject) => {
-      this.fallbackLibrary = null;
-      const tx = db.transaction(STORE_NOTES, 'readwrite');
+    await this.writeLegacy(this.markedStores(STORE_NOTES), (tx) => {
       tx.objectStore(STORE_NOTES).put(note);
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
+      this.markFallbackWrite(tx, `note:${note.id}`);
     });
   }
 
@@ -729,10 +1122,7 @@ class QuireStorage {
       await this.callWorker('saveNoteMetadata', { summary: noteToSummary(summary) });
       return;
     }
-    const existing = await this.loadNote(summary.id);
-    if (existing) {
-      await this.saveNote({ ...existing, ...summary });
-    }
+    await this.updateLegacyNote(summary.id, (existing) => ({ ...existing, ...summary }));
   }
 
   async savePage(noteId: string, payload: PagePayload, compact = false): Promise<void> {
@@ -743,15 +1133,12 @@ class QuireStorage {
       await this.callWorker('savePage', { noteId, payload, compact });
       return;
     }
-    const existing = await this.loadNote(noteId);
-    if (existing) {
-      await this.saveNote({
-        ...existing,
-        strokesByPage: { ...existing.strokesByPage, [payload.pageId]: payload.strokes },
-        textBoxesByPage: { ...existing.textBoxesByPage, [payload.pageId]: payload.textBoxes },
-        imagesByPage: { ...existing.imagesByPage, [payload.pageId]: payload.images },
-      });
-    }
+    await this.updateLegacyNote(noteId, (existing) => ({
+      ...existing,
+      strokesByPage: { ...existing.strokesByPage, [payload.pageId]: payload.strokes },
+      textBoxesByPage: { ...existing.textBoxesByPage, [payload.pageId]: payload.textBoxes },
+      imagesByPage: { ...existing.imagesByPage, [payload.pageId]: payload.images },
+    }));
   }
 
   async updateAudioSessionCheckpoint(
@@ -762,6 +1149,7 @@ class QuireStorage {
   ): Promise<void> {
     await this.init();
     if (this.backend === 'sqlite-opfs') {
+      if (this.resumeGate) await this.waitWhilePaused();
       await this.callWorker('updateAudioSessionCheckpoint', {
         noteId,
         sessionId,
@@ -770,53 +1158,68 @@ class QuireStorage {
       });
       return;
     }
-    const existing = await this.loadNote(noteId);
-    if (existing) {
-      await this.saveNote({
-        ...existing,
-        updatedAt: Date.now(),
-        audioSessions: existing.audioSessions.map((s) =>
-          s.id === sessionId ? { ...s, durationMs, segments } : s
-        ),
-      });
-    }
+    await this.updateLegacyNote(noteId, (existing) => ({
+      ...existing,
+      updatedAt: Date.now(),
+      audioSessions: existing.audioSessions.map((s) =>
+        s.id === sessionId ? { ...s, durationMs, segments } : s
+      ),
+    }));
   }
 
   /** Walks the notes one at a time, so the library never holds every note's strokes at once. */
   private readFallbackLibrary(): Promise<LibraryRow[]> {
-    this.fallbackLibrary ??= this.openLegacyDB()
-      .then(
-        (db) =>
-          new Promise<LibraryRow[]>((resolve, reject) => {
-            const rows: LibraryRow[] = [];
-            const req = db.transaction(STORE_NOTES, 'readonly').objectStore(STORE_NOTES).openCursor();
-            req.onsuccess = () => {
-              const cursor = req.result;
-              if (!cursor) return resolve(rows);
-              const note = cursor.value as NoteDocument;
-              rows.push({ ...noteToSummary(note), textBoxesByPage: note.textBoxesByPage });
-              cursor.continue();
-            };
-            req.onerror = () => reject(req.error);
-          })
-      )
-      .catch((err) => {
-        this.fallbackLibrary = null;
-        throw err;
-      });
-    return this.fallbackLibrary;
+    // Without any IndexedDB nothing can have been stored
+    if (typeof indexedDB === 'undefined') return Promise.resolve([]);
+    if (this.fallbackLibrary) return this.fallbackLibrary;
+    const toRow = (note: NoteDocument): LibraryRow => ({
+      ...noteToSummary(note),
+      textBoxesByPage: note.textBoxesByPage,
+    });
+    const reading = this.withLegacyTx<LibraryRow[]>(STORE_NOTES, 'readonly', (tx, resolve) => {
+      const rows: LibraryRow[] = [];
+      const req = tx.objectStore(STORE_NOTES).openCursor();
+      req.onsuccess = () => {
+        const cursor = req.result;
+        if (!cursor) return resolve(rows);
+        rows.push(toRow(cursor.value as NoteDocument));
+        cursor.continue();
+      };
+    }).catch(async () => {
+      // The library must open even if the walk fails: read it in one go instead
+      const all = await this.readLegacy<NoteDocument[]>(STORE_NOTES, (store) => store.getAll());
+      return (all ?? []).map(toRow);
+    });
+    this.fallbackLibrary = reading;
+    reading.catch(() => {
+      if (this.fallbackLibrary === reading) this.fallbackLibrary = null;
+    });
+    return reading;
   }
 
   private async loadFallbackLibrary(): Promise<LibraryRow[]> {
     const all = await this.readFallbackLibrary();
-    for (const n of all.filter(isExpired)) await this.hardDeleteNote(n.id);
+    await this.purgeExpired(all);
     return all.filter((n) => !isExpired(n));
+  }
+
+  private async purgeExpired(notes: NoteSummary[]): Promise<void> {
+    for (const n of notes.filter(isExpired)) {
+      try {
+        await this.hardDeleteNote(n.id);
+      } catch (err) {
+        // Purging needs free disk space too; it must not stop the library from loading
+        logDiagnostic('warn', 'storage', 'Could not purge expired note; will retry next load', err);
+      }
+    }
   }
 
   async loadNoteSummaries(): Promise<NoteSummary[]> {
     await this.init();
     if (this.backend === 'sqlite-opfs') {
-      return await this.callWorker<NoteSummary[]>('loadNoteSummaries');
+      const rows = await this.readWorker<NoteSummary[]>('loadNoteSummaries');
+      this.forgetPurgedNotes(rows ?? []);
+      return rows;
     }
     return (await this.loadFallbackLibrary()).map(noteToSummary);
   }
@@ -824,39 +1227,25 @@ class QuireStorage {
   async loadNote(noteId: string): Promise<NoteDocument | null> {
     await this.init();
     if (this.backend === 'sqlite-opfs') {
-      const seq = ++this.pageOpSeq;
+      if (this.resumeGate) await this.waitWhilePaused();
+      const seq = ++this.pageOpSeq; // same tick as the post, so it orders this read among the saves
       const note = await this.callWorker<NoteDocument | null>('loadNote', { noteId });
       if (note) this.markPagesPersisted(note, note.pages.map((p) => p.pageId), seq);
       return note;
     }
-    const db = await this.openLegacyDB();
-    return await new Promise<NoteDocument | null>((resolve, reject) => {
-      const tx = db.transaction(STORE_NOTES, 'readonly');
-      const req = tx.objectStore(STORE_NOTES).get(noteId);
-      req.onsuccess = () => resolve((req.result as NoteDocument) ?? null);
-      req.onerror = () => reject(req.error);
-    });
+    return (await this.readLegacy<NoteDocument>(STORE_NOTES, (store) => store.get(noteId))) ?? null;
   }
 
   async loadAllNotes(): Promise<NoteDocument[]> {
     await this.init();
     if (this.backend === 'sqlite-opfs') {
-      return await this.callWorker<NoteDocument[]>('loadAllNotes');
+      const notes = await this.readWorker<NoteDocument[]>('loadAllNotes');
+      this.forgetPurgedNotes(notes ?? []);
+      return notes;
     }
-    const db = await this.openLegacyDB();
-    const all = await new Promise<NoteDocument[]>((resolve, reject) => {
-      const tx = db.transaction(STORE_NOTES, 'readonly');
-      const req = tx.objectStore(STORE_NOTES).getAll();
-      req.onsuccess = () => resolve((req.result as NoteDocument[]) ?? []);
-      req.onerror = () => reject(req.error);
-    });
-
-    const cutoff = Date.now() - 30 * 24 * 60 * 60 * 1000;
-    const expired = all.filter((n) => n.deletedAt && n.deletedAt < cutoff);
-    for (const n of expired) {
-      await this.hardDeleteNote(n.id);
-    }
-    return all.filter((n) => !n.deletedAt || n.deletedAt >= cutoff);
+    const all = (await this.readLegacy<NoteDocument[]>(STORE_NOTES, (store) => store.getAll())) ?? [];
+    await this.purgeExpired(all);
+    return all.filter((n) => !isExpired(n));
   }
 
   async hardDeleteNote(noteId: string): Promise<void> {
@@ -866,20 +1255,15 @@ class QuireStorage {
       await this.callWorker('hardDeleteNote', { noteId });
       return;
     }
-    const db = await this.openLegacyDB();
-    await new Promise<void>((resolve, reject) => {
-      this.fallbackLibrary = null;
-      const tx = db.transaction(STORE_NOTES, 'readwrite');
+    await this.writeLegacy(STORE_NOTES, (tx) => {
       tx.objectStore(STORE_NOTES).delete(noteId);
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
     });
   }
 
   async searchNoteIds(query: string): Promise<string[] | null> {
     await this.init();
     if (this.backend === 'sqlite-opfs') {
-      return await this.callWorker<string[] | null>('searchNoteIds', { query });
+      return await this.readWorker<string[] | null>('searchNoteIds', { query });
     }
     const [allNotes, allFolders] = await Promise.all([
       this.loadFallbackLibrary(),
@@ -891,7 +1275,7 @@ class QuireStorage {
   async runBlobGc(): Promise<number> {
     await this.init();
     if (this.backend === 'sqlite-opfs') {
-      return await this.callWorker<number>('runBlobGc');
+      return await this.callWorker<number>('runBlobGc', { keepSessionBlobs: true });
     }
     return 0;
   }
@@ -902,27 +1286,18 @@ class QuireStorage {
       await this.callWorker('saveFolder', { folder });
       return;
     }
-    const db = await this.openLegacyDB();
-    await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(STORE_FOLDERS, 'readwrite');
+    await this.writeLegacy(this.markedStores(STORE_FOLDERS), (tx) => {
       tx.objectStore(STORE_FOLDERS).put(folder);
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
+      this.markFallbackWrite(tx, `folder:${folder.id}`);
     });
   }
 
   async loadAllFolders(): Promise<Folder[]> {
     await this.init();
     if (this.backend === 'sqlite-opfs') {
-      return await this.callWorker<Folder[]>('loadAllFolders');
+      return await this.readWorker<Folder[]>('loadAllFolders');
     }
-    const db = await this.openLegacyDB();
-    return await new Promise<Folder[]>((resolve, reject) => {
-      const tx = db.transaction(STORE_FOLDERS, 'readonly');
-      const req = tx.objectStore(STORE_FOLDERS).getAll();
-      req.onsuccess = () => resolve((req.result as Folder[]) ?? []);
-      req.onerror = () => reject(req.error);
-    });
+    return (await this.readLegacy<Folder[]>(STORE_FOLDERS, (store) => store.getAll())) ?? [];
   }
 
   async deleteFolder(folderId: string): Promise<void> {
@@ -931,12 +1306,8 @@ class QuireStorage {
       await this.callWorker('deleteFolder', { folderId });
       return;
     }
-    const db = await this.openLegacyDB();
-    await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(STORE_FOLDERS, 'readwrite');
+    await this.writeLegacy(STORE_FOLDERS, (tx) => {
       tx.objectStore(STORE_FOLDERS).delete(folderId);
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
     });
   }
 
@@ -944,16 +1315,10 @@ class QuireStorage {
     await this.init();
     this.flushQueuedSettings();
     if (this.backend === 'sqlite-opfs') {
-      const stored = await this.callWorker<Record<string, unknown> | null>('loadSettings');
+      const stored = await this.readWorker<Record<string, unknown> | null>('loadSettings');
       return normalizeLoadedSettings(stored);
     }
-    const db = await this.openLegacyDB();
-    const stored = await new Promise<Record<string, unknown> | undefined>((resolve, reject) => {
-      const tx = db.transaction(STORE_META, 'readonly');
-      const req = tx.objectStore(STORE_META).get('settings');
-      req.onsuccess = () => resolve(req.result as Record<string, unknown> | undefined);
-      req.onerror = () => reject(req.error);
-    });
+    const stored = await this.readLegacy<Record<string, unknown>>(STORE_META, (store) => store.get('settings'));
     return normalizeLoadedSettings(stored);
   }
 
@@ -1000,12 +1365,8 @@ class QuireStorage {
       await this.callWorker('saveSettings', { settings });
       return;
     }
-    const db = await this.openLegacyDB();
-    await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(STORE_META, 'readwrite');
+    await this.writeLegacy(STORE_META, (tx) => {
       tx.objectStore(STORE_META).put({ ...settings, settingsVersion: 4 }, 'settings');
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
     });
   }
 }

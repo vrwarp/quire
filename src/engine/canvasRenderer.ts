@@ -12,6 +12,8 @@ export function resolveStrokeColor(
   tool: 'pen' | 'highlighter'
 ): string {
   if (tool === 'highlighter') return color;
+  // Imported archives are not validated: ink without a color must not take the renderer down
+  if (typeof color !== 'string') return paperTheme === 'dark' ? '#f2efe9' : '#18181b';
   const normalized = color.toLowerCase();
   if (paperTheme === 'dark') {
     if (normalized === '#18181b' || normalized === '#111827' || normalized === '#000000' || normalized === '#1e2430') {
@@ -61,7 +63,7 @@ export function drawVectorStroke(
     if (pts.length === 1) {
       ctx.fillStyle = resolvedColor;
       ctx.beginPath();
-      ctx.arc(pts[0].x, pts[0].y, stroke.width * 0.5, 0, Math.PI * 2);
+      ctx.arc(pts[0].x, pts[0].y, Math.max(0, stroke.width * 0.5), 0, Math.PI * 2);
       ctx.fill();
       ctx.restore();
       return;
@@ -282,11 +284,16 @@ interface DryLayerState {
 const dryLayerStates = new WeakMap<HTMLCanvasElement, DryLayerState>();
 const lossWatched = new WeakSet<HTMLCanvasElement>();
 
+/** Makes the next render of a dry canvas a full one, whatever it is believed to show. */
+export function forgetDryLayer(canvas: HTMLCanvasElement): void {
+  dryLayerStates.delete(canvas);
+}
+
 /** A lost backing store (GPU or memory pressure) comes back blank: the next render must be a full one. */
 function watchContextLoss(canvas: HTMLCanvasElement): void {
   if (lossWatched.has(canvas)) return;
   lossWatched.add(canvas);
-  const forget = () => dryLayerStates.delete(canvas);
+  const forget = () => forgetDryLayer(canvas);
   canvas.addEventListener?.('contextlost', forget);
   canvas.addEventListener?.('contextrestored', forget);
 }
@@ -336,6 +343,10 @@ function changedStrokes(prev: DryLayerState, next: DryLayerState): VectorStroke[
 
 /** Page-point bounds to device pixels, with room for antialiasing, clamped to the canvas. */
 function toPxRect(b: PxBounds, scale: number, pxW: number, pxH: number): PxRect | null {
+  // Unknown extent (damaged coordinates): treat it as covering everything, never as absent
+  if (Number.isNaN(b.minX + b.minY) || Number.isNaN(b.maxX + b.maxY)) {
+    return { x: 0, y: 0, w: pxW, h: pxH };
+  }
   const x0 = Math.max(0, Math.floor(b.minX * scale) - 2);
   const y0 = Math.max(0, Math.floor(b.minY * scale) - 2);
   const x1 = Math.min(pxW, Math.ceil(b.maxX * scale) + 2);
@@ -355,10 +366,11 @@ function unionBounds(
   for (const stroke of strokes) {
     if (stroke.points.length === 0) continue;
     const b = boundsOf(stroke);
-    if (b.minX < out.minX) out.minX = b.minX;
-    if (b.minY < out.minY) out.minY = b.minY;
-    if (b.maxX > out.maxX) out.maxX = b.maxX;
-    if (b.maxY > out.maxY) out.maxY = b.maxY;
+    // Math.min/max rather than comparisons: they carry a NaN through to toPxRect
+    out.minX = Math.min(out.minX, b.minX);
+    out.minY = Math.min(out.minY, b.minY);
+    out.maxX = Math.max(out.maxX, b.maxX);
+    out.maxY = Math.max(out.maxY, b.maxY);
   }
   return out;
 }
@@ -392,8 +404,17 @@ function getHighlighterScratch(pxW: number, pxH: number): HTMLCanvasElement {
   return scratch;
 }
 
+function dropHighlighterScratch(): void {
+  if (!sharedHighlighterScratch) return;
+  sharedHighlighterScratch.width = 0;
+  sharedHighlighterScratch.height = 0;
+  sharedHighlighterScratch = null;
+  clearTimeout(scratchReleaseTimer);
+}
+
 function highlighterBounds(stroke: VectorStroke): PxBounds {
-  const r = stroke.width * 0.5;
+  // Damaged imports can lack a usable width; the canvas then draws with some other line width
+  const r = stroke.width > 0 ? stroke.width * 0.5 : Infinity;
   const out = { minX: Infinity, minY: Infinity, maxX: -Infinity, maxY: -Infinity };
   for (const p of stroke.points) {
     if (p.x - r < out.minX) out.minX = p.x - r;
@@ -425,6 +446,7 @@ function sameColorOrder(prev: Map<string, unknown>, next: Map<string, unknown>):
  * Renders a page's dry Highlighter layer with single-layer non-darkening semantics (FR-INK-02):
  * Each color group is rendered at full alpha into a shared scratch buffer and composited once,
  * so overlapping passes never darken or muddy underlying dark ink / PDF text.
+ * Returns false when the browser refused a 2D context (memory pressure) and nothing was drawn.
  */
 export function renderDryHighlighterLayer(
   canvas: HTMLCanvasElement,
@@ -434,7 +456,7 @@ export function renderDryHighlighterLayer(
   scale: number,
   paperTheme: PaperTheme,
   hiddenIds?: Set<string>
-): void {
+): boolean {
   const highlighters = strokes.filter(
     (s) => s.tool === 'highlighter' && (!hiddenIds || hiddenIds.size === 0 || !hiddenIds.has(s.id))
   );
@@ -448,14 +470,16 @@ export function renderDryHighlighterLayer(
     } else {
       canvas.getContext('2d')?.clearRect(0, 0, 1, 1);
     }
-    return;
+    return true;
   }
 
   // Group by color so repeated passes of the same highlighter color stay single-layer flat alpha
   const byColor = groupByColor(highlighters);
   const next: DryLayerState = { strokes: highlighters, alphas: null, scale, paperTheme };
-  const pxW = Math.max(1, Math.round(widthPt * scale));
-  const pxH = Math.max(1, Math.round(heightPt * scale));
+  // `|| 1`: a damaged page without dimensions yields NaN, which a canvas turns into a size of 0,
+  // and drawing a 0-size scratch buffer throws
+  const pxW = Math.max(1, Math.round(widthPt * scale)) || 1;
+  const pxH = Math.max(1, Math.round(heightPt * scale)) || 1;
   let region: PxRect | null = { x: 0, y: 0, w: pxW, h: pxH };
   if (canvas.width !== pxW || canvas.height !== pxH) {
     canvas.width = pxW;
@@ -470,16 +494,25 @@ export function renderDryHighlighterLayer(
     if (changed) region = toPxRect(unionBounds(changed, highlighterBounds), scale, pxW, pxH);
   }
   const ctx = canvas.getContext('2d');
-  if (!ctx) return;
+  if (!ctx) return false;
+  if (sharedHighlighterScratch?.getContext('2d')?.isContextLost?.()) {
+    // Compositing a dead scratch buffer would paint nothing and still look like a success. Its
+    // restore event is not tied to the page canvases, so start over with a new one on the retry.
+    dropHighlighterScratch();
+    return false;
+  }
   if (!region) {
     dryLayerStates.set(canvas, next);
-    return;
+    return true;
   }
   ctx.clearRect(region.x, region.y, region.w, region.h);
 
   const scratch = getHighlighterScratch(pxW, pxH);
   const sctx = scratch.getContext('2d');
-  if (!sctx) return;
+  if (!sctx) {
+    dropHighlighterScratch();
+    return false;
+  }
   dryLayerStates.set(canvas, next);
 
   for (const [color, group] of byColor.entries()) {
@@ -507,7 +540,7 @@ export function renderDryHighlighterLayer(
       if (!r || !rectsOverlap(r, area)) continue;
       sctx.beginPath();
       if (pts.length === 1) {
-        sctx.arc(pts[0].x, pts[0].y, stroke.width * 0.5, 0, Math.PI * 2);
+        sctx.arc(pts[0].x, pts[0].y, Math.max(0, stroke.width * 0.5), 0, Math.PI * 2);
         sctx.fill();
         continue;
       }
@@ -525,6 +558,7 @@ export function renderDryHighlighterLayer(
     ctx.drawImage(scratch, x, y, w, h, x, y, w, h);
     ctx.restore();
   }
+  return true;
 }
 
 /**
@@ -541,8 +575,8 @@ export function appendDryPenStroke(
 ): boolean {
   if (stroke.tool !== 'pen') return false;
   const state = dryLayerStates.get(canvas);
-  const pxW = Math.max(1, Math.round(widthPt * scale));
-  const pxH = Math.max(1, Math.round(heightPt * scale));
+  const pxW = Math.max(1, Math.round(widthPt * scale)) || 1;
+  const pxH = Math.max(1, Math.round(heightPt * scale)) || 1;
   if (canvas.width !== pxW || canvas.height !== pxH) {
     return false;
   }
@@ -586,6 +620,7 @@ function dryPenOpacity(
 
 /**
  * Renders a page's dry Pen layer with optional audio replay ghosting.
+ * Returns false when the browser refused a 2D context (memory pressure) and nothing was drawn.
  */
 export function renderDryPenLayer(
   canvas: HTMLCanvasElement,
@@ -599,7 +634,7 @@ export function renderDryPenLayer(
     replaySessionId?: string | null;
     replayTimeMs?: number;
   }
-): void {
+): boolean {
   const penStrokes = strokes.filter(
     (s) => s.tool === 'pen' && (!options?.hiddenIds || !options.hiddenIds.has(s.id))
   );
@@ -613,7 +648,7 @@ export function renderDryPenLayer(
     } else {
       canvas.getContext('2d')?.clearRect(0, 0, 1, 1);
     }
-    return;
+    return true;
   }
 
   const next: DryLayerState = {
@@ -624,8 +659,8 @@ export function renderDryPenLayer(
     scale,
     paperTheme,
   };
-  const pxW = Math.max(1, Math.round(widthPt * scale));
-  const pxH = Math.max(1, Math.round(heightPt * scale));
+  const pxW = Math.max(1, Math.round(widthPt * scale)) || 1;
+  const pxH = Math.max(1, Math.round(heightPt * scale)) || 1;
   let region: PxRect | null = { x: 0, y: 0, w: pxW, h: pxH };
   let partial = false;
   if (canvas.width !== pxW || canvas.height !== pxH) {
@@ -640,9 +675,9 @@ export function renderDryPenLayer(
     }
   }
   const ctx = canvas.getContext('2d');
-  if (!ctx) return;
+  if (!ctx) return false;
   dryLayerStates.set(canvas, next);
-  if (!region) return;
+  if (!region) return true;
   ctx.clearRect(region.x, region.y, region.w, region.h);
 
   ctx.save();
@@ -670,4 +705,5 @@ export function renderDryPenLayer(
     fillPenGeometry(ctx, getPenGeometry(stroke));
   }
   ctx.restore();
+  return true;
 }

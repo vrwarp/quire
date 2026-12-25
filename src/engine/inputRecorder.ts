@@ -26,6 +26,7 @@ import {
   type InputTraceMeta,
   type InputTypeCodeValue,
 } from './inputRecorderProtocol';
+import { logDiagnostic } from './diagnostics';
 
 type SafariGestureEvent = Event & { scale?: number; clientX?: number; clientY?: number };
 
@@ -44,11 +45,12 @@ export class InputTraceRecorder {
   private idleFlushTimer = 0;
 
   private reqSeq = 1;
-  private pendingStats = new Map<number, (stats: InputRecorderStats) => void>();
+  private pendingStats = new Map<number, (stats: InputRecorderStats | null) => void>();
   private pendingExport = new Map<
     number,
-    (res: { blob: Blob; filename: string; recordCount: number }) => void
+    (res: { blob: Blob; filename: string; recordCount: number } | null) => void
   >();
+  private workerFailureLogged = false;
 
   get isActive(): boolean {
     return this.active;
@@ -89,13 +91,37 @@ export class InputTraceRecorder {
               recordCount: msg.recordCount,
             });
           }
+        } else if (msg.type === 'export-error') {
+          logDiagnostic('error', 'inputRecorder', 'Input trace export failed', msg.message);
+          const cb = this.pendingExport.get(msg.reqId);
+          this.pendingExport.delete(msg.reqId);
+          cb?.(null);
         }
+      };
+      // Fires when the worker script cannot load (offline with a stale cache) or start
+      worker.onerror = (ev) => {
+        if (this.worker === worker) this.dropFailedWorker(worker, ev.message);
       };
       this.worker = worker;
       return worker;
     } catch {
       return null;
     }
+  }
+
+  /** Nothing will ever answer from this worker: settle its callers and let the next use start anew. */
+  private dropFailedWorker(worker: Worker, message: string | undefined): void {
+    if (!this.workerFailureLogged) {
+      // Once only: the settings dialog polls, and repeats would push real entries out of the log
+      this.workerFailureLogged = true;
+      logDiagnostic('error', 'inputRecorder', 'Input recorder worker failed', message);
+    }
+    worker.terminate();
+    this.worker = null;
+    const waiting = [...this.pendingStats.values(), ...this.pendingExport.values()];
+    this.pendingStats.clear();
+    this.pendingExport.clear();
+    for (const settle of waiting) settle(null);
   }
 
   attach(target: HTMLElement, getContextFlags: () => number): void {
@@ -185,7 +211,12 @@ export class InputTraceRecorder {
   }
 
   flush(): void {
-    if (this.writeCount === 0 || !this.worker) return;
+    if (this.writeCount === 0) return;
+    if (!this.worker) {
+      // The worker failed: start the chunk over instead of counting past the end of the buffer
+      if (this.writeCount >= CHUNK_CAPACITY) this.writeCount = 0;
+      return;
+    }
     const count = this.writeCount;
     const bufToSend = this.activeBuf;
     this.activeBuf =
@@ -220,7 +251,14 @@ export class InputTraceRecorder {
   async getStats(): Promise<InputRecorderStats | null> {
     // Settings asks for stats every time it opens. Without a trace there is nothing to report, so
     // do not leave a worker (thread, JS heap, open file handle) running for the rest of the session.
-    if (!this.worker && typeof Worker !== 'undefined' && (await this.hasNoStoredTrace())) {
+    // While recording, a missing worker is one that failed: start it again instead.
+    if (
+      !this.worker &&
+      !this.active &&
+      typeof Worker !== 'undefined' &&
+      typeof navigator.storage?.getDirectory === 'function' &&
+      (await this.hasNoStoredTrace())
+    ) {
       if (!this.worker) {
         return {
           backend: 'opfs',

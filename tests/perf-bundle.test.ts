@@ -229,12 +229,12 @@ describe('Service worker caching tiers', () => {
       request: {
         method: 'POST',
         url: `${origin}/quire/?share-target=1`,
-        formData: async () => ({ get: () => file }),
+        formData: async () => ({ getAll: () => [file] }),
       },
       respondWith: (r: Promise<Response>) => (response = r),
     });
     expect((await response).status).toBe(303);
-    const staged = sw.store.get(`${origin}/quire/__shared_file__`)!;
+    const staged = [...sw.store].find(([k]) => k.startsWith(`${origin}/quire/__shared_file__-`))![1];
     expect(staged.headers.get('Content-Type')).toBe('application/pdf');
     expect(staged.headers.get('X-Quire-File-Name')).toBe('n%20o.pdf');
     expect(await staged.text()).toBe('%PDF-1.7 shared');

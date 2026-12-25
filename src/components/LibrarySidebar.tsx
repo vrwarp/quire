@@ -101,16 +101,42 @@ export function computeLibraryStats(notes: NoteSummary[], prev?: LibraryStats | 
   };
 }
 
-/** Live folders grouped by parent, preserving `folders` order within each group. */
+/**
+ * Groups live folders by the parent they are listed under, so that each one appears exactly once.
+ * Folders whose parent is missing (interrupted delete, partial restore), that form a parent cycle,
+ * or that are nested deeper than 5 levels are listed at top level instead of vanishing.
+ */
 export function groupFoldersByParent(folders: Folder[]): ReadonlyMap<string | null, Folder[]> {
+  const live = folders.filter((f) => !f.deletedAt);
+  const liveIds = new Set(live.map((f) => f.id));
   const byParent = new Map<string | null, Folder[]>();
-  for (const f of folders) {
-    if (f.deletedAt) continue;
+  for (const f of live) {
     const siblings = byParent.get(f.parentId);
     if (siblings) siblings.push(f);
     else byParent.set(f.parentId, [f]);
   }
-  return byParent;
+  const roots: Folder[] = [];
+  const tree = new Map<string | null, Folder[]>([[null, roots]]);
+  const placed = new Set<string>();
+  const placeAtTop = (root: Folder) => {
+    if (placed.has(root.id)) return;
+    placed.add(root.id);
+    roots.push(root);
+    let level = [root];
+    for (let depth = 1; depth < 5 && level.length > 0; depth++) {
+      const next: Folder[] = [];
+      for (const parent of level) {
+        const children = (byParent.get(parent.id) ?? []).filter((f) => !placed.has(f.id));
+        children.forEach((c) => placed.add(c.id));
+        tree.set(parent.id, children);
+        next.push(...children);
+      }
+      level = next;
+    }
+  };
+  live.filter((f) => !f.parentId || !liveIds.has(f.parentId)).forEach(placeAtTop);
+  live.forEach(placeAtTop);
+  return tree;
 }
 
 interface FolderRowProps {
@@ -305,8 +331,12 @@ const NewFolderSection = memo(function NewFolderSection({
     e.preventDefault();
     const trimmed = folderName.trim();
     if (!trimmed) return;
-    if (getFolderDepth(folderParentId, folders) >= 5) return;
-    onCreateFolder(trimmed, folderParentId, folderColor);
+    // The remembered parent may have been deleted since it was picked
+    const parentId = folders.some((f) => f.id === folderParentId && !f.deletedAt)
+      ? folderParentId
+      : null;
+    if (getFolderDepth(parentId, folders) >= 5) return;
+    onCreateFolder(trimmed, parentId, folderColor);
     setFolderName('');
     setCreatingFolder(false);
   };

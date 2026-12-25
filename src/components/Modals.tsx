@@ -1,5 +1,5 @@
 import { memo } from './memo';
-import { useEffect, useRef, useState } from 'preact/hooks';
+import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
 import {
   ArrowDown,
   ArrowUp,
@@ -38,6 +38,7 @@ import {
   buildDiagnosticsReport,
   clearDiagnostics,
   getDiagnostics,
+  logDiagnostic,
   subscribeDiagnostics,
 } from '../engine/diagnostics';
 import { inputTraceRecorder } from '../engine/inputRecorder';
@@ -148,6 +149,11 @@ export function WelcomeSheet({
 /* ============================================================================
    2. Page Manager Modal (CUJ 3 / FR-PDF-04 / FR-INK-07) with Cached Thumbnails
    ============================================================================ */
+/** The opener's page index is a snapshot: pages can be deleted while a modal is up. */
+function clampPageIndex(index: number, pageCount: number): number {
+  return Math.max(0, Math.min(index, pageCount - 1));
+}
+
 const MAX_PAGE_THUMBS = 60;
 /** Small on purpose: thumbnail reads share the storage worker with note saves. */
 const THUMB_LOAD_CONCURRENCY = 3;
@@ -159,6 +165,10 @@ function cachedThumbUrls(pages: PageDescriptor[]): Record<string, string> {
     if (url) urls[p.pageId] = url;
   }
   return urls;
+}
+
+function withoutUrls(urls: Record<string, string>, excluded: Set<string>): Record<string, string> {
+  return Object.fromEntries(Object.entries(urls).filter(([, url]) => !excluded.has(url)));
 }
 
 /**
@@ -173,6 +183,7 @@ interface PageCardActions {
   onDuplicatePage: (index: number) => void;
   onMovePage: (fromIndex: number, toIndex: number) => void;
   onDeletePage: (index: number) => void;
+  onThumbError: (url: string) => void;
 }
 
 /**
@@ -222,6 +233,7 @@ const PageThumbCard = memo(function PageThumbCard({
             src={thumbUrl}
             decoding="async"
             alt={`Page ${index + 1} preview`}
+            onError={() => actionsRef.current.onThumbError(thumbUrl)}
             style={{
               position: 'absolute',
               inset: 0,
@@ -298,7 +310,7 @@ const PageThumbCard = memo(function PageThumbCard({
 
 export function PageManagerModal({
   note,
-  activePageIndex,
+  activePageIndex: openedAtIndex,
   onClose,
   onJumpToPage,
   onInsertPageAfter,
@@ -322,50 +334,76 @@ export function PageManagerModal({
     applyToAll: boolean
   ) => void;
 }) {
+  const activePageIndex = clampPageIndex(openedAtIndex, note.pages.length);
   const [newTpl, setNewTpl] = useState<PaperTemplate>('lined');
   const [newTheme, setNewTheme] = useState<PaperTheme>('cream');
   const [thumbUrls, setThumbUrls] = useState(() => cachedThumbUrls(note.pages));
   // Pages with nothing stored: asking the storage worker again after every page op is wasted I/O.
   // One generated while open is still picked up, because it lands in the in-memory cache.
   const noThumbRef = useRef(new Set<string>());
+  const brokenUrlsRef = useRef(new Set<string>());
   const actions: PageCardActions = {
     onClose,
     onJumpToPage,
     onDuplicatePage,
     onMovePage,
     onDeletePage,
+    onThumbError: (url) => {
+      brokenUrlsRef.current.add(url);
+      setThumbUrls((prev) => withoutUrls(prev, brokenUrlsRef.current));
+    },
   };
   const actionsRef = useRef(actions);
   actionsRef.current = actions;
 
   useEffect(() => {
     let active = true;
-    let frame = 0;
-    const next = cachedThumbUrls(note.pages);
+    const { pages } = note;
+    const loaded: Record<string, string> = {};
     const noThumb = noThumbRef.current;
-    const missing = note.pages
-      .slice(0, MAX_PAGE_THUMBS)
-      .filter((p) => !next[p.pageId] && !noThumb.has(p.pageId));
-    setThumbUrls(next);
+    let frame = 0;
 
-    // Publish thumbnails as they arrive (at most once per frame) instead of after the last one.
-    const publish = () => {
-      frame = 0;
-      if (active) setThumbUrls({ ...next });
-    };
-    const loadNext = async (): Promise<void> => {
-      for (let p = missing.shift(); active && p; p = missing.shift()) {
-        const url = await loadThumbUrl(p.pageId);
-        if (!url) {
-          noThumb.add(p.pageId);
-          continue;
-        }
-        if (!active) return;
-        next[p.pageId] = url;
-        if (!frame) frame = requestAnimationFrame(publish);
+    // Regenerating a thumbnail revokes its old URL, so prefer what the cache holds right now.
+    const publish = () =>
+      setThumbUrls(withoutUrls({ ...loaded, ...cachedThumbUrls(pages) }, brokenUrlsRef.current));
+    publish();
+    const cached = cachedThumbUrls(pages);
+    const missing = pages
+      .slice(0, MAX_PAGE_THUMBS)
+      .filter((p) => !cached[p.pageId] && !noThumb.has(p.pageId));
+
+    // Show thumbnails as they arrive (at most once per frame) instead of after the last one.
+    let dirty = false;
+    const schedulePublish = () => {
+      if (frame) {
+        dirty = true;
+        return;
       }
+      publish();
+      frame = requestAnimationFrame(() => {
+        frame = 0;
+        if (dirty) {
+          dirty = false;
+          schedulePublish();
+        }
+      });
     };
-    for (let i = 0; i < THUMB_LOAD_CONCURRENCY; i++) void loadNext();
+    const loadOne = async (): Promise<boolean> => {
+      const p = active ? missing.shift() : undefined;
+      if (!p) return false;
+      const url = await loadThumbUrl(p.pageId);
+      if (url) loaded[p.pageId] = url;
+      else noThumb.add(p.pageId);
+      if (active && (url || missing.length === 0)) schedulePublish();
+      return true;
+    };
+    const loadRest = async (): Promise<void> => {
+      while (await loadOne());
+    };
+    // One read first, then several at once: a sheet closed right away costs a single read.
+    void loadOne().then(() => {
+      for (let i = 0; i < THUMB_LOAD_CONCURRENCY; i++) void loadRest();
+    });
     return () => {
       active = false;
       cancelAnimationFrame(frame);
@@ -483,7 +521,7 @@ export function PageManagerModal({
    ============================================================================ */
 export function ExportModal({
   note,
-  activePageIndex,
+  activePageIndex: openedAtIndex,
   onClose,
   onToast,
 }: {
@@ -492,11 +530,15 @@ export function ExportModal({
   onClose: () => void;
   onToast: (msg: string) => void;
 }) {
+  const activePageIndex = clampPageIndex(openedAtIndex, note.pages.length);
   const [includeBg, setIncludeBg] = useState(true);
   const [rangeMode, setRangeMode] = useState<'all' | 'current' | 'custom'>('all');
   const [customRange, setCustomRange] = useState(`1-${note.pages.length}`);
   const [busy, setBusy] = useState(false);
   const [progress, setProgress] = useState<{ pct: number; label: string } | null>(null);
+  // Exports keep running after the sheet closes; a finished one must not close a sheet opened since.
+  const openRef = useRef(true);
+  useLayoutEffect(() => () => void (openRef.current = false), []);
   const canShareFiles =
     typeof navigator !== 'undefined' && typeof navigator.share === 'function';
 
@@ -504,12 +546,13 @@ export function ExportModal({
     if (rangeMode === 'all') return note.pages.map((_, i) => i);
     if (rangeMode === 'current') return [activePageIndex];
     const indices = new Set<number>();
-    for (const part of customRange.split(',')) {
+    // Smart punctuation and pasted text use en/em dashes: "1–10" must not export page 1 alone.
+    for (const part of customRange.replace(/[\u2010-\u2015\u2212]/g, '-').split(',')) {
       const trimmed = part.trim();
       if (trimmed.includes('-')) {
         const [a, b] = trimmed.split('-').map((n) => parseInt(n.trim(), 10));
         if (!Number.isNaN(a) && !Number.isNaN(b)) {
-          // Clamp first: a typo like "1-9999999999" must not spin the main thread.
+          // Clamp before iterating: "1-999999999" must not spin the main thread.
           const last = Math.min(Math.max(a, b), note.pages.length);
           for (let i = Math.max(Math.min(a, b), 1); i <= last; i++) indices.add(i - 1);
         }
@@ -533,9 +576,10 @@ export function ExportModal({
         pageIndices: parseRange(),
         onProgress: (pct, label) => setProgress({ pct, label }),
       });
-      await shareOrDownloadFile(bytes, `${safeName}.pdf`, 'application/pdf', preferShare);
+      const outcome: string = await shareOrDownloadFile(bytes, `${safeName}.pdf`, 'application/pdf', preferShare);
+      if (outcome === 'cancelled') return; // share sheet dismissed: nothing was saved
       onToast(`Exported crisp Vector PDF (${(bytes.byteLength / 1024).toFixed(1)} KB)`);
-      onClose();
+      if (openRef.current) onClose();
     } catch (err) {
       onToast(`PDF export failed: ${(err as Error).message}`);
     } finally {
@@ -550,9 +594,10 @@ export function ExportModal({
     try {
       const { exportPageToPng, shareOrDownloadFile } = await import('../engine/exportEngine');
       const blob = await exportPageToPng(note, activePageIndex, includeBg);
-      await shareOrDownloadFile(blob, `${safeName}_page_${activePageIndex + 1}.png`, 'image/png', preferShare);
+      const outcome: string = await shareOrDownloadFile(blob, `${safeName}_page_${activePageIndex + 1}.png`, 'image/png', preferShare);
+      if (outcome === 'cancelled') return; // share sheet dismissed: nothing was saved
       onToast(`Exported Page ${activePageIndex + 1} as 2x PNG`);
-      onClose();
+      if (openRef.current) onClose();
     } catch (err) {
       onToast(`PNG export failed: ${(err as Error).message}`);
     } finally {
@@ -565,11 +610,19 @@ export function ExportModal({
     setBusy(true);
     setProgress({ pct: 10, label: 'Streaming .quire package…' });
     try {
-      const { exportNoteToQuireBundle, shareOrDownloadFile } = await import('../engine/exportEngine');
+      const { exportNoteToQuireBundle, describeArchiveOmissions, shareOrDownloadFile } = await import(
+        '../engine/exportEngine'
+      );
       const bytes = await exportNoteToQuireBundle(note, (pct, label) => setProgress({ pct, label }));
-      await shareOrDownloadFile(bytes, `${safeName}.quire`, 'application/zip', preferShare);
-      onToast(`Exported lossless .quire archive (${(bytes.byteLength / 1024).toFixed(1)} KB)`);
-      onClose();
+      const omissions = describeArchiveOmissions();
+      const outcome: string = await shareOrDownloadFile(bytes, `${safeName}.quire`, 'application/zip', preferShare);
+      if (outcome === 'cancelled') return; // share sheet dismissed: nothing was saved
+      onToast(
+        omissions
+          ? `Exported .quire archive WITHOUT ${omissions}`
+          : `Exported lossless .quire archive (${(bytes.byteLength / 1024).toFixed(1)} KB)`
+      );
+      if (openRef.current) onClose();
     } catch (err) {
       onToast(`.quire export failed: ${(err as Error).message}`);
     } finally {
@@ -739,6 +792,12 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
 }
 
+// iPad Safari asks before it reads a blob download; revoking while that prompt is up fails the save.
+const DOWNLOAD_URL_TTL_MS = 60_000;
+
+// A restore outlives the sheet that started it, so a reopened Settings must still see it running.
+let restoreJob: Promise<void> | null = null;
+
 /** Owns the 2 s stats poll so a tick re-renders this small panel, not the whole Settings sheet. */
 function InputTracePanel({
   recording,
@@ -750,6 +809,7 @@ function InputTracePanel({
   statsRef: { current: InputRecorderStats | null };
 }) {
   const [traceBusy, setTraceBusy] = useState(false);
+  const [traceError, setTraceError] = useState<string | null>(null);
   const [traceStats, setTraceStats] = useState<InputRecorderStats | null>(null);
 
   const updateStats = (next: InputRecorderStats) => {
@@ -794,9 +854,13 @@ function InputTracePanel({
 
   const handleDownloadInputTrace = async () => {
     setTraceBusy(true);
+    setTraceError(null);
     try {
       const res = await inputTraceRecorder.exportTrace({ fingerDrawMode }, true);
-      if (!res) return;
+      if (!res) {
+        setTraceError('The trace could not be read. Please try again.');
+        return;
+      }
       const url = URL.createObjectURL(res.blob);
       const a = document.createElement('a');
       a.href = url;
@@ -804,9 +868,11 @@ function InputTracePanel({
       document.body.appendChild(a);
       a.click();
       a.remove();
-      window.setTimeout(() => URL.revokeObjectURL(url), 4000);
+      window.setTimeout(() => URL.revokeObjectURL(url), DOWNLOAD_URL_TTL_MS);
       const nextStats = await inputTraceRecorder.getStats();
       if (nextStats) updateStats(nextStats);
+    } catch (err) {
+      setTraceError(`The trace could not be exported: ${(err as Error).message}`);
     } finally {
       setTraceBusy(false);
     }
@@ -861,6 +927,11 @@ function InputTracePanel({
           Clear Trace
         </button>
       </div>
+      {traceError && (
+        <p role="alert" style={{ margin: 0, fontSize: '12px', color: 'var(--danger)' }}>
+          {traceError}
+        </p>
+      )}
     </div>
   );
 }
@@ -990,13 +1061,34 @@ export function SettingsModal({
   onPickLocalBackupFolder: () => Promise<void>;
   onClose: () => void;
 }) {
-  const [busy, setBusy] = useState(false);
+  const [busy, setBusy] = useState(restoreJob !== null);
+  const [restoreError, setRestoreError] = useState<string | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   // Written by InputTracePanel; only read when exporting the diagnostics log.
   const traceStatsRef = useRef<InputRecorderStats | null>(null);
   const [showDiag, setShowDiag] = useState(false);
   const canShare = typeof navigator !== 'undefined' && typeof navigator.share === 'function';
   const canPickFolder = typeof window !== 'undefined' && 'showDirectoryPicker' in window;
+
+  // Layout effect: a passive one runs after paint, and a job that settles before then would be missed.
+  useLayoutEffect(() => {
+    void restoreJob?.finally(() => setBusy(false));
+  }, []);
+
+  const handleRestore = (file: File) => {
+    setBusy(true);
+    setRestoreError(null);
+    const job = onImportFullBackup(file)
+      .catch((err: unknown) => {
+        logDiagnostic('error', 'import', 'Could not read backup file', err);
+        setRestoreError(`Restore failed: ${(err as Error).message}`);
+      })
+      .finally(() => {
+        restoreJob = null;
+        setBusy(false);
+      });
+    restoreJob = job;
+  };
 
   const handleDownloadDiag = () => {
     const json = buildDiagnosticsReport({ storageHealth, inputTraceStats: traceStatsRef.current });
@@ -1008,7 +1100,7 @@ export function SettingsModal({
     document.body.appendChild(a);
     a.click();
     a.remove();
-    window.setTimeout(() => URL.revokeObjectURL(url), 4000);
+    window.setTimeout(() => URL.revokeObjectURL(url), DOWNLOAD_URL_TTL_MS);
   };
 
   return (
@@ -1279,7 +1371,12 @@ export function SettingsModal({
 
               <label
                 class="btn-secondary"
-                style={{ cursor: 'pointer', fontSize: '12.5px', textAlign: 'center' }}
+                style={{
+                  cursor: busy ? 'default' : 'pointer',
+                  opacity: busy ? 0.5 : undefined,
+                  fontSize: '12.5px',
+                  textAlign: 'center',
+                }}
               >
                 <Upload size={15} /> Restore / Merge .quire Backup (Conflict-Safe)
                 <input
@@ -1287,16 +1384,26 @@ export function SettingsModal({
                   type="file"
                   accept=".quire,application/zip"
                   style={{ display: 'none' }}
+                  disabled={busy}
                   onChange={(e) => {
                     const file = (e.target as HTMLInputElement).files?.[0];
-                    if (file) {
-                      setBusy(true);
-                      void onImportFullBackup(file).finally(() => setBusy(false));
+                    if (file && !restoreJob) {
+                      // The picker also offers .zip, but importing goes by the file name.
+                      handleRestore(
+                        /\.(quire|pdf)$/i.test(file.name)
+                          ? file
+                          : new File([file], `${file.name}.quire`, { type: file.type })
+                      );
                     }
                     (e.target as HTMLInputElement).value = '';
                   }}
                 />
               </label>
+              {restoreError && (
+                <div role="alert" style={{ fontSize: '12px', color: 'var(--danger)' }}>
+                  {restoreError}
+                </div>
+              )}
 
               {settings.backup.lastBackupAt && (
                 <div style={{ fontSize: '11.5px', color: 'var(--text-secondary)' }}>
@@ -1385,6 +1492,7 @@ export function SettingsModal({
                   type="button"
                   class="btn-primary"
                   style={{ fontSize: '12px', padding: '5px 10px', flex: 1 }}
+                  disabled={busy} // applying reloads the page and would cut a backup/restore short
                   onClick={onApplyPwaUpdate}
                 >
                   <RefreshCw size={13} /> Update Quire Now
@@ -1444,10 +1552,11 @@ export function PasswordModal({
 }: {
   fileName: string;
   errorMessage?: string | null;
-  onSubmit: (password: string) => void;
+  onSubmit: (password: string) => void | Promise<void>;
   onCancel: () => void;
 }) {
   const [password, setPassword] = useState('');
+  const [unlocking, setUnlocking] = useState(false);
 
   return (
     <div class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="pw-modal-title">
@@ -1472,7 +1581,10 @@ export function PasswordModal({
         <form
           onSubmit={(e) => {
             e.preventDefault();
-            onSubmit(password);
+            // Unlock + import takes seconds: a second submit would import the PDF twice.
+            if (unlocking) return;
+            setUnlocking(true);
+            void Promise.resolve(onSubmit(password)).finally(() => setUnlocking(false));
           }}
           style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}
         >
@@ -1495,8 +1607,13 @@ export function PasswordModal({
             <button type="button" class="btn-secondary" onClick={onCancel}>
               Cancel
             </button>
-            <button id="btn-submit-pdf-password" type="submit" class="btn-primary">
-              Unlock &amp; Import
+            <button
+              id="btn-submit-pdf-password"
+              type="submit"
+              class="btn-primary"
+              disabled={unlocking}
+            >
+              {unlocking ? 'Unlocking…' : <>Unlock &amp; Import</>}
             </button>
           </div>
         </form>

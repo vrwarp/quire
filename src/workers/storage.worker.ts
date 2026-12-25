@@ -59,6 +59,10 @@ let paused = false;
 // indexed note. Built on first use; dropped with the connection since another tab may write.
 let ftsRowids: Map<string, number> | null = null;
 
+const SQLITE_ERROR = 1; // e.g. no such table
+const SQLITE_IOERR = 10;
+const SQLITE_CORRUPT = 11;
+
 let quireRootDir: FileSystemDirectoryHandle | null = null;
 let pagesDir: FileSystemDirectoryHandle | null = null;
 let walDir: FileSystemDirectoryHandle | null = null;
@@ -67,6 +71,10 @@ let thumbsDir: FileSystemDirectoryHandle | null = null;
 
 // Open SyncAccessHandles for active streaming audio appends (closed cleanly on pause/finalize)
 const openAudioHandles = new Map<string, { handle: SyncHandle; offset: number }>();
+
+// Blobs written or read since launch. A blob is stored before the note that references it is saved,
+// and undo can bring back an image that no saved note references: GC must leave these alone.
+const sessionBlobKeys = new Set<string>();
 
 async function ensureOpfsDirs(): Promise<void> {
   if (quireRootDir && pagesDir && walDir && blobsDir && thumbsDir) return;
@@ -94,8 +102,10 @@ async function writeOpfsSync(
   })) as FileHandleWithSync;
   const sah = await fh.createSyncAccessHandle();
   try {
-    sah.truncate(0);
-    sah.write(bytes, { at: 0 });
+    // Overwrite in place and trim afterwards: truncating first would destroy the previous content
+    // when the write then fails (disk full) or the app is killed.
+    writeFully(sah, bytes, 0);
+    sah.truncate(bytes.byteLength);
     sah.flush();
   } finally {
     sah.close();
@@ -112,18 +122,54 @@ async function appendOpfsSync(
   })) as FileHandleWithSync;
   const sah = await fh.createSyncAccessHandle();
   try {
-    const size = sah.getSize();
-    sah.write(bytes, { at: size });
-    sah.flush();
+    // A kill mid-append leaves a torn frame at the tail. The replay scan stops there, so anything
+    // appended after it would be unreadable: resume at the exact offset the scan can still reach.
+    const size = findWalAppendOffset(sah);
+    if (size < sah.getSize()) sah.truncate(size);
+    try {
+      writeFully(sah, bytes, size);
+      sah.flush();
+    } catch (err) {
+      try {
+        sah.truncate(size);
+      } catch {
+        // The next append re-validates the tail
+      }
+      throw err;
+    }
     return size + bytes.byteLength;
   } finally {
     sah.close();
   }
 }
 
+/** `write()` may store fewer bytes than asked when the disk fills up: treat that as a failure. */
+function writeFully(sah: SyncHandle, bytes: Uint8Array, at: number): void {
+  const written = sah.write(bytes, { at });
+  if (typeof written === 'number' && written < bytes.byteLength) {
+    throw new Error(`Storage full: wrote ${written} of ${bytes.byteLength} bytes`);
+  }
+}
+
+/** Walks the `[len][checksum][payload]` records exactly like `decodeLatestWalFrame` does. */
+function findWalAppendOffset(sah: SyncHandle): number {
+  const total = sah.getSize();
+  const header = new Uint8Array(8);
+  const view = new DataView(header.buffer);
+  let offset = 0;
+  while (offset + 8 <= total) {
+    if (sah.read(header, { at: offset }) < 8) break;
+    const len = view.getUint32(0, true);
+    if (len === 0 || offset + 8 + len > total) break;
+    offset += 8 + len;
+  }
+  return offset;
+}
+
 async function readOpfsSync(
   dir: FileSystemDirectoryHandle,
   fileName: string,
+  strict = false,
   /** Given the first 12 bytes and the file size, how many bytes to read (default: all). */
   readLength?: (prefix: Uint8Array, size: number) => number
 ): Promise<Uint8Array | null> {
@@ -144,7 +190,9 @@ async function readOpfsSync(
     } finally {
       sah.close();
     }
-  } catch {
+  } catch (err) {
+    // Only a missing file means "no data": a locked or failing file must not pass for an empty one
+    if (strict && (err as { name?: string } | null)?.name !== 'NotFoundError') throw err;
     return null;
   }
 }
@@ -242,27 +290,77 @@ function initSchema(): void {
 
 function openCatalogDb(): void {
   if (db) return;
+  ftsRowids = null; // another tab, or the rollback of a hot journal, may have changed the index
   db = new sahPool.OpfsSAHPoolDb('/catalog.sqlite');
-  initSchema();
+  try {
+    initSchema();
+  } catch (err) {
+    // Never keep a half-initialized connection: it would also block pauseVfs()
+    const broken = db;
+    db = null;
+    broken.close();
+    throw err;
+  }
+}
+
+const LOCK_RETRY_MS = 150;
+const LOCK_RETRY_TIMEOUT_MS = 6000;
+
+/**
+ * Another tab may still be flushing before it yields, and WebKit releases the handles of a reloaded
+ * page only once its old worker is gone. Failing right away would strand this tab on an empty
+ * IndexedDB fallback library, so wait for the lock (every other error fails immediately).
+ */
+async function retryWhileLocked<T>(acquire: () => Promise<T>): Promise<T> {
+  const deadline = Date.now() + LOCK_RETRY_TIMEOUT_MS;
+  for (;;) {
+    try {
+      return await acquire();
+    } catch (err) {
+      const name = (err as { name?: string } | null)?.name;
+      const locked = name === 'NoModificationAllowedError' || name === 'InvalidStateError';
+      if (!locked || Date.now() >= deadline) throw err;
+      await new Promise((resolve) => setTimeout(resolve, LOCK_RETRY_MS));
+    }
+  }
 }
 
 function closeAllStreamingHandles(): void {
-  for (const [, entry] of openAudioHandles) {
+  for (const key of openAudioHandles.keys()) {
     try {
-      entry.handle.flush();
-      entry.handle.close();
+      closeStreamingHandle(key);
     } catch {
-      // ignore
+      // Every appended chunk was flushed already
     }
   }
-  openAudioHandles.clear();
+}
+
+/** Always releases the exclusive lock, even when the final flush fails. */
+function closeStreamingHandle(key: string): void {
+  const entry = openAudioHandles.get(key);
+  if (!entry) return;
+  openAudioHandles.delete(key);
+  try {
+    entry.handle.flush();
+  } finally {
+    entry.handle.close();
+  }
 }
 
 function inTransaction(fn: () => void): void {
+  // Not db.transaction(): after an I/O error SQLite has already rolled back, and the failing
+  // ROLLBACK would replace the error code that runRpc needs to reopen the catalog.
   try {
-    db.transaction(fn);
+    db.exec('BEGIN');
+    fn();
+    db.exec('COMMIT');
   } catch (err) {
     ftsRowids = null; // Rolled back: the map may hold rowids that no longer exist
+    try {
+      db.exec('ROLLBACK');
+    } catch {
+      // Rolled back already
+    }
     throw err;
   }
 }
@@ -286,7 +384,32 @@ function deleteNoteFts(noteId: string): void {
   rowids.delete(noteId);
 }
 
+/** The search index is derived data: damage to it must never fail the save of a note. */
 function rebuildNoteFts(noteId: string): void {
+  try {
+    writeNoteFts(noteId);
+  } catch (err) {
+    ftsRowids = null;
+    console.warn(`Search index update failed for note ${noteId}`, err);
+  }
+}
+
+/**
+ * For use inside a transaction: a passing error (disk full, I/O) rolls everything back so that a
+ * retry re-indexes, but a missing or corrupt index must not block a rename or a delete forever.
+ */
+function reindexNote(noteId: string): void {
+  try {
+    writeNoteFts(noteId);
+  } catch (err) {
+    const code = ((err ?? {}) as { resultCode?: number }).resultCode ?? 0;
+    if ((code & 0xff) !== SQLITE_ERROR && (code & 0xff) !== SQLITE_CORRUPT) throw err;
+    ftsRowids = null;
+    console.warn(`Search index is damaged: note ${noteId} not re-indexed`, err);
+  }
+}
+
+function writeNoteFts(noteId: string): void {
   const row = db.selectObject(
     `SELECT n.title, n.tags_json, n.folder_id, f.name AS folder_name
      FROM notes n
@@ -341,19 +464,35 @@ function rebuildNoteFts(noteId: string): void {
   getFtsRowids().set(noteId, Number(db.selectValue('SELECT last_insert_rowid()')));
 }
 
+/** A stored `null` (from a malformed import) must not reach the UI as a list. */
+function parseList<T>(json: unknown): T[] {
+  const list: unknown = JSON.parse(String(json || '[]'));
+  return Array.isArray(list) ? (list as T[]) : [];
+}
+
+/** Rejects notes that would crash the library on every launch once they are stored. */
+function assertStorableNote(note: NoteSummary): void {
+  const pagesOk =
+    Array.isArray(note?.pages) &&
+    note.pages.every((p) => p && typeof p.pageId === 'string' && p.source && typeof p.source === 'object');
+  if (!pagesOk || typeof note.id !== 'string') {
+    throw new Error('Invalid note data: damaged page list');
+  }
+}
+
 function rowToSummary(row: Record<string, unknown>): NoteSummary {
   return {
     id: String(row.id),
     title: String(row.title),
     folderId: (row.folder_id as string | null) ?? null,
-    tags: JSON.parse(String(row.tags_json || '[]')) as string[],
+    tags: parseList<string>(row.tags_json),
     isFavorite: Boolean(row.is_favorite),
     scrollDirection: (row.scroll_direction as NoteSummary['scrollDirection']) || 'vertical',
     createdAt: Number(row.created_at),
     updatedAt: Number(row.updated_at),
     deletedAt: row.deleted_at === null || row.deleted_at === undefined ? null : Number(row.deleted_at),
-    pages: JSON.parse(String(row.pages_json || '[]')) as PageDescriptor[],
-    audioSessions: JSON.parse(String(row.audio_sessions_json || '[]')) as AudioSession[],
+    pages: parseList<PageDescriptor>(row.pages_json),
+    audioSessions: parseList<AudioSession>(row.audio_sessions_json),
     hlc: JSON.parse(String(row.hlc_json || '{"ts":0,"counter":0,"deviceId":"local"}')),
   };
 }
@@ -379,15 +518,15 @@ function upsertNoteRow(summary: NoteSummary): void {
       summary.id,
       summary.title,
       summary.folderId,
-      JSON.stringify(summary.tags),
+      JSON.stringify(summary.tags ?? []),
       summary.isFavorite ? 1 : 0,
       summary.scrollDirection,
       summary.createdAt,
       summary.updatedAt,
       summary.deletedAt ?? null,
       JSON.stringify(summary.pages),
-      JSON.stringify(summary.audioSessions),
-      JSON.stringify(summary.hlc),
+      JSON.stringify(summary.audioSessions ?? []),
+      JSON.stringify(summary.hlc ?? { ts: 0, counter: 0, deviceId: 'local' }),
     ],
   });
 }
@@ -406,25 +545,34 @@ function collectBlobKeysFromNote(
   return keys;
 }
 
-async function loadPagePayload(pageId: string): Promise<PagePayload> {
+async function loadPagePayload(pageId: string, salvage = false): Promise<PagePayload> {
   await ensureOpfsDirs();
   // Check WAL first for uncompacted latest frames
-  const walBytes = await readOpfsSync(walDir!, `${pageId}.wal`);
+  const walBytes = await readOpfsSync(walDir!, `${pageId}.wal`, true);
   if (walBytes && walBytes.byteLength > 0) {
     const walDecoded = decodeLatestWalFrame(walBytes);
     if (walDecoded) return walDecoded;
   }
-  const qbinBytes = await readOpfsSync(pagesDir!, `${pageId}.qbin`);
+  const qbinBytes = await readOpfsSync(pagesDir!, `${pageId}.qbin`, true);
   if (qbinBytes && qbinBytes.byteLength > 0) {
-    return decodePageQbin(qbinBytes);
+    try {
+      return decodePageQbin(qbinBytes);
+    } catch (err) {
+      if (!salvage) throw err;
+      // One damaged page must not lock the user out of the rest of the note. Keep the damaged bytes
+      // aside, because the next save of this page replaces the file.
+      console.error(`Page ${pageId} is damaged and opens blank`, err);
+      await writeOpfsSync(pagesDir!, `${pageId}.corrupt`, qbinBytes);
+    }
   }
   return { pageId, strokes: [], textBoxes: [], images: [] };
 }
 
+/** Damaged pages open blank here (see loadPagePayload); unreadable ones still fail the load. */
 async function hydrateNote(summary: NoteSummary): Promise<NoteDocument> {
   const payloads = new Map<string, PagePayload>();
   await forEachConcurrent([...new Set(summary.pages.map((p) => p.pageId))], async (pageId) => {
-    payloads.set(pageId, await loadPagePayload(pageId));
+    payloads.set(pageId, await loadPagePayload(pageId, true));
   });
   const strokesByPage: NoteDocument['strokesByPage'] = {};
   const textBoxesByPage: NoteDocument['textBoxesByPage'] = {};
@@ -448,30 +596,60 @@ function isEmptyPayload(payload: PagePayload): boolean {
 
 async function writePageFiles(payload: PagePayload, compact: boolean): Promise<void> {
   await ensureOpfsDirs();
+  // Always log the new content first. Replacing or deleting the snapshot is not atomic, and the WAL
+  // outranks the snapshot on load: a kill before the final WAL delete must replay this payload,
+  // never a torn snapshot or an older frame.
+  const qbin = encodePageQbin(payload);
+  const walSize = await appendOpfsSync(walDir!, `${payload.pageId}.wal`, encodeWalFrame(qbin));
   if (isEmptyPayload(payload) && compact) {
     // Empty page has no ink/text/images: remove any stale files instead of writing empty .qbin
     await deleteOpfsFile(pagesDir!, `${payload.pageId}.qbin`);
     await deleteOpfsFile(walDir!, `${payload.pageId}.wal`);
-  } else {
-    const qbin = encodePageQbin(payload);
-    if (compact) {
-      await writeOpfsSync(pagesDir!, `${payload.pageId}.qbin`, qbin);
-      await deleteOpfsFile(walDir!, `${payload.pageId}.wal`);
-    } else {
-      const frame = encodeWalFrame(qbin);
-      const newSize = await appendOpfsSync(walDir!, `${payload.pageId}.wal`, frame);
-      if (newSize > 32 * 1024) {
-        await writeOpfsSync(pagesDir!, `${payload.pageId}.qbin`, qbin);
-        await deleteOpfsFile(walDir!, `${payload.pageId}.wal`);
-      }
-    }
+  } else if (compact || walSize > 32 * 1024) {
+    await writeOpfsSync(pagesDir!, `${payload.pageId}.qbin`, qbin);
+    await deleteOpfsFile(walDir!, `${payload.pageId}.wal`);
   }
 }
 
+/**
+ * Writes the pages, carrying on past a failing one, then indexes those that reached the disk.
+ * Returns the failures, for the caller to throw once everything else is safe.
+ */
+async function writePages(
+  noteId: string,
+  payloads: PagePayload[],
+  compact: boolean
+): Promise<unknown[]> {
+  const failures: unknown[] = [];
+  const failedIds = new Set<string>();
+  await forEachConcurrent(payloads, async (payload) => {
+    try {
+      await writePageFiles(payload, compact);
+    } catch (err) {
+      failures.push(err);
+      failedIds.add(payload.pageId);
+    }
+  });
+  try {
+    indexPages(noteId, payloads.filter((p) => !failedIds.has(p.pageId)), failedIds);
+  } catch (err) {
+    failures.push(err);
+  }
+  return failures;
+}
+
 /** Indexes pages whose files are already on disk, in one transaction, then the note's FTS row. */
-function indexPages(noteId: string, payloads: PagePayload[]): void {
-  if (payloads.length > 0) {
+function indexPages(noteId: string, payloads: PagePayload[], failedIds: Set<string>): void {
+  if (payloads.length > 0 || failedIds.size > 0) {
     inTransaction(() => {
+      for (const pageId of failedIds) {
+        // Its WAL frame may have been stored: without a row, a later full save would take the page
+        // for never stored and leave erased ink on disk
+        db.exec({
+          sql: "INSERT OR IGNORE INTO page_index(page_id, note_id, plain_text) VALUES (?, ?, '')",
+          bind: [pageId, noteId],
+        });
+      }
       for (const payload of payloads) {
         const plainText = payload.textBoxes.map((b) => b.plainText).filter(Boolean).join('\n');
         if (plainText || !isEmptyPayload(payload)) {
@@ -500,12 +678,14 @@ function indexPages(noteId: string, payloads: PagePayload[]): void {
  * ends where the points start decodes to the same page with empty strokes.
  */
 async function loadPageImages(pageId: string): Promise<PagePayload['images']> {
-  const walBytes = await readOpfsSync(walDir!, `${pageId}.wal`);
+  await ensureOpfsDirs();
+  // Strict: a page that cannot be read right now must not look like one without images
+  const walBytes = await readOpfsSync(walDir!, `${pageId}.wal`, true);
   if (walBytes && walBytes.byteLength > 0) {
     const walDecoded = decodeLatestWalFrame(walBytes);
     if (walDecoded) return walDecoded.images;
   }
-  const head = await readOpfsSync(pagesDir!, `${pageId}.qbin`, (prefix, size) => {
+  const head = await readOpfsSync(pagesDir!, `${pageId}.qbin`, true, (prefix, size) => {
     if (size < 12) return size;
     const metaLen = new DataView(prefix.buffer).getUint32(8, true);
     return Math.min(size, Math.ceil((12 + metaLen) / 4) * 4);
@@ -513,10 +693,48 @@ async function loadPageImages(pageId: string): Promise<PagePayload['images']> {
   return head && head.byteLength > 0 ? decodePageQbin(head).images : [];
 }
 
+function listPageIds(sql: string, noteId: string): string[] {
+  const rows: Array<{ pages_json: string }> = db.selectObjects(sql, [noteId]);
+  return rows.flatMap((r) => parseList<PageDescriptor>(r.pages_json).map((p) => p.pageId));
+}
+
+/** Lets the next GC reclaim the blobs of a note that is about to be deleted for good. */
+async function releaseSessionBlobs(noteId: string): Promise<void> {
+  if (sessionBlobKeys.size === 0) return;
+  const row = db.selectObject('SELECT pages_json, audio_sessions_json FROM notes WHERE id = ?', [
+    noteId,
+  ]);
+  if (!row) return;
+  try {
+    const pages = parseList<PageDescriptor>(row.pages_json);
+    const audioSessions = parseList<AudioSession>(row.audio_sessions_json);
+    for (const k of collectBlobKeysFromNote(pages, audioSessions)) sessionBlobKeys.delete(k);
+    for (const p of pages) {
+      for (const img of await loadPageImages(p.pageId)) sessionBlobKeys.delete(img.blobKey);
+    }
+  } catch {
+    // Unreadable note: its blobs stay until a later launch
+  }
+}
+
+/** Housekeeping: a failure purges nothing more and must not fail the delete or launch that ran it. */
 async function runBlobGc(): Promise<number> {
+  try {
+    return await purgeUnreferencedBlobs(true);
+  } catch (err) {
+    console.warn('Blob GC skipped: could not read every note', err);
+    return 0;
+  }
+}
+
+async function purgeUnreferencedBlobs(keepSessionBlobs: boolean): Promise<number> {
   await ensureOpfsDirs();
   const tracked: Array<{ blob_key: string }> = db.selectObjects('SELECT blob_key FROM blob_refs');
-  const orphans = new Set(tracked.map((row) => row.blob_key));
+  const orphans = new Set(
+    tracked
+      .map((row) => row.blob_key)
+      .filter((k) => !openAudioHandles.has(k) && !(keepSessionBlobs && sessionBlobKeys.has(k)))
+  );
   // Text- and ink-only libraries have no blobs: skip parsing every note's metadata
   if (orphans.size === 0) return 0;
   const pageIds = new Set<string>();
@@ -524,8 +742,8 @@ async function runBlobGc(): Promise<number> {
     'SELECT id, pages_json, audio_sessions_json FROM notes'
   );
   for (const row of allNoteRows) {
-    const pages = JSON.parse(String(row.pages_json || '[]')) as PageDescriptor[];
-    const audioSessions = JSON.parse(String(row.audio_sessions_json || '[]')) as AudioSession[];
+    const pages = parseList<PageDescriptor>(row.pages_json);
+    const audioSessions = parseList<AudioSession>(row.audio_sessions_json);
     for (const k of collectBlobKeysFromNote(pages, audioSessions)) orphans.delete(k);
     for (const p of pages) pageIds.add(p.pageId);
   }
@@ -562,12 +780,14 @@ async function handleRpc(method: string, params: Record<string, unknown> = {}): 
         }),
         dirsReady,
       ]);
-      sahPool = await sqlite3.installOpfsSAHPoolVfs({
+      const poolOptions = {
         name: 'quire-sahpool',
         directory: '/quire-sqlite-v2',
         initialCapacity: 8,
         preserveOnInitFailure: true,
-      });
+        forceReinitIfPreviouslyFailed: true, // otherwise a retry only gets the cached rejection
+      };
+      sahPool = await retryWhileLocked(() => sqlite3.installOpfsSAHPoolVfs(poolOptions));
     }
     await dirsReady;
     openCatalogDb();
@@ -592,8 +812,9 @@ async function handleRpc(method: string, params: Record<string, unknown> = {}): 
   }
 
   if (method === 'resume') {
-    if (paused && sahPool) {
-      await sahPool.unpauseVfs();
+    // `!db` also covers a pause that failed half-way after closing the database
+    if ((paused || !db) && sahPool) {
+      await retryWhileLocked(() => sahPool.unpauseVfs());
       openCatalogDb();
       paused = false;
     }
@@ -675,7 +896,7 @@ async function handleRpc(method: string, params: Record<string, unknown> = {}): 
           'SELECT id FROM notes WHERE folder_id = ?',
           [f.id]
         );
-        for (const n of affected) rebuildNoteFts(n.id);
+        for (const n of affected) reindexNote(n.id);
       });
       return true;
     }
@@ -693,7 +914,12 @@ async function handleRpc(method: string, params: Record<string, unknown> = {}): 
         [cutoff]
       );
       for (const ex of expired) {
-        await handleRpc('hardDeleteNote', { noteId: ex.id, skipGc: true });
+        try {
+          await handleRpc('hardDeleteNote', { noteId: ex.id, skipGc: true });
+        } catch (err) {
+          // Retried on the next launch: the library itself must still load
+          console.warn(`Could not purge expired note ${ex.id}`, err);
+        }
       }
       if (expired.length > 0) {
         await runBlobGc();
@@ -722,25 +948,46 @@ async function handleRpc(method: string, params: Record<string, unknown> = {}): 
 
     case 'saveNoteMetadata': {
       const summary = params.summary as NoteSummary;
+      assertStorableNote(summary);
       upsertNoteRow(summary);
       rebuildNoteFts(summary.id);
       return true;
     }
 
     case 'savePage': {
+      if (!db) throw new Error('Storage is paused: page not saved');
       const noteId = String(params.noteId);
       const payload = params.payload as PagePayload;
       const compact = Boolean(params.compact);
-      await writePageFiles(payload, compact);
-      indexPages(noteId, [payload]);
+      const failures = await writePages(noteId, [payload], compact);
+      if (failures.length > 0) throw failures[0];
       return true;
     }
 
     case 'saveNote': {
       const note = params.note as NoteDocument;
+      assertStorableNote(note);
+      // While paused the other tab owns the page files: writing ours would overwrite its newer ink
+      if (!db) throw new Error('Storage is paused: note not saved');
       const dirtyPageIds = params.dirtyPageIds as string[] | undefined;
-      upsertNoteRow(note);
+      // One failing step must not discard the ink of the remaining pages: callers do not resend it
+      const failures: unknown[] = [];
       const dirty = dirtyPageIds && dirtyPageIds.length > 0 ? new Set(dirtyPageIds) : null;
+      // Pages with stored content (page_index only keeps rows of non-empty pages). A full save must
+      // also write those that are empty now, or erased ink comes back on the next load.
+      const storedPageIds = new Set<string>();
+      try {
+        upsertNoteRow(note);
+        if (!dirty) {
+          const stored: Array<{ page_id: string }> = db.selectObjects(
+            'SELECT page_id FROM page_index WHERE note_id = ?',
+            [note.id]
+          );
+          for (const r of stored) storedPageIds.add(r.page_id);
+        }
+      } catch (err) {
+        failures.push(err);
+      }
       const targets = new Map<string, PagePayload>();
       for (const { pageId } of note.pages) {
         const payload: PagePayload = {
@@ -749,21 +996,15 @@ async function handleRpc(method: string, params: Record<string, unknown> = {}): 
           textBoxes: note.textBoxesByPage[pageId] ?? [],
           images: note.imagesByPage[pageId] ?? [],
         };
-        if (dirty ? dirty.has(pageId) : !isEmptyPayload(payload)) targets.set(pageId, payload);
+        const wanted = dirty
+          ? dirty.has(pageId)
+          : !isEmptyPayload(payload) ||
+            // Absent content means "unchanged" (the facade leaves out pages already on disk)
+            (note.strokesByPage[pageId] !== undefined && storedPageIds.has(pageId));
+        if (wanted) targets.set(pageId, payload);
       }
-      const written = new Set<string>();
-      try {
-        await forEachConcurrent([...targets.values()], async (payload) => {
-          await writePageFiles(payload, !dirtyPageIds);
-          written.add(payload.pageId);
-        });
-      } finally {
-        // Also on failure (e.g. quota): pages that did reach disk must stay indexed
-        indexPages(
-          note.id,
-          [...targets.values()].filter((payload) => written.has(payload.pageId))
-        );
-      }
+      failures.push(...(await writePages(note.id, [...targets.values()], !dirtyPageIds)));
+      if (failures.length > 0) throw failures[0];
       return true;
     }
 
@@ -774,7 +1015,7 @@ async function handleRpc(method: string, params: Record<string, unknown> = {}): 
       const segments = params.segments as AudioSession['segments'];
       const row = db.selectObject('SELECT audio_sessions_json FROM notes WHERE id = ?', [noteId]);
       if (!row) return false;
-      const sessions = JSON.parse(String(row.audio_sessions_json || '[]')) as AudioSession[];
+      const sessions = parseList<AudioSession>(row.audio_sessions_json);
       const updated = sessions.map((s) =>
         s.id === sessionId ? { ...s, durationMs, segments } : s
       );
@@ -788,20 +1029,32 @@ async function handleRpc(method: string, params: Record<string, unknown> = {}): 
     case 'hardDeleteNote': {
       const noteId = String(params.noteId);
       const skipGc = Boolean(params.skipGc);
+      await releaseSessionBlobs(noteId);
       const pageRows: Array<{ page_id: string }> = db.selectObjects(
         'SELECT page_id FROM page_index WHERE note_id = ?',
         [noteId]
       );
+      const pageIds = new Set(pageRows.map((p) => p.page_id));
+      // page_index has no rows for blank pages, but those can own a WAL file and a thumbnail
+      for (const pid of listPageIds('SELECT pages_json FROM notes WHERE id = ?', noteId)) {
+        pageIds.add(pid);
+      }
+      // Page files are keyed by page id only and a sync conflict copy shares the ids of the
+      // original note: never delete ink that another note still uses.
+      for (const pid of listPageIds('SELECT pages_json FROM notes WHERE id != ?', noteId)) {
+        pageIds.delete(pid);
+      }
       await ensureOpfsDirs();
-      await forEachConcurrent(pageRows, async (p) => {
-        await deleteOpfsFile(pagesDir!, `${p.page_id}.qbin`);
-        await deleteOpfsFile(walDir!, `${p.page_id}.wal`);
-        await deleteOpfsFile(thumbsDir!, `${p.page_id}.webp`);
+      await forEachConcurrent([...pageIds], async (pid) => {
+        await deleteOpfsFile(pagesDir!, `${pid}.qbin`);
+        await deleteOpfsFile(pagesDir!, `${pid}.corrupt`);
+        await deleteOpfsFile(walDir!, `${pid}.wal`);
+        await deleteOpfsFile(thumbsDir!, `${pid}.webp`);
       });
       inTransaction(() => {
         db.exec({ sql: 'DELETE FROM page_index WHERE note_id = ?', bind: [noteId] });
-        deleteNoteFts(noteId);
         db.exec({ sql: 'DELETE FROM notes WHERE id = ?', bind: [noteId] });
+        reindexNote(noteId); // only removes the entry now
       });
       if (!skipGc) {
         await runBlobGc();
@@ -841,7 +1094,17 @@ async function handleRpc(method: string, params: Record<string, unknown> = {}): 
       await ensureOpfsDirs();
       const key = String(params.key);
       const data = params.data as Uint8Array;
-      await writeOpfsSync(blobsDir!, key, data);
+      sessionBlobKeys.add(key);
+      try {
+        await writeOpfsSync(blobsDir!, key, data);
+      } catch (err) {
+        // Without a blob_refs row GC would never find the partial file, and it holds the quota
+        // that ran out. An already tracked blob keeps its file.
+        if (!db.selectObject('SELECT 1 AS x FROM blob_refs WHERE blob_key = ?', [key])) {
+          await deleteOpfsFile(blobsDir!, key);
+        }
+        throw err;
+      }
       db.exec({
         sql: `INSERT INTO blob_refs(blob_key, ref_count, byte_size)
               VALUES (?, 1, ?)
@@ -855,6 +1118,7 @@ async function handleRpc(method: string, params: Record<string, unknown> = {}): 
       await ensureOpfsDirs();
       const key = String(params.key);
       const chunk = params.data as Uint8Array;
+      sessionBlobKeys.add(key);
       let entry = openAudioHandles.get(key);
       if (!entry) {
         const fh = (await blobsDir!.getFileHandle(sanitizeFileKey(key), {
@@ -864,32 +1128,54 @@ async function handleRpc(method: string, params: Record<string, unknown> = {}): 
         entry = { handle, offset: handle.getSize() };
         openAudioHandles.set(key, entry);
       }
-      entry.handle.write(chunk, { at: entry.offset });
+      try {
+        writeFully(entry.handle, chunk, entry.offset);
+        entry.handle.flush();
+      } catch (err) {
+        // Drop the partial chunk and the handle: a handle that WebKit invalidated in the background
+        // fails forever, whereas the next chunk can reopen the file and keep recording.
+        try {
+          entry.handle.truncate(entry.offset);
+        } catch {
+          // Handle is dead
+        }
+        try {
+          closeStreamingHandle(key);
+        } catch {
+          // Report the write error instead
+        }
+        throw err;
+      }
+      const previousEnd = entry.offset;
       entry.offset += chunk.byteLength;
-      entry.handle.flush();
-      db.exec({
-        sql: `INSERT INTO blob_refs(blob_key, ref_count, byte_size)
-              VALUES (?, 1, ?)
-              ON CONFLICT(blob_key) DO UPDATE SET byte_size = excluded.byte_size`,
-        bind: [key, entry.offset],
-      });
+      try {
+        db.exec({
+          sql: `INSERT INTO blob_refs(blob_key, ref_count, byte_size)
+                VALUES (?, 1, ?)
+                ON CONFLICT(blob_key) DO UPDATE SET byte_size = excluded.byte_size`,
+          bind: [key, entry.offset],
+        });
+      } catch (err) {
+        // A failed append is repeated (by runRpc and by the recorder): take the chunk out again,
+        // because storing it twice would corrupt the audio.
+        entry.offset = previousEnd;
+        entry.handle.truncate(previousEnd);
+        entry.handle.flush();
+        throw err;
+      }
       return entry.offset;
     }
 
     case 'finalizeBlobStream': {
       const key = String(params.key);
-      const entry = openAudioHandles.get(key);
-      if (entry) {
-        entry.handle.flush();
-        entry.handle.close();
-        openAudioHandles.delete(key);
-      }
+      closeStreamingHandle(key);
       return true;
     }
 
     case 'loadBlob': {
       await ensureOpfsDirs();
       const key = String(params.key);
+      sessionBlobKeys.add(key);
       // If currently open for streaming, flush and read from its handle
       const open = openAudioHandles.get(key);
       if (open) {
@@ -926,11 +1212,13 @@ async function handleRpc(method: string, params: Record<string, unknown> = {}): 
     case 'loadThumbnail': {
       await ensureOpfsDirs();
       const pageId = String(params.pageId);
-      return await readOpfsSync(thumbsDir!, `${pageId}.webp`);
+      // Strict: the facade remembers `null` as "has no preview"
+      return await readOpfsSync(thumbsDir!, `${pageId}.webp`, true);
     }
 
     case 'runBlobGc': {
-      return await runBlobGc();
+      // Explicit request: failures are reported. The app always asks to keep this session's blobs.
+      return await purgeUnreferencedBlobs(Boolean(params.keepSessionBlobs));
     }
 
     case 'getStats': {
@@ -944,6 +1232,50 @@ async function handleRpc(method: string, params: Record<string, unknown> = {}): 
 
     default:
       throw new Error(`Unknown storage RPC method: ${method}`);
+  }
+}
+
+let reopening: Promise<void> | null = null;
+
+/** Overlapping thumbnail reads share one reopen instead of closing each other's catalog. */
+function reopenStorage(): Promise<void> {
+  reopening ??= doReopenStorage().finally(() => {
+    reopening = null;
+  });
+  return reopening;
+}
+
+/** Drops every OPFS handle and opens the catalog again (SQLite rolls back a hot journal itself). */
+async function doReopenStorage(): Promise<void> {
+  closeAllStreamingHandles();
+  try {
+    db?.close();
+  } catch {
+    // The connection is unusable either way
+  }
+  db = null;
+  sahPool.pauseVfs();
+  await retryWhileLocked(() => sahPool.unpauseVfs());
+  openCatalogDb();
+}
+
+/**
+ * The browser can invalidate long-lived SyncAccessHandles behind our back (iPadOS suspends the app
+ * and restarts its storage process). SQLite then answers every call with SQLITE_IOERR until the
+ * handles are acquired again, so reopen once and repeat the request.
+ */
+async function runRpc(method: string, params?: Record<string, unknown>): Promise<unknown> {
+  const isLifecycle = method === 'init' || method === 'pause' || method === 'resume';
+  if (isLifecycle || paused || !sahPool) return await handleRpc(method, params);
+  if (!db) await reopenStorage();
+  try {
+    return await handleRpc(method, params);
+  } catch (err) {
+    const { resultCode } = (err ?? {}) as { resultCode?: number };
+    if (resultCode === undefined || (resultCode & 0xff) !== SQLITE_IOERR) throw err;
+    console.warn(`Storage I/O error during ${method}: reopening the catalog`, err);
+    await reopenStorage();
+    return await handleRpc(method, params);
   }
 }
 
@@ -963,7 +1295,7 @@ self.onmessage = (ev: MessageEvent<StorageRpcRequest>) => {
   const { id, method, params } = ev.data;
   const run = async () => {
     try {
-      const result = await handleRpc(method, params);
+      const result = await runRpc(method, params);
       const transfer: Transferable[] = [];
       if (result instanceof Uint8Array && result.byteLength > 0) {
         transfer.push(result.buffer);

@@ -291,12 +291,15 @@ describe('storage worker note loads', () => {
     expect(await rpc('loadAllNotes')).toEqual([loaded]);
   });
 
-  it('closes every handle before reporting a corrupt page', async () => {
+  it('closes every handle and keeps the bytes of a corrupt page, which opens blank', async () => {
     const note = makeNote('corrupt', 12);
     await rpc('saveNote', { note });
     (dir('pages').entries.get('corrupt_p1.qbin') as FakeFile).data[0] ^= 0xff;
-    await expect(rpc('loadNote', { noteId: 'corrupt' })).rejects.toThrow('invalid magic');
+    const loaded = await rpc<NoteDocument>('loadNote', { noteId: 'corrupt' });
     expect(opfs.open).toBe(0);
+    expect(loaded.strokesByPage.corrupt_p1).toEqual([]);
+    expect(loaded.strokesByPage.corrupt_p2).toEqual(note.strokesByPage.corrupt_p2);
+    expect(dir('pages').entries.has('corrupt_p1.corrupt')).toBe(true);
   });
 });
 

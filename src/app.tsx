@@ -32,7 +32,7 @@ import {
   quireStorage,
   searchNotes,
 } from './engine/storage';
-import { diffDirtyPageIds, differsOnlyInClock, mergeDirtyPages } from './engine/notePersistence';
+import { diffDirtyPageIds, differsOnlyInClock } from './engine/notePersistence';
 import { generateOrderKey } from './engine/inkMath';
 import { pdfEngine } from './engine/pdfEngine';
 import { getPaperTemplateSvgDataUri } from './engine/paperTemplate';
@@ -46,6 +46,8 @@ import {
 } from './engine/theme';
 import { AudioSyncRecorder, formatDuration, type RecordingState } from './engine/audio';
 import { WindowLockCoordinator } from './engine/windowLock';
+import { NoteSaveQueue } from './engine/noteSaveQueue';
+import { clearSaveJournal, recoverSaveJournal, writeSaveJournal } from './engine/saveJournal';
 import { getCachedThumbUrl, loadThumbUrl } from './engine/thumbnails';
 import {
   attachOsFileHandlers,
@@ -75,6 +77,7 @@ function parseNoteIdFromHash(): string | null {
 
 export function App() {
   const [hydrated, setHydrated] = useState(false);
+  const [launchError, setLaunchError] = useState<string | null>(null);
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
   const [storageHealth, setStorageHealth] = useState<StorageHealth | null>(null);
   const [noteSummaries, setNoteSummaries] = useState<NoteSummary[]>([]);
@@ -119,6 +122,11 @@ export function App() {
 
   // App-level persistent audio recorder (never drops mic when navigating to Library / other notes)
   const audioRecorderRef = useRef<AudioSyncRecorder | null>(null);
+  const recordingStartingRef = useRef(false);
+  const stoppingRecordingRef = useRef<Promise<void> | null>(null);
+  const stopRecordingRef = useRef<() => Promise<void>>(async () => {});
+  /** Recorder whose last seconds did not reach storage on the first Stop; the next Stop retries. */
+  const unfinishedRecorderRef = useRef<AudioSyncRecorder | null>(null);
   const [recordingState, setRecordingState] = useState<RecordingState>('idle');
   const [recordingNoteId, setRecordingNoteId] = useState<string | null>(null);
   const [recordingSessionId, setRecordingSessionId] = useState<string | null>(null);
@@ -155,12 +163,26 @@ export function App() {
     }
   }, []);
 
-  // `dirtyPages: null` writes every page; an empty set writes only the note's metadata row.
-  const pendingSavesRef = useRef<
-    Map<string, { note: NoteDocument; dirtyPages: Set<string> | null; timer: number }>
-  >(new Map());
+  const [saveQueue] = useState(
+    () =>
+      new NoteSaveQueue(
+        (note, dirtyPageIds) => {
+          // The IndexedDB fallback stores whole documents, so only SQLite can take a metadata-only write.
+          return dirtyPageIds?.length === 0 && storageHealthRef.current?.backend === 'sqlite-opfs'
+            ? quireStorage.saveNoteMetadata(noteToSummary(note))
+            : quireStorage.saveNote(note, dirtyPageIds?.length ? dirtyPageIds : undefined);
+        },
+        (err) => {
+          logDiagnostic('error', 'storage', 'Failed to save note; will retry', err);
+          showToast(`Changes not saved yet, retrying: ${(err as Error).message}`, 6000);
+        }
+      )
+  );
 
-  // Last version of a note loaded from or handed to storage; diffed to find the pages to write.
+  const flushPendingSaves = useCallback(() => saveQueue.flush(), [saveQueue]);
+
+  // Last version of a note loaded from storage or handed to the save queue (which keeps failed
+  // writes owed); diffed to find the pages to write.
   const saveBaselinesRef = useRef<Map<string, NoteDocument>>(new Map());
 
   const setSaveBaseline = useCallback((note: NoteDocument) => {
@@ -171,36 +193,40 @@ export function App() {
     baselines.set(note.id, note);
   }, []);
 
-  const writeNote = useCallback((note: NoteDocument, dirtyPages: Set<string> | null) => {
-    // The IndexedDB fallback stores whole documents, so only SQLite can take a metadata-only write.
-    const metadataOnly =
-      dirtyPages?.size === 0 && storageHealthRef.current?.backend === 'sqlite-opfs';
-    const write = metadataOnly
-      ? quireStorage.saveNoteMetadata(noteToSummary(note))
-      : quireStorage.saveNote(note, dirtyPages?.size ? [...dirtyPages] : undefined);
-    void write.catch((err) => {
-      // Unknown on-disk state: make the next save rewrite the full note.
-      saveBaselinesRef.current.delete(note.id);
-      throw err;
-    });
-  }, []);
+  const cancelPendingSave = useCallback(
+    (noteId: string) => {
+      saveQueue.cancel(noteId);
+      saveBaselinesRef.current.delete(noteId);
+    },
+    [saveQueue]
+  );
 
-  const flushPendingSaves = useCallback(() => {
-    for (const [id, entry] of pendingSavesRef.current.entries()) {
-      window.clearTimeout(entry.timer);
-      pendingSavesRef.current.delete(id);
-      writeNote(entry.note, entry.dirtyPages);
-    }
-  }, [writeNote]);
+  /** Stored note, unless a newer version is still owed to storage (its last write failed). */
+  const loadLatestNote = useCallback(
+    async (noteId: string): Promise<NoteDocument | null> => {
+      const stored = await quireStorage.loadNote(noteId);
+      return saveQueue.getPending(noteId) ?? stored;
+    },
+    [saveQueue]
+  );
 
-  const cancelPendingSave = useCallback((noteId: string) => {
-    const existing = pendingSavesRef.current.get(noteId);
-    if (existing) {
-      window.clearTimeout(existing.timer);
-      pendingSavesRef.current.delete(noteId);
-    }
-    saveBaselinesRef.current.delete(noteId);
-  }, []);
+  const saveSettings = useCallback(
+    (next: AppSettings) => {
+      quireStorage.saveSettings(next).catch((err: Error) => {
+        logDiagnostic('error', 'storage', 'Failed to save settings', err);
+        showToast(`Settings not saved: ${err.message}`, 6000);
+      });
+    },
+    [showToast]
+  );
+
+  // Bumped by every navigation, so a note that finishes loading late cannot replace a newer choice
+  const navigationSeqRef = useRef(0);
+  const shownNoteIdRef = useRef<string | null>(null);
+  if (shownNoteIdRef.current !== activeNoteId) {
+    shownNoteIdRef.current = activeNoteId;
+    navigationSeqRef.current++;
+  }
 
   // Pages known to have no stored thumbnail (generated ones land in the memory cache first).
   const missingThumbsRef = useRef<Set<string>>(new Set());
@@ -223,6 +249,12 @@ export function App() {
 
   const openNoteById = useCallback(
     async (noteId: string | null, pushHistory = true) => {
+      const seq = ++navigationSeqRef.current;
+      // Page dialogs hold a page index of the note being left; on another note it hits the wrong page
+      setPageManagerPageIdx(null);
+      setExportPageIdx(null);
+      setJumpToPageRequest(null);
+      setConfirmDialog(null);
       flushPendingSaves();
       if (!noteId) {
         saveBaselinesRef.current.clear();
@@ -236,12 +268,20 @@ export function App() {
         if (settingsRef.current.lastOpenedNoteId !== null) {
           const nextSettings = { ...settingsRef.current, lastOpenedNoteId: null };
           setSettings(nextSettings);
-          void quireStorage.saveSettings(nextSettings);
+          saveSettings(nextSettings);
         }
         return;
       }
 
-      const loaded = await quireStorage.loadNote(noteId);
+      let loaded: NoteDocument | null;
+      try {
+        loaded = await loadLatestNote(noteId);
+      } catch (err) {
+        logDiagnostic('error', 'storage', `Failed to open note ${noteId}`, err);
+        showToast(`Could not open note: ${(err as Error).message}`);
+        return;
+      }
+      if (seq !== navigationSeqRef.current) return;
       if (!loaded || loaded.deletedAt) {
         commitDeferredClocks();
         setActiveNoteId(null);
@@ -261,10 +301,10 @@ export function App() {
       if (settingsRef.current.lastOpenedNoteId !== loaded.id) {
         const nextSettings = { ...settingsRef.current, lastOpenedNoteId: loaded.id };
         setSettings(nextSettings);
-        void quireStorage.saveSettings(nextSettings);
+        saveSettings(nextSettings);
       }
     },
-    [flushPendingSaves, setSaveBaseline, commitDeferredClocks]
+    [flushPendingSaves, loadLatestNote, showToast, saveSettings, setSaveBaseline, commitDeferredClocks]
   );
 
   // Covers the paths that switch notes without openNoteById (new note, imports, onboarding).
@@ -273,43 +313,92 @@ export function App() {
   // Hydrate SQLite/OPFS StorageSyncWorker + WindowLockCoordinator on cold launch
   useEffect(() => {
     let mounted = true;
+    let lockTurn = 0;
     const coordinator = new WindowLockCoordinator({
       onYieldLock: async () => {
+        const turn = ++lockTurn;
         if (mounted) setPausedByOtherTab(true);
-        flushPendingSaves();
+        // Audio chunks cannot be written while paused: finish the recording while storage is ours
+        await stopRecordingRef.current().catch((err: unknown) => {
+          logDiagnostic('error', 'audio', 'Failed to stop recording before window handoff', err);
+        });
+        // The worker rejects writes once paused, and the pause request would overtake un-awaited saves
+        await flushPendingSaves();
+        // Resumed here again meanwhile: pausing now would stop saves with no overlay to say so
+        if (turn !== lockTurn) return;
+        saveQueue.suspend();
         await quireStorage.pauseForLockHandoff();
       },
       onResumeLock: async () => {
-        await quireStorage.resumeAfterLockHandoff();
-        const [loadedSettings, loadedSummaries, loadedFolders] = await Promise.all([
-          quireStorage.loadSettings(),
-          quireStorage.loadNoteSummaries(),
-          quireStorage.loadAllFolders(),
-        ]);
-        if (!mounted) return;
-        setSettings(loadedSettings);
-        deferredClocksRef.current.clear();
-        missingThumbsRef.current.clear();
-        setNoteSummaries(loadedSummaries);
-        setFolders(loadedFolders);
-        if (activeNoteRef.current) {
-          const refreshed = await quireStorage.loadNote(activeNoteRef.current.id);
-          if (mounted) {
-            if (refreshed) setSaveBaseline(refreshed);
-            setActiveNote(refreshed);
+        const turn = ++lockTurn;
+        // A queued yield only runs after this returns, so also stop once another window takes over
+        const isCurrent = () => mounted && turn === lockTurn && coordinator.ownsLock;
+        const reload = async () => {
+          await quireStorage.resumeAfterLockHandoff();
+          const [loadedSettings, loadedSummaries, loadedFolders] = await Promise.all([
+            quireStorage.loadSettings(),
+            quireStorage.loadNoteSummaries(),
+            quireStorage.loadAllFolders(),
+          ]);
+          if (!isCurrent()) return;
+          // Edits that missed the handoff are still queued: keep them unless the other window
+          // has saved a newer version of that note since
+          for (const queued of saveQueue.pendingNotes()) {
+            const stored = loadedSummaries.find((n) => n.id === queued.id);
+            if (stored && stored.hlc.ts > queued.hlc.ts) {
+              saveQueue.cancel(queued.id);
+              logDiagnostic('warn', 'storage', `Dropped edits superseded by another window: ${queued.id}`);
+              showToast(`"${queued.title}" was updated in the other window; showing that version.`, 6000);
+            }
+          }
+          setSettings(loadedSettings);
+          deferredClocksRef.current.clear();
+          missingThumbsRef.current.clear();
+          setNoteSummaries(loadedSummaries);
+          setFolders(loadedFolders);
+          setHydrated(true); // The launch sequence was cut short if this tab was paused during it
+          if (activeNoteRef.current) {
+            const open = activeNoteRef.current;
+            const refreshed = await loadLatestNote(open.id).catch((err: unknown) => {
+              logDiagnostic('error', 'storage', `Failed to reload note ${open.id} after handoff`, err);
+              return open;
+            });
+            if (!isCurrent()) return;
+            const usable = refreshed && !refreshed.deletedAt ? refreshed : null;
+            if (usable && usable !== open) setSaveBaseline(usable);
+            setActiveNote(usable);
+            setActiveNoteId(usable?.id ?? null);
+          }
+          saveQueue.resume();
+          setPausedByOtherTab(false);
+        };
+        // The other window can still be releasing its file handles, so keep trying: the overlay
+        // button does nothing once this window counts as the owner again
+        for (let attempt = 1; isCurrent(); attempt++) {
+          try {
+            await reload();
+            return;
+          } catch (err) {
+            logDiagnostic('warn', 'storage', `Resume after window handoff failed (attempt ${attempt})`, err);
+            if (attempt % 5 === 0) showToast('Still waiting for the other Quire window to release storage…');
+            await new Promise((resolve) => setTimeout(resolve, 500));
           }
         }
-        setPausedByOtherTab(false);
       },
     });
     lockCoordinatorRef.current = coordinator;
 
     void (async () => {
-      const hashNoteId = parseNoteIdFromHash();
       // Needs no window lock, so don't leave it to run after the claim's wait.
-      void quireStorage.ensurePersistentStorage();
+      // Optional: its failure must not stop the launch.
+      void (async () => quireStorage.ensurePersistentStorage())().catch((err) => {
+        logDiagnostic('warn', 'storage', 'Could not request persistent storage', err);
+      });
       await coordinator.claimOwnership();
       await quireStorage.init();
+      await recoverSaveJournal(quireStorage);
+      const hashNoteId = parseNoteIdFromHash();
+      const seq = ++navigationSeqRef.current;
       const settingsLoad = quireStorage.loadSettings();
       // Restore note from URL hash or lastOpenedNoteId, alongside the library load so the full
       // library is not rendered only to be replaced by the editor.
@@ -336,7 +425,7 @@ export function App() {
         doc &&
         !doc.deletedAt &&
         loadedSummaries.some((n) => n.id === doc.id && !n.deletedAt) &&
-        parseNoteIdFromHash() === hashNoteId; // else a popstate navigated away meanwhile
+        seq === navigationSeqRef.current; // else a popstate navigated away meanwhile
       if (isRestorable) {
         setSaveBaseline(doc);
         setActiveNoteId(doc.id);
@@ -346,13 +435,23 @@ export function App() {
       setHydrated(true);
       // Quota estimates can be slow on a large OPFS store; nothing on the first screen needs them.
       void refreshStorageHealth();
-    })();
+    })().catch((err) => {
+      logDiagnostic('error', 'storage', 'Launch failed', err);
+      if (mounted) setLaunchError(err instanceof Error ? err.message : String(err));
+    });
 
     return () => {
       mounted = false;
       coordinator.dispose();
     };
-  }, [flushPendingSaves, setSaveBaseline, refreshStorageHealth]);
+  }, [
+    flushPendingSaves,
+    loadLatestNote,
+    setSaveBaseline,
+    refreshStorageHealth,
+    saveQueue,
+    showToast,
+  ]);
 
   // History popstate listener (supports iPadOS swipe-back & browser Back/Forward)
   useEffect(() => {
@@ -418,7 +517,10 @@ export function App() {
         const ids = await quireStorage.searchNoteIds(trimmedQuery);
         if (!cancelled) setFtsMatchedIds(ids ? new Set(ids) : null);
       })
-      .catch((err) => logDiagnostic('warn', 'search', 'Library search failed', err));
+      .catch((err) => {
+        logDiagnostic('warn', 'storage', 'Full-text search failed; matching titles and tags only', err);
+        if (!cancelled) setFtsMatchedIds(null);
+      });
     return () => {
       cancelled = true;
     };
@@ -458,23 +560,31 @@ export function App() {
 
   const updateSettings = useCallback((next: AppSettings) => {
     setSettings(next);
-    void quireStorage.saveSettings(next);
-  }, []);
+    saveSettings(next);
+  }, [saveSettings]);
 
   useEffect(() => {
-    const onVisibility = () => {
-      if (document.visibilityState === 'hidden') flushPendingSaves();
+    // The page may be gone before storage confirms these writes: keep a synchronous copy until then
+    const secureUnsaved = () => {
+      const flushed = flushPendingSaves();
+      writeSaveJournal(saveQueue.unsaved());
+      void flushed.then(() => {
+        if (saveQueue.unsaved().length === 0) clearSaveJournal();
+      });
     };
-    window.addEventListener('pagehide', flushPendingSaves);
-    window.addEventListener('beforeunload', flushPendingSaves);
+    const onVisibility = () => {
+      if (document.visibilityState === 'hidden') secureUnsaved();
+    };
+    window.addEventListener('pagehide', secureUnsaved);
+    window.addEventListener('beforeunload', secureUnsaved);
     document.addEventListener('visibilitychange', onVisibility);
     return () => {
       flushPendingSaves();
-      window.removeEventListener('pagehide', flushPendingSaves);
-      window.removeEventListener('beforeunload', flushPendingSaves);
+      window.removeEventListener('pagehide', secureUnsaved);
+      window.removeEventListener('beforeunload', secureUnsaved);
       document.removeEventListener('visibilitychange', onVisibility);
     };
-  }, [flushPendingSaves]);
+  }, [flushPendingSaves, saveQueue]);
 
   const persistNote = useCallback(
     (updated: NoteDocument, dirtyPageIds?: string[], immediate = false) => {
@@ -504,58 +614,64 @@ export function App() {
       // Callers that change page content pass its ids; title, tag, template, reorder and audio
       // edits pass none. The diff keeps those from re-encoding every page of the note.
       const baseline = saveBaselinesRef.current.get(withHlc.id);
-      let dirtyPages: Set<string> | null = dirtyPageIds?.length ? new Set(dirtyPageIds) : null;
+      let dirtyPages = dirtyPageIds?.length ? dirtyPageIds : undefined;
       if (baseline) {
-        dirtyPages = new Set([...diffDirtyPageIds(baseline, withHlc), ...(dirtyPageIds ?? [])]);
+        dirtyPages = [...new Set([...diffDirtyPageIds(baseline, withHlc), ...(dirtyPageIds ?? [])])];
       }
       if (baseline || !dirtyPages) setSaveBaseline(withHlc);
 
-      const prevEntry = pendingSavesRef.current.get(withHlc.id);
-      if (prevEntry) {
-        dirtyPages = mergeDirtyPages(prevEntry.dirtyPages, dirtyPages);
-        window.clearTimeout(prevEntry.timer);
-        pendingSavesRef.current.delete(withHlc.id);
-      }
-
-      if (immediate) {
-        writeNote(withHlc, dirtyPages);
-        return;
-      }
-
-      const timer = window.setTimeout(() => {
-        pendingSavesRef.current.delete(withHlc.id);
-        writeNote(withHlc, dirtyPages);
-      }, 180);
-      pendingSavesRef.current.set(withHlc.id, { note: withHlc, dirtyPages, timer });
+      saveQueue.enqueue(withHlc, dirtyPages, immediate);
     },
-    [setSaveBaseline, writeNote]
+    [saveQueue, setSaveBaseline]
   );
 
-  const persistSummaryOnly = useCallback((summary: NoteSummary) => {
-    const clock = deferredClocksRef.current.get(summary.id);
-    deferredClocksRef.current.delete(summary.id);
-    const withHlc: NoteSummary = {
-      ...summary,
-      updatedAt: Math.max(summary.updatedAt, clock?.updatedAt ?? 0),
-      hlc: tickHLC(clock?.hlc ?? summary.hlc),
-    };
-    setNoteSummaries((prev) => prev.map((n) => (n.id === withHlc.id ? withHlc : n)));
-    if (activeNoteRef.current?.id === withHlc.id) {
-      setActiveNote((prev) => (prev ? { ...prev, ...withHlc } : prev));
+  /** Metadata-only saves in one state pass. Resolves once every write has settled. */
+  const persistSummaries = useCallback(async (summaries: NoteSummary[]): Promise<void> => {
+    if (summaries.length === 0) return;
+    const updates = new Map<string, NoteSummary>();
+    for (const summary of summaries) {
+      const clock = deferredClocksRef.current.get(summary.id);
+      deferredClocksRef.current.delete(summary.id);
+      updates.set(summary.id, {
+        ...summary,
+        updatedAt: Math.max(summary.updatedAt, clock?.updatedAt ?? 0),
+        hlc: tickHLC(clock?.hlc ?? summary.hlc),
+      });
     }
-    void quireStorage.saveNoteMetadata(withHlc);
-  }, []);
+    setNoteSummaries((prev) => prev.map((n) => updates.get(n.id) ?? n));
+    setActiveNote((prev) => {
+      const update = prev && updates.get(prev.id);
+      return update ? { ...prev, ...update } : prev;
+    });
+    await Promise.all(
+      [...updates.values()].map((withHlc) => {
+        saveQueue.patchMetadata(withHlc);
+        return quireStorage.saveNoteMetadata(withHlc).catch((err: Error) => {
+          logDiagnostic('error', 'storage', 'Failed to save note details', err);
+          showToast(`Change not saved: ${err.message}`, 6000);
+        });
+      })
+    );
+  }, [saveQueue, showToast]);
+
+  const persistSummaryOnly = useCallback(
+    (summary: NoteSummary) => void persistSummaries([summary]),
+    [persistSummaries]
+  );
 
   // App-level Audio Recording handlers (survive navigation across Library & other notes)
   const handleToggleRecording = useCallback(
     async (noteId: string): Promise<string | null> => {
+      // One microphone at a time: a second start would orphan the first recorder with its mic open
+      if (recordingStartingRef.current || stoppingRecordingRef.current) return null;
       if (recordingState === 'idle') {
-        const target =
-          activeNoteRef.current?.id === noteId
-            ? activeNoteRef.current
-            : await quireStorage.loadNote(noteId);
-        if (!target) return null;
+        recordingStartingRef.current = true;
         try {
+          const target =
+            activeNoteRef.current?.id === noteId
+              ? activeNoteRef.current
+              : await loadLatestNote(noteId);
+          if (!target) return null;
           const rec = new AudioSyncRecorder({
             onInterruption: (reason) => {
               setRecordingState('paused');
@@ -590,15 +706,21 @@ export function App() {
           });
           const session = await rec.start(target.audioSessions.length, noteId);
           audioRecorderRef.current = rec;
-          setRecordingState('recording');
+          // Mic start-up and its permission prompt take seconds: append to the note as it is now
+          const latest =
+            activeNoteRef.current?.id === noteId
+              ? activeNoteRef.current
+              : ((await loadLatestNote(noteId).catch(() => null)) ?? target);
+          // An interruption during start-up has already paused the recorder
+          setRecordingState(rec.recordingState);
           setRecordingNoteId(noteId);
           setRecordingSessionId(session.id);
           setRecordingElapsedMs(0);
           persistNote(
             {
-              ...target,
+              ...latest,
               updatedAt: Date.now(),
-              audioSessions: [...target.audioSessions, session],
+              audioSessions: [...latest.audioSessions, session],
             },
             undefined,
             true
@@ -607,6 +729,8 @@ export function App() {
         } catch (err) {
           showToast(`Microphone unavailable: ${(err as Error).message}`);
           return null;
+        } finally {
+          recordingStartingRef.current = false;
         }
       } else if (recordingState === 'recording') {
         audioRecorderRef.current?.pause();
@@ -618,37 +742,66 @@ export function App() {
         return null;
       }
     },
-    [recordingState, persistNote, showToast]
+    [recordingState, persistNote, showToast, loadLatestNote]
   );
 
-  const handleStopRecording = useCallback(async () => {
+  const handleStopRecording = useCallback((): Promise<void> => {
     const rec = audioRecorderRef.current;
-    if (!rec) return;
-    const sid = rec.activeSessionId;
-    const nid = rec.activeNoteId;
-    const { durationMs, segments } = await rec.stop();
-    audioRecorderRef.current = null;
-    setRecordingState('idle');
-    setRecordingNoteId(null);
-    setRecordingSessionId(null);
-    setRecordingElapsedMs(0);
-
-    if (sid && nid) {
-      // Only audio metadata changes, so a note that isn't open is updated from its summary
-      // instead of loading all of its pages.
-      const open = activeNoteRef.current?.id === nid ? activeNoteRef.current : null;
-      const target = open ?? noteSummariesRef.current.find((n) => n.id === nid);
-      if (target) {
-        const updatedAt = Date.now();
-        const audioSessions = target.audioSessions.map((s) =>
-          s.id === sid ? { ...s, durationMs, segments } : s
-        );
-        if (open) persistNote({ ...open, updatedAt, audioSessions }, undefined, true);
-        else persistSummaryOnly({ ...(target as NoteSummary), updatedAt, audioSessions });
+    if (!rec) return Promise.resolve();
+    // A second tap joins the running stop: stopping twice would finalize the file before its last chunk
+    stoppingRecordingRef.current ??= (async () => {
+      const sid = rec.activeSessionId;
+      const nid = rec.activeNoteId;
+      const elapsedMs = rec.getElapsedMs();
+      let failure: Error | null = null;
+      const { durationMs, segments } = await rec.stop().catch((err: Error) => {
+        failure = err;
+        logDiagnostic('error', 'audio', 'Failed to finish audio recording', err);
+        return { durationMs: elapsedMs, segments: null };
+      });
+      if (failure && unfinishedRecorderRef.current !== rec) {
+        // Its last seconds exist only in this recorder: keep it for one more Stop. A second failure
+        // gives up below, so that a full disk cannot block recording until the next reload.
+        unfinishedRecorderRef.current = rec;
+        setRecordingState('paused');
+        throw failure;
       }
-    }
-    showToast(`Saved audio recording (${formatDuration(durationMs)})`);
-  }, [persistNote, persistSummaryOnly, showToast]);
+      unfinishedRecorderRef.current = null;
+      audioRecorderRef.current = null;
+      setRecordingState('idle');
+      setRecordingNoteId(null);
+      setRecordingSessionId(null);
+      setRecordingElapsedMs(0);
+
+      if (sid && nid) {
+        // Only audio metadata changes, so a note that isn't open is updated from its summary
+        // instead of loading all of its pages.
+        const open = activeNoteRef.current?.id === nid ? activeNoteRef.current : null;
+        const target = open ?? noteSummariesRef.current.find((n) => n.id === nid);
+        if (target) {
+          const updatedAt = Date.now();
+          const audioSessions = target.audioSessions.map((s) =>
+            s.id === sid ? { ...s, durationMs, segments: segments ?? s.segments } : s
+          );
+          if (open) persistNote({ ...open, updatedAt, audioSessions }, undefined, true);
+          // Awaited: a window handoff pauses storage as soon as this stop has finished
+          else await persistSummaries([{ ...noteToSummary(target), updatedAt, audioSessions }]);
+        }
+      }
+      showToast(
+        failure
+          ? `Recording stopped, but its last seconds may be missing: ${(failure as Error).message}`
+          : `Saved audio recording (${formatDuration(durationMs)})`
+      );
+    })().finally(() => {
+      stoppingRecordingRef.current = null;
+    });
+    return stoppingRecordingRef.current;
+  }, [persistNote, persistSummaries, showToast]);
+  stopRecordingRef.current = handleStopRecording;
+
+  // Leaving the app shell (e.g. the error boundary took over) must not leave the microphone open
+  useEffect(() => () => void stopRecordingRef.current().catch(() => {}), []);
 
   const activeNotes = useMemo(() => noteSummaries.filter((n) => !n.deletedAt), [noteSummaries]);
 
@@ -696,6 +849,7 @@ export function App() {
 
   const finalizePdfImport = useCallback(
     async (bytes: Uint8Array, fileName: string, password?: string) => {
+      const openAtStart = activeNoteRef.current?.id;
       const importFilter = filterRef.current;
       const result = await pdfEngine.importPdfBytes(bytes, fileName, password);
       const targetFolder = importFilter.kind === 'folder' ? importFilter.folderId : null;
@@ -726,11 +880,30 @@ export function App() {
         audioSessions: [],
         hlc: { ts: now, counter: 0, deviceId: 'local' },
       };
-      persistNote(pdfNote, undefined, true);
-      setActiveNoteId(pdfNote.id);
-      setActiveNote(pdfNote);
-      setSidebarCollapsed(true);
-      window.history.pushState({ noteId: pdfNote.id }, '', `#/note/${pdfNote.id}`);
+      try {
+        if (result.pages.length === 0) throw new Error('The PDF has no readable pages.');
+        if (password && !result.wasEncryptedUnlocked) {
+          throw new Error('An unlocked local copy could not be created.');
+        }
+        await quireStorage.saveNote(pdfNote);
+      } catch (err) {
+        // Free the stored PDF, but only when it is certain that no note references it: a save can
+        // fail after the note row was already written, and that note must keep its bytes
+        const stored = await quireStorage.loadNote(pdfNote.id).catch(() => undefined);
+        if (stored === null) await quireStorage.deleteBlob(result.blobKey).catch(() => {});
+        throw err;
+      }
+      setNoteSummaries((prev) => [noteToSummary(pdfNote), ...prev.filter((n) => n.id !== pdfNote.id)]);
+      // A long import can finish after the user moved on: replacing the note they opened since
+      // would tear down its editor and drop the stroke under the pen
+      const openNow = activeNoteRef.current?.id;
+      if (!openNow || openNow === openAtStart) {
+        setSaveBaseline(pdfNote);
+        setActiveNoteId(pdfNote.id);
+        setActiveNote(pdfNote);
+        setSidebarCollapsed(true);
+        window.history.pushState({ noteId: pdfNote.id }, '', `#/note/${pdfNote.id}`);
+      }
       showToast(
         `Imported ${result.pageCount}-page PDF "${baseTitle}"${
           result.wasEncryptedUnlocked ? ' (unlocked locally)' : ''
@@ -738,16 +911,144 @@ export function App() {
       );
       void refreshStorageHealth();
     },
-    [persistNote, showToast, refreshStorageHealth]
+    [setSaveBaseline, showToast, refreshStorageHealth]
   );
+
+  /** Puts a picture shared into the app on the first page of a new note. */
+  const importPictureAsNote = useCallback(
+    async (file: File) => {
+      const openAtStart = activeNoteRef.current?.id;
+      const importFilter = filterRef.current;
+      const bitmap = await createImageBitmap(file).catch(() => {
+        throw new Error('This picture format is not supported here.');
+      });
+      const { width: pxW, height: pxH } = bitmap;
+      bitmap.close();
+      const fresh = createNewNote(
+        settingsRef.current,
+        importFilter.kind === 'folder' ? importFilter.folderId : null,
+        file.name.replace(/\.[^.]+$/, '') || 'Picture'
+      );
+      const page = fresh.pages[0];
+      const margin = 48;
+      const scale = Math.min((page.widthPt - 2 * margin) / pxW, (page.heightPt - 2 * margin) / pxH, 1);
+      const blobKey = `img_${createId('blob')}`;
+      fresh.imagesByPage = {
+        ...fresh.imagesByPage,
+        [page.pageId]: [
+          {
+            id: createId('img'),
+            pageId: page.pageId,
+            blobKey,
+            x: (page.widthPt - pxW * scale) / 2,
+            y: margin,
+            width: pxW * scale,
+            height: pxH * scale,
+            rotation: 0,
+            crop: { x: 0, y: 0, w: 1, h: 1 },
+          },
+        ],
+      };
+      await quireStorage.saveBlob(blobKey, file);
+      try {
+        await quireStorage.saveNote(fresh);
+      } catch (err) {
+        // Only free the picture when it is certain that no stored note references it
+        const stored = await quireStorage.loadNote(fresh.id).catch(() => undefined);
+        if (stored === null) await quireStorage.deleteBlob(blobKey).catch(() => {});
+        throw err;
+      }
+      setNoteSummaries((prev) => [noteToSummary(fresh), ...prev.filter((n) => n.id !== fresh.id)]);
+      const openNow = activeNoteRef.current?.id;
+      if (!openNow || openNow === openAtStart) {
+        setSaveBaseline(fresh);
+        setActiveNoteId(fresh.id);
+        setActiveNote(fresh);
+        setSidebarCollapsed(true);
+        window.history.pushState({ noteId: fresh.id }, '', `#/note/${fresh.id}`);
+      }
+      showToast(`Added "${file.name}" to a new note`);
+      void refreshStorageHealth();
+    },
+    [setSaveBaseline, showToast, refreshStorageHealth]
+  );
+
+  // Imports store blobs before the note that references them. Permanent deletion runs a blob GC
+  // that would purge those blobs, so it waits for the imports in progress.
+  const importsInFlightRef = useRef<Set<Promise<unknown>>>(new Set());
+  const trackImport = useCallback(<T,>(work: Promise<T>): Promise<T> => {
+    importsInFlightRef.current.add(work);
+    const done = () => {
+      importsInFlightRef.current.delete(work);
+    };
+    work.then(done, done);
+    return work;
+  }, []);
+
+  const handleHardDeleteNote = useCallback(async (noteId: string, title: string) => {
+    if (audioRecorderRef.current?.activeNoteId === noteId) {
+      showToast('Stop the audio recording in this note before deleting it.');
+      return;
+    }
+    cancelPendingSave(noteId);
+    setNoteSummaries((prev) => prev.filter((item) => item.id !== noteId));
+    try {
+      // Loop: another import may start while we are waiting for the first ones
+      while (importsInFlightRef.current.size > 0) {
+        await Promise.allSettled(importsInFlightRef.current);
+      }
+      await quireStorage.hardDeleteNote(noteId);
+      setNoteSummaries((prev) => prev.filter((item) => item.id !== noteId));
+      showToast(`Permanently deleted "${title}"`);
+      void refreshStorageHealth();
+    } catch (err) {
+      logDiagnostic('error', 'storage', 'Permanent delete failed', err);
+      showToast(`Could not delete "${title}": ${(err as Error).message}`);
+      const actual = await quireStorage.loadNoteSummaries().catch(() => null);
+      if (actual) setNoteSummaries(actual);
+    }
+  }, [cancelPendingSave, refreshStorageHealth, showToast]);
+
+  // Protected PDFs waiting for a password, oldest first; the head is the one being asked about
+  const passwordQueueRef = useRef<Array<{ file: File; bytes: Uint8Array }>>([]);
+  const unlockingFileRef = useRef<File | null>(null);
+  const closePasswordPrompt = () => {
+    passwordQueueRef.current.shift();
+    const next = passwordQueueRef.current[0];
+    setPasswordPrompt(next ? { ...next, errorMessage: null } : null);
+  };
 
   const handleImportFile = useCallback(
     async (file: File) => {
-      const bytes = new Uint8Array(await file.arrayBuffer());
-      if (file.name.toLowerCase().endsWith('.quire')) {
+      const isArchive = file.name.toLowerCase().endsWith('.quire');
+      if (!isArchive && file.type.startsWith('image/')) {
+        // The share sheet offers Quire for pictures too
         try {
-          const { importQuireArchive } = await import('./engine/exportEngine');
-          const summary = await importQuireArchive(bytes);
+          await trackImport(importPictureAsNote(file));
+        } catch (err) {
+          logDiagnostic('error', 'import', `Failed to import picture ${file.name}`, err);
+          showToast(`Could not import "${file.name}": ${(err as Error).message}`);
+        }
+        return;
+      }
+      if (!isArchive && file.size > 200 * 1024 * 1024) {
+        // Same limit as pdfEngine, checked before reading: buffering the file can kill an iPad tab
+        showToast('PDF exceeds 200 MB safety limit. Please split or compress the PDF first.');
+        return;
+      }
+      let bytes: Uint8Array;
+      try {
+        bytes = new Uint8Array(await file.arrayBuffer());
+      } catch (err) {
+        logDiagnostic('error', 'import', `Failed to read ${file.name}`, err);
+        showToast(`Could not read "${file.name}": ${(err as Error).message}`);
+        return;
+      }
+      if (isArchive) {
+        // Re-reads what the archive changed on disk, including the open note: its in-memory copy
+        // would otherwise overwrite the restored version on the next edit.
+        const reloadFromStorage = async () => {
+          await flushPendingSaves();
           const [loadedSummaries, loadedFolders] = await Promise.all([
             quireStorage.loadNoteSummaries(),
             quireStorage.loadAllFolders(),
@@ -755,11 +1056,35 @@ export function App() {
           deferredClocksRef.current.clear();
           setNoteSummaries(loadedSummaries);
           setFolders(loadedFolders);
+          const open = activeNoteRef.current;
+          if (!open) return;
+          const refreshed = await loadLatestNote(open.id);
+          // Skip if it was edited or closed meanwhile: newer edits win
+          if (refreshed && activeNoteRef.current === open) {
+            setSaveBaseline(refreshed);
+            setActiveNote(refreshed);
+          }
+        };
+        try {
+          const { importQuireArchive } = await import('./engine/exportEngine');
+          // Merge against the latest edits, not against what was on disk before the save debounce
+          await flushPendingSaves();
+          const openAtStart = activeNoteRef.current?.id;
+          const summary = await trackImport(importQuireArchive(bytes));
           const first = summary.importedNotes[0];
-          if (summary.kind === 'single-note' && first) {
-            setActiveNoteId(first.id);
-            setActiveNote(first);
-            setSidebarCollapsed(true);
+          if (summary.kind === 'single-note' && first?.deletedAt) {
+            // The merge can keep a local copy that sits in Recently Deleted: bring it back
+            await quireStorage.saveNoteMetadata({
+              ...noteToSummary(first),
+              deletedAt: null,
+              updatedAt: Date.now(),
+              hlc: tickHLC(first.hlc),
+            });
+          }
+          await reloadFromStorage();
+          const openNow = activeNoteRef.current?.id;
+          if (summary.kind === 'single-note' && first && (!openNow || openNow === openAtStart)) {
+            await openNoteById(first.id);
           }
           const conflictMsg =
             summary.conflictCopies.length > 0
@@ -767,32 +1092,50 @@ export function App() {
                   summary.conflictCopies.length === 1 ? 'copy' : 'copies'
                 } preserved)`
               : '';
+          const truncatedMsg = summary.truncated
+            ? '. The file is cut off: some PDFs, images or recordings may be missing'
+            : '';
           showToast(
-            summary.kind === 'full-library'
+            (summary.kind === 'full-library'
               ? `Restored ${summary.importedNotes.length} notes & ${summary.importedFolders.length} folders${conflictMsg}`
-              : `Restored "${first?.title ?? 'Note'}"${conflictMsg}`
+              : `Restored "${first?.title ?? 'Note'}"${conflictMsg}`) + truncatedMsg
           );
           void refreshStorageHealth();
         } catch (err) {
           logDiagnostic('error', 'import', 'Failed to import .quire archive', err);
           showToast(`Failed to import .quire: ${(err as Error).message}`);
+          // Notes restored before the failure are already on disk
+          await reloadFromStorage().catch(() => {});
         }
         return;
       }
 
       try {
-        await finalizePdfImport(bytes, file.name);
+        await trackImport(finalizePdfImport(bytes, file.name));
       } catch (err) {
         const msg = (err as Error).message ?? '';
         if (msg.toLowerCase().includes('password')) {
-          setPasswordPrompt({ file, bytes, errorMessage: null });
+          passwordQueueRef.current.push({ file, bytes });
+          if (passwordQueueRef.current.length === 1) {
+            setPasswordPrompt({ file, bytes, errorMessage: null });
+          }
         } else {
           logDiagnostic('error', 'import', `Failed to open PDF ${file.name}`, err);
           showToast(`Could not open PDF: ${msg}`);
         }
       }
     },
-    [finalizePdfImport, showToast, refreshStorageHealth]
+    [
+      finalizePdfImport,
+      importPictureAsNote,
+      trackImport,
+      flushPendingSaves,
+      loadLatestNote,
+      setSaveBaseline,
+      openNoteById,
+      showToast,
+      refreshStorageHealth,
+    ]
   );
 
   // Attach OS `launchQueue` (`file_handlers`) & SW `POST ?share-target=1` handlers once hydrated
@@ -800,18 +1143,20 @@ export function App() {
     if (!hydrated) return;
     attachOsFileHandlers((file) => {
       void handleImportFile(file);
-    });
-  }, [hydrated, handleImportFile]);
+    }, showToast);
+  }, [hydrated, handleImportFile, showToast]);
 
-  // Latest-value refs so the callbacks handed to memoised children can stay referentially stable
+  // Latest-value ref so the callbacks handed to memoised children can stay referentially stable
   const folderListRef = useRef(folders);
   folderListRef.current = folders;
-  const libraryFilterRef = useRef(filter);
-  libraryFilterRef.current = filter;
-  const createNoteRef = useRef(handleCreateNote);
-  createNoteRef.current = handleCreateNote;
 
-  const handleNewNote = useCallback(() => createNoteRef.current(), []);
+  // A rejected folder write must not leave the sidebar showing a change that is not on disk
+  const handleFolderWriteError = useCallback(async (err: unknown) => {
+    logDiagnostic('error', 'storage', 'Folder change could not be saved', err);
+    showToast(`Could not save folder change: ${(err as Error).message}`);
+    const actual = await quireStorage.loadAllFolders().catch(() => null);
+    if (actual) setFolders(actual);
+  }, [showToast]);
 
   // Folder CRUD (FR-ORG-02) with recursive subfolder deletion
   const handleCreateFolder = useCallback((name: string, parentId: string | null, color: string) => {
@@ -824,18 +1169,18 @@ export function App() {
       deletedAt: null,
     };
     setFolders((prev) => [...prev, folder]);
-    void quireStorage.saveFolder(folder);
+    quireStorage.saveFolder(folder).catch(handleFolderWriteError);
     showToast(`Created folder "${name}"`);
-  }, [showToast]);
+  }, [showToast, handleFolderWriteError]);
 
   const handleRenameFolder = useCallback((folderId: string, newName: string) => {
     const target = folderListRef.current.find((f) => f.id === folderId);
     if (!target) return;
     const updated = { ...target, name: newName };
     setFolders((prev) => prev.map((f) => (f.id === folderId ? updated : f)));
-    void quireStorage.saveFolder(updated);
+    quireStorage.saveFolder(updated).catch(handleFolderWriteError);
     showToast(`Renamed folder to "${newName}"`);
-  }, [showToast]);
+  }, [showToast, handleFolderWriteError]);
 
   const handleDeleteFolder = useCallback((folderId: string) => {
     const folderList = folderListRef.current;
@@ -855,30 +1200,40 @@ export function App() {
       confirmLabel: 'Delete Folder',
       onConfirm: () => {
         const now = Date.now();
-        // One state pass for the whole folder: persistSummaryOnly per note is O(all notes) each time
-        const trashed = new Map<string, NoteSummary>();
-        for (const n of affectedNotes) {
-          trashed.set(n.id, { ...n, deletedAt: now, hlc: tickHLC(n.hlc) });
-        }
-        if (trashed.size > 0) {
-          setNoteSummaries((prev) => prev.map((n) => trashed.get(n.id) ?? n));
-          const openNoteUpdate = trashed.get(activeNoteRef.current?.id ?? '');
-          if (openNoteUpdate) setActiveNote((prev) => (prev ? { ...prev, ...openNoteUpdate } : prev));
-          trashed.forEach((n) => void quireStorage.saveNoteMetadata(n));
+        // Land queued edits first: a pending save still carries `deletedAt: null` and would
+        // silently bring its note back. Re-read the list too, the dialog may have been open a while.
+        flushPendingSaves();
+        const doomed = noteSummariesRef.current.filter(
+          (n) => !n.deletedAt && n.folderId && allIds.has(n.folderId)
+        );
+        // One state pass for the whole folder: a pass per note is O(all notes) each time
+        void persistSummaries(doomed.map((n) => ({ ...n, deletedAt: now })));
+        if (doomed.some((n) => n.id === activeNoteRef.current?.id)) {
+          // Never keep writing into a note that is scheduled for purge
+          void openNoteById(null);
         }
         setFolders((prev) => prev.filter((f) => !allIds.has(f.id)));
-        allIds.forEach((fid) => void quireStorage.deleteFolder(fid));
-        const currentFilter = libraryFilterRef.current;
+        Promise.all([...allIds].map((fid) => quireStorage.deleteFolder(fid))).catch(handleFolderWriteError);
+        const currentFilter = filterRef.current;
         if (currentFilter.kind === 'folder' && allIds.has(currentFilter.folderId)) {
           setFilter({ kind: 'all' });
         }
         setConfirmDialog(null);
         showToast(
-          `Deleted folder (${affectedNotes.length} note${affectedNotes.length === 1 ? '' : 's'} moved to Recently Deleted)`
+          `Deleted folder (${doomed.length} note${doomed.length === 1 ? '' : 's'} moved to Recently Deleted)`
         );
       },
     });
-  }, [showToast]);
+  }, [showToast, flushPendingSaves, persistSummaries, openNoteById, handleFolderWriteError]);
+
+  // Page dialogs belong to the note they were opened on: swipe-back must not carry a page index
+  // (or a pending "Delete Page") over to the next note.
+  useLayoutEffect(() => {
+    setPageManagerPageIdx(null);
+    setExportPageIdx(null);
+    setJumpToPageRequest(null);
+    setConfirmDialog(null);
+  }, [activeNoteId]);
 
   // Page Manager actions (FR-PDF-04, FR-INK-07)
   const handleInsertPageAfter = useCallback((
@@ -972,20 +1327,21 @@ export function App() {
   const handleDeletePage = useCallback((index: number) => {
     const activeNote = activeNoteRef.current;
     if (!activeNote || activeNote.pages.length <= 1) return;
+    const noteId = activeNote.id;
+    const pageId = activeNote.pages[index]?.pageId;
+    if (!pageId) return;
     setConfirmDialog({
       title: `Delete Page ${index + 1}?`,
       message: 'This removes the page and any ink or text boxes drawn on it.',
       confirmLabel: 'Delete Page',
       onConfirm: () => {
-        const cur = activeNoteRef.current;
-        if (!cur || cur.pages.length <= 1) return;
-        const nextPages = cur.pages.filter((_, i) => i !== index);
-        persistNote(
-          { ...cur, updatedAt: Date.now(), pages: nextPages },
-          undefined,
-          true
-        );
         setConfirmDialog(null);
+        // The open note or its pages can change while the dialog is up (swipe-back, tab handoff)
+        const cur = activeNoteRef.current;
+        if (!cur || cur.id !== noteId || cur.pages.length <= 1) return;
+        const nextPages = cur.pages.filter((p) => p.pageId !== pageId);
+        if (nextPages.length === cur.pages.length) return;
+        persistNote({ ...cur, updatedAt: Date.now(), pages: nextPages }, undefined, true);
       },
     });
   }, [persistNote]);
@@ -1019,15 +1375,24 @@ export function App() {
   }, [persistNote, showToast]);
 
   // Full-Library Backup / Restore & Chromium local-folder auto-backup
+  const backupInFlightRef = useRef(false);
   const handleExportFullBackup = async (preferShare: boolean) => {
+    // Each run holds the whole library in memory several times over: never run two at once
+    if (backupInFlightRef.current) {
+      showToast('A backup is already being created…');
+      return;
+    }
+    backupInFlightRef.current = true;
     try {
       flushPendingSaves();
       const {
         exportFullLibraryBackup,
+        describeArchiveOmissions,
         shareOrDownloadFile,
         writeBytesToDirectoryHandle,
       } = await import('./engine/exportEngine');
       const bytes = await exportFullLibraryBackup();
+      const omissions = describeArchiveOmissions();
       const stamp = new Date().toISOString().slice(0, 10);
       const fileName = `Quire_Library_Backup_${stamp}.quire`;
 
@@ -1038,22 +1403,36 @@ export function App() {
             ...settingsRef.current,
             backup: { ...settingsRef.current.backup, lastBackupAt: Date.now() },
           });
-          showToast(`Saved full backup to ${settingsRef.current.backup.localFolderName}/${fileName}`);
+          showToast(
+            omissions
+              ? `Backup saved WITHOUT ${omissions}`
+              : `Saved full backup to ${settingsRef.current.backup.localFolderName}/${fileName}`
+          );
           return;
         } catch {
           // Fall back to regular download if permission expired
         }
       }
 
-      await shareOrDownloadFile(bytes, fileName, 'application/zip', preferShare);
+      const outcome = await shareOrDownloadFile(bytes, fileName, 'application/zip', preferShare);
+      if (outcome === 'cancelled') {
+        showToast('Backup cancelled: nothing was saved');
+        return;
+      }
       updateSettings({
         ...settingsRef.current,
         backup: { ...settingsRef.current.backup, lastBackupAt: Date.now() },
       });
-      showToast(`Exported Full-Library Backup (${(bytes.byteLength / 1024).toFixed(1)} KB)`);
+      showToast(
+        omissions
+          ? `Backup exported WITHOUT ${omissions}`
+          : `Exported Full-Library Backup (${(bytes.byteLength / 1024).toFixed(1)} KB)`
+      );
     } catch (err) {
       logDiagnostic('error', 'backup', 'Full-library backup failed', err);
       showToast(`Backup failed: ${(err as Error).message}`);
+    } finally {
+      backupInFlightRef.current = false;
     }
   };
 
@@ -1158,9 +1537,22 @@ export function App() {
       showToast('Stop audio recording before updating Quire.');
       return;
     }
-    flushPendingSaves();
-    pwaUpdate.applyUpdate();
-  }, [pwaUpdate, recordingState, showToast, flushPendingSaves]);
+    showToast('Saving notes before updating…');
+    // Reloading kills the storage worker with any write still queued in it. The flush settles once
+    // every note write has; the read then waits out metadata and settings writes posted before it.
+    void flushPendingSaves()
+      .then(() => {
+        if (saveQueue.pendingNotes().length > 0) throw new Error('Note saves are still failing');
+        return quireStorage.loadSettings();
+      })
+      .then(
+        () => pwaUpdate.applyUpdate(),
+        (err) => {
+          logDiagnostic('error', 'pwa', 'Update postponed: storage did not confirm saves', err);
+          showToast('Update postponed: your latest changes could not be saved yet.');
+        }
+      );
+  }, [pwaUpdate, recordingState, showToast, flushPendingSaves, saveQueue]);
 
   const handleCheckForUpdates = useCallback(async () => {
     const result = await checkForPwaUpdate();
@@ -1221,13 +1613,8 @@ export function App() {
             'This note and any unreferenced PDF, image, or audio attachments will be permanently removed from local storage.',
           confirmLabel: 'Delete Forever',
           onConfirm: () => {
-            cancelPendingSave(n.id);
-            setNoteSummaries((prev) => prev.filter((item) => item.id !== n.id));
-            void quireStorage.hardDeleteNote(n.id).then(() => {
-              void refreshStorageHealth();
-            });
             setConfirmDialog(null);
-            showToast(`Permanently deleted "${n.title}"`);
+            void handleHardDeleteNote(n.id, n.title);
           },
         }),
       toggleMoveMenu: (n) => setMoveMenuNoteId((prev) => (prev === n.id ? null : n.id)),
@@ -1242,7 +1629,7 @@ export function App() {
         showToast(`Moved "${n.title}" to Recently Deleted`);
       },
     }),
-    [openNoteById, persistSummaryOnly, cancelPendingSave, refreshStorageHealth, showToast]
+    [openNoteById, persistSummaryOnly, handleHardDeleteNote, showToast]
   );
 
   // The editor only prints m:ss for its own recording; the raw 200 ms ticks would re-render it 5x a second.
@@ -1264,10 +1651,47 @@ export function App() {
   const handleCloseExport = useCallback(() => setExportPageIdx(null), []);
   const handleClearJumpRequest = useCallback(() => setJumpToPageRequest(null), []);
 
+  if (!hydrated && launchError !== null) {
+    return (
+      <div
+        class="app-shell"
+        role="alert"
+        style={{
+          flexDirection: 'column',
+          alignItems: 'center',
+          justifyContent: 'center',
+          gap: '12px',
+          padding: '24px',
+          textAlign: 'center',
+          fontSize: '14px',
+        }}
+      >
+        <strong>Quire could not open its local storage</strong>
+        <span style={{ color: 'var(--text-secondary)' }}>
+          Your notes have not been changed. Close other Quire windows, then try again. ({launchError})
+        </span>
+        <button type="button" class="btn-primary" onClick={() => window.location.reload()}>
+          Try Again
+        </button>
+      </div>
+    );
+  }
+
   if (!hydrated) {
     return (
       <div class="app-shell" style={{ alignItems: 'center', justifyContent: 'center' }}>
-        <span style={{ color: 'var(--text-secondary)', fontSize: '14px' }}>Loading Quire…</span>
+        {pausedByOtherTab ? (
+          <button
+            id="btn-resume-tab-lock"
+            type="button"
+            class="btn-primary"
+            onClick={() => void lockCoordinatorRef.current?.claimOwnership()}
+          >
+            Quire is open in another tab. Resume Here
+          </button>
+        ) : (
+          <span style={{ color: 'var(--text-secondary)', fontSize: '14px' }}>Loading Quire…</span>
+        )}
       </div>
     );
   }
@@ -1297,7 +1721,7 @@ export function App() {
         onCycleTheme={handleCycleTheme}
         onSearchChange={setSearchQuery}
         onSelectFilter={handleSelectFilter}
-        onNewNote={handleNewNote}
+        onNewNote={handleCreateNote}
         onTriggerPdfImport={handleTriggerImport}
         onCreateFolder={handleCreateFolder}
         onRenameFolder={handleRenameFolder}
@@ -1488,7 +1912,8 @@ export function App() {
             type="button"
             class="btn-primary"
             style={{ padding: '4px 9px', fontSize: '12px' }}
-            onClick={() => void handleStopRecording()}
+            // The recorder has already told the user why, and Stop stays available
+            onClick={() => void handleStopRecording().catch(() => {})}
           >
             <Square size={12} /> Stop
           </button>
@@ -1524,7 +1949,7 @@ export function App() {
       {activeNote && pageManagerPageIdx !== null && (
         <MemoPageManagerModal
           note={activeNote}
-          activePageIndex={pageManagerPageIdx}
+          activePageIndex={Math.min(pageManagerPageIdx, activeNote.pages.length - 1)}
           onClose={handleClosePageManager}
           onJumpToPage={handleJumpToPage}
           onInsertPageAfter={handleInsertPageAfter}
@@ -1538,7 +1963,7 @@ export function App() {
       {activeNote && exportPageIdx !== null && (
         <MemoExportModal
           note={activeNote}
-          activePageIndex={exportPageIdx}
+          activePageIndex={Math.min(exportPageIdx, activeNote.pages.length - 1)}
           onClose={handleCloseExport}
           onToast={showToast}
         />
@@ -1561,17 +1986,36 @@ export function App() {
 
       {passwordPrompt && (
         <PasswordModal
+          key={`${passwordPrompt.file.name}:${passwordPrompt.file.lastModified}`}
           fileName={passwordPrompt.file.name}
           errorMessage={passwordPrompt.errorMessage}
-          onCancel={() => setPasswordPrompt(null)}
+          onCancel={closePasswordPrompt}
           onSubmit={async (pw) => {
+            const { file, bytes } = passwordPrompt;
+            if (unlockingFileRef.current === file) return; // double tap would import it twice
+            unlockingFileRef.current = file;
+            const closeIfCurrent = () => {
+              if (passwordQueueRef.current[0]?.file === file) closePasswordPrompt();
+            };
             try {
-              await finalizePdfImport(passwordPrompt.bytes, passwordPrompt.file.name, pw);
-              setPasswordPrompt(null);
-            } catch {
-              setPasswordPrompt((prev) =>
-                prev ? { ...prev, errorMessage: 'Incorrect PDF password. Please try again.' } : null
-              );
+              await trackImport(finalizePdfImport(bytes, file.name, pw));
+              closeIfCurrent();
+            } catch (err) {
+              const msg = (err as Error).message ?? '';
+              if (msg.toLowerCase().includes('password')) {
+                setPasswordPrompt((prev) =>
+                  prev?.file === file
+                    ? { ...prev, errorMessage: 'Incorrect PDF password. Please try again.' }
+                    : prev
+                );
+              } else {
+                // Not a password problem (storage full, worker failure): retrying cannot help
+                logDiagnostic('error', 'import', `Failed to import unlocked PDF ${file.name}`, err);
+                closeIfCurrent();
+                showToast(`Could not import PDF: ${msg}`);
+              }
+            } finally {
+              if (unlockingFileRef.current === file) unlockingFileRef.current = null;
             }
           }}
         />

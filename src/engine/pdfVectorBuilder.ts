@@ -1,18 +1,25 @@
 import {
   PDFArray,
+  PDFContentStream,
+  PDFDict,
   PDFDocument,
   PDFName,
+  PDFObjectCopier,
   PDFOperator,
   PDFOperatorNames,
   PDFPage,
+  PDFRef,
   BlendMode,
   ParseSpeeds,
   StandardFonts,
+  breakTextIntoLines,
+  concatTransformationMatrix,
   degrees,
+  popGraphicsState,
+  pushGraphicsState,
   rgb,
   type PDFFont,
   type PDFImage,
-  type PDFRef,
 } from 'pdf-lib';
 import fontkit from '@pdf-lib/fontkit';
 import type { NoteDocument, PageDescriptor, PaperTemplate, PaperTheme, VectorStroke } from '../types';
@@ -75,6 +82,36 @@ function appendSmoothCubic(ops: string[], pts: Array<{ x: number; y: number }>):
   }
 }
 
+/** Line pitch of exported text boxes, as a multiple of the font size. */
+const TEXT_LINE_HEIGHT = 1.35;
+
+function finiteOr(value: number, fallback: number): number {
+  return Number.isFinite(value) ? value : fallback;
+}
+
+/**
+ * One NaN or missing value (damaged or foreign `.quire` import) makes pdf-lib throw, which would
+ * cost the user the whole export. Drops only the unusable points of such a stroke.
+ */
+function sanitizeStroke(stroke: VectorStroke): VectorStroke {
+  const isValid = (p: { x: number; y: number }) =>
+    Number.isFinite(p?.x) && Number.isFinite(p?.y);
+  if (
+    Array.isArray(stroke.points) &&
+    typeof stroke.color === 'string' &&
+    Number.isFinite(stroke.width) &&
+    stroke.points.every(isValid)
+  ) {
+    return stroke;
+  }
+  return {
+    ...stroke,
+    color: typeof stroke.color === 'string' ? stroke.color : '#18181b',
+    width: finiteOr(stroke.width, 2),
+    points: Array.isArray(stroke.points) ? stroke.points.filter(isValid) : [],
+  };
+}
+
 const KAPPA = (4 * (Math.SQRT2 - 1)) / 3;
 
 function appendFilledCircle(ops: string[], cx: number, cy: number, radius: number): void {
@@ -111,8 +148,7 @@ function buildPaperTemplateOps(
   w: number,
   h: number
 ): string {
-  const palette = PAPER_THEME_PALETTE[theme];
-
+  const palette = PAPER_THEME_PALETTE[theme] ?? PAPER_THEME_PALETTE.light;
   const bg = palette.bgRgb;
   const ops = ['q', `${bg.r} ${bg.g} ${bg.b} rg`, `0 0 ${w} ${h} re`, 'f'];
 
@@ -168,8 +204,50 @@ function drawPaperTemplatePdf(
   page.node.addContentStream(ref);
 }
 
+/** Longest canvas side and thus area (4096² px) that iOS Safari still rasterizes. */
+const MAX_RASTER_SIDE_PX = 4096;
+
 /**
- * Normalizes cropped or WebP images to PNG bytes via OffscreenCanvas when available.
+ * EXIF orientation of a JPEG (1 = upright). Cameras store portrait photos sideways plus this tag;
+ * browsers apply it, but a PDF viewer draws the embedded JPEG exactly as stored.
+ */
+export function readJpegOrientation(bytes: Uint8Array): number {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  try {
+    if (view.getUint16(0) !== 0xffd8) return 1;
+    let pos = 2;
+    while (view.getUint8(pos) === 0xff) {
+      const marker = view.getUint8(pos + 1);
+      if (marker === 0xff) {
+        pos++; // Fill byte
+        continue;
+      }
+      if (marker === 0xda || marker === 0xd9) return 1; // Pixel data: no metadata follows
+      const length = view.getUint16(pos + 2);
+      // APP1 starting with "Exif\0\0"
+      if (marker === 0xe1 && view.getUint32(pos + 4) === 0x45786966) {
+        const tiff = pos + 10;
+        const little = view.getUint16(tiff) === 0x4949;
+        const ifd = tiff + view.getUint32(tiff + 4, little);
+        const count = view.getUint16(ifd, little);
+        for (let i = 0; i < count; i++) {
+          const entry = ifd + 2 + i * 12;
+          if (view.getUint16(entry, little) !== 0x0112) continue;
+          const value = view.getUint16(entry + 8, little);
+          return value >= 1 && value <= 8 ? value : 1;
+        }
+        return 1;
+      }
+      pos += 2 + length;
+    }
+  } catch {
+    // Truncated or malformed metadata: treat as upright
+  }
+  return 1;
+}
+
+/**
+ * Normalizes cropped, WebP and EXIF-rotated images via OffscreenCanvas when available.
  */
 async function prepareImageForPdf(
   bytes: Uint8Array,
@@ -179,7 +257,9 @@ async function prepareImageForPdf(
   const isJpg = bytes[0] === 0xff && bytes[1] === 0xd8;
   const needsCrop = crop.x > 0.001 || crop.y > 0.001 || crop.w < 0.999 || crop.h < 0.999;
 
-  if (!needsCrop && (isPng || isJpg)) {
+  const isRotatedPhoto = isJpg && readJpegOrientation(bytes) !== 1;
+
+  if (!needsCrop && !isRotatedPhoto && (isPng || isJpg)) {
     return { bytes, isPng };
   }
 
@@ -190,13 +270,23 @@ async function prepareImageForPdf(
       const sy = Math.max(0, Math.round(crop.y * bmp.height));
       const sw = Math.max(1, Math.min(bmp.width - sx, Math.round(crop.w * bmp.width)));
       const sh = Math.max(1, Math.min(bmp.height - sy, Math.round(crop.h * bmp.height)));
-      const canvas = new OffscreenCanvas(sw, sh);
+      // Camera originals can exceed the canvas limit; failing here would export them uncropped.
+      const fit = Math.min(1, MAX_RASTER_SIDE_PX / Math.max(sw, sh));
+      const outW = Math.max(1, Math.round(sw * fit));
+      const outH = Math.max(1, Math.round(sh * fit));
+      const canvas = new OffscreenCanvas(outW, outH);
       const ctx = canvas.getContext('2d');
       if (ctx) {
-        ctx.drawImage(bmp, sx, sy, sw, sh, 0, 0, sw, sh);
+        ctx.drawImage(bmp, sx, sy, sw, sh, 0, 0, outW, outH);
         bmp.close();
-        const blob = await canvas.convertToBlob({ type: 'image/png' });
-        return { bytes: new Uint8Array(await blob.arrayBuffer()), isPng: true };
+        // An uncropped photo stays a JPEG: as PNG a camera original would grow the PDF tenfold
+        const asJpeg = isRotatedPhoto && !needsCrop;
+        const blob = await canvas.convertToBlob(
+          asJpeg ? { type: 'image/jpeg', quality: 0.92 } : { type: 'image/png' }
+        );
+        // WebKit counts canvas memory against a small budget until GC runs; hand it back now.
+        canvas.width = canvas.height = 0;
+        return { bytes: new Uint8Array(await blob.arrayBuffer()), isPng: !asJpeg };
       }
       bmp.close();
     } catch {
@@ -209,6 +299,7 @@ async function prepareImageForPdf(
 
 /**
  * Fallback 3x rasterizer for text lines containing glyphs absent from DejaVuSans (e.g., CJK / emoji).
+ * Wraps at `maxWidthPt` like the on-screen text box. Returns null if the canvas is unavailable.
  */
 async function rasterizeFallbackTextLine(
   text: string,
@@ -216,38 +307,71 @@ async function rasterizeFallbackTextLine(
   colorHex: string,
   bold: boolean,
   italic: boolean,
-  fontFamily: 'sans' | 'serif' | 'mono'
-): Promise<{ pngBytes: Uint8Array; widthPt: number; heightPt: number } | null> {
+  fontFamily: 'sans' | 'serif' | 'mono',
+  maxWidthPt: number
+): Promise<{ pngBytes: Uint8Array; widthPt: number; heightPt: number; rows: number } | null> {
   if (typeof OffscreenCanvas === 'undefined') return null;
-  const scale = 3;
-  const family =
-    fontFamily === 'serif'
-      ? 'Georgia, serif'
-      : fontFamily === 'mono'
-      ? 'ui-monospace, Menlo, monospace'
-      : 'sans-serif';
-  const fontSpec = `${italic ? 'italic ' : ''}${bold ? '700 ' : '400 '}${fontSize * scale}px ${family}`;
+  try {
+    const family =
+      fontFamily === 'serif'
+        ? 'Georgia, serif'
+        : fontFamily === 'mono'
+        ? 'ui-monospace, Menlo, monospace'
+        : 'sans-serif';
+    const fontSpec = (scale: number) =>
+      `${italic ? 'italic ' : ''}${bold ? '700 ' : '400 '}${fontSize * scale}px ${family}`;
 
-  const measure = new OffscreenCanvas(16, 16);
-  const mctx = measure.getContext('2d');
-  if (!mctx) return null;
-  mctx.font = fontSpec;
-  const widthPx = Math.max(8, Math.ceil(mctx.measureText(text).width) + 8);
-  const heightPx = Math.max(12, Math.ceil(fontSize * 1.45 * scale));
+    const measure = new OffscreenCanvas(16, 16);
+    const mctx = measure.getContext('2d');
+    if (!mctx) return null;
+    mctx.font = fontSpec(3);
+    const rows: string[] = [];
+    let row = '';
+    let rowWidth = 0;
+    let maxRowWidth = 0;
+    for (const ch of text) {
+      const chWidth = mctx.measureText(ch).width / 3;
+      if (row && rowWidth + chWidth > maxWidthPt) {
+        // Break after the last space if there is one; CJK breaks anywhere.
+        const cut = row.lastIndexOf(' ') + 1;
+        const carry = cut > 0 ? row.slice(cut) : '';
+        rows.push(cut > 0 ? row.slice(0, cut) : row);
+        row = carry;
+        rowWidth = carry ? mctx.measureText(carry).width / 3 : 0;
+      }
+      row += ch;
+      rowWidth += chWidth;
+      maxRowWidth = Math.max(maxRowWidth, rowWidth);
+    }
+    rows.push(row);
 
-  const canvas = new OffscreenCanvas(widthPx, heightPx);
-  const ctx = canvas.getContext('2d');
-  if (!ctx) return null;
-  ctx.font = fontSpec;
-  ctx.fillStyle = colorHex;
-  ctx.textBaseline = 'top';
-  ctx.fillText(text, 2, 2);
-  const blob = await canvas.convertToBlob({ type: 'image/png' });
-  return {
-    pngBytes: new Uint8Array(await blob.arrayBuffer()),
-    widthPt: widthPx / scale,
-    heightPt: heightPx / scale,
-  };
+    const lineHeight = fontSize * TEXT_LINE_HEIGHT;
+    const widthPt = maxRowWidth + 3;
+    const heightPt = Math.max(4, fontSize * 1.45 + (rows.length - 1) * lineHeight);
+    const scale = Math.min(3, MAX_RASTER_SIDE_PX / widthPt, MAX_RASTER_SIDE_PX / heightPt);
+
+    const canvas = new OffscreenCanvas(
+      Math.max(1, Math.floor(widthPt * scale)),
+      Math.max(1, Math.floor(heightPt * scale))
+    );
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return null;
+    ctx.font = fontSpec(scale);
+    ctx.fillStyle = colorHex;
+    ctx.textBaseline = 'top';
+    rows.forEach((r, i) => ctx.fillText(r, 2, 2 + i * lineHeight * scale));
+    const blob = await canvas.convertToBlob({ type: 'image/png' });
+    // WebKit counts canvas memory against a small budget until GC runs; hand it back now.
+    canvas.width = canvas.height = 0;
+    return {
+      pngBytes: new Uint8Array(await blob.arrayBuffer()),
+      widthPt,
+      heightPt,
+      rows: rows.length,
+    };
+  } catch {
+    return null;
+  }
 }
 
 function canFontEncode(font: PDFFont, text: string): boolean {
@@ -311,26 +435,111 @@ function drawKnockoutHighlighterGroup(
 }
 
 /**
- * Copies every needed page of one source PDF in a single pass. pdf-lib de-duplicates
- * shared objects (fonts, images, link targets) only within one `copyPages` call.
+ * PDFium (the viewer) opens damaged and owner-password PDFs that pdf-lib cannot. pdf-lib never
+ * decrypts, so pages copied from an encrypted file would carry unreadable streams.
  */
-async function copySourcePages(
-  outPdf: PDFDocument,
-  srcDoc: PDFDocument,
-  pageNumbers: number[]
-): Promise<PDFPage[]> {
-  const copied = await outPdf.copyPages(
-    srcDoc,
-    pageNumbers.map((n) => n - 1)
-  );
-  for (const page of copied) {
-    // Ink is appended to Contents, so pages must never share one array instance.
-    const contents = page.node.Contents();
-    if (contents instanceof PDFArray) {
-      page.node.set(PDFName.of('Contents'), contents.clone(outPdf.context));
+async function loadSourcePdf(
+  bytes: Uint8Array | undefined,
+  outPdf: PDFDocument
+): Promise<SourcePdf | null> {
+  if (!bytes) return null;
+  try {
+    const doc = await PDFDocument.load(bytes, {
+      ignoreEncryption: true,
+      parseSpeed: ParseSpeeds.Fastest, // the default sleeps on a timer after every 100 objects
+    });
+    if (doc.isEncrypted) return null;
+    return { pages: doc.getPages(), copier: PDFObjectCopier.for(doc.context, outPdf.context) };
+  } catch {
+    return null;
+  }
+}
+
+interface SourcePdf {
+  pages: PDFPage[];
+  /** One copier per source: `copyPages()` makes a new one per call and re-copies shared objects. */
+  copier: PDFObjectCopier;
+}
+
+/**
+ * Copies one source page, sharing fonts/images/ICC profiles with the pages copied before it.
+ * The parts pdf-lib mutates while drawing are cloned so pages never see each other's ink.
+ */
+function copySourcePage(src: SourcePdf, pageIndex: number, outPdf: PDFDocument): PDFPage {
+  const ctx = outPdf.context;
+  const node = src.copier.copy(src.pages[pageIndex].node);
+  const contents = ctx.lookup(node.get(PDFName.of('Contents')));
+  if (contents instanceof PDFArray) {
+    node.set(PDFName.of('Contents'), contents.clone(ctx));
+  }
+  const resources = ctx.lookup(node.get(PDFName.of('Resources')));
+  if (resources instanceof PDFDict) {
+    const ownResources = resources.clone(ctx);
+    for (const key of ['Font', 'XObject', 'ExtGState']) {
+      const sub = ctx.lookup(resources.get(PDFName.of(key)));
+      if (sub instanceof PDFDict) ownResources.set(PDFName.of(key), sub.clone(ctx));
+    }
+    node.set(PDFName.of('Resources'), ownResources);
+  }
+  // pdf-lib does this lazily on the first draw call, where a malformed page would abort the export.
+  node.normalize();
+  return PDFPage.of(node, ctx.register(node), outPdf);
+}
+
+interface DisplaySpace {
+  width: number;
+  height: number;
+  matrix: [number, number, number, number, number, number];
+}
+
+/**
+ * Annotations are stored relative to the page as PDFium displays it: cropped to CropBox ∩ MediaBox
+ * and turned by /Rotate. Returns that size plus the matrix from it (origin bottom-left) to the
+ * page's own user space.
+ */
+function getDisplaySpace(page: PDFPage): DisplaySpace {
+  // PDF rectangles may list any two opposite corners.
+  const norm = (r: { x: number; y: number; width: number; height: number }) => ({
+    x: Math.min(r.x, r.x + r.width),
+    y: Math.min(r.y, r.y + r.height),
+    width: Math.abs(r.width),
+    height: Math.abs(r.height),
+  });
+  const media = norm(page.getMediaBox());
+  const crop = norm(page.getCropBox());
+  let x0 = Math.max(media.x, crop.x);
+  let y0 = Math.max(media.y, crop.y);
+  let w = Math.min(media.x + media.width, crop.x + crop.width) - x0;
+  let h = Math.min(media.y + media.height, crop.y + crop.height) - y0;
+  if (!(w > 0 && h > 0)) {
+    ({ x: x0, y: y0, width: w, height: h } = media);
+  }
+  // A zero-area page makes the highlighter group divide by zero; the caller substitutes a page.
+  if (!(w > 0 && h > 0)) throw new Error('Source page has no area');
+  const turns = (((Math.round(page.getRotation().angle / 90) % 4) + 4) % 4) as 0 | 1 | 2 | 3;
+  if (turns === 1) return { width: h, height: w, matrix: [0, 1, -1, 0, x0 + w, y0] };
+  if (turns === 2) return { width: w, height: h, matrix: [-1, 0, 0, -1, x0 + w, y0 + h] };
+  if (turns === 3) return { width: h, height: w, matrix: [0, -1, 1, 0, x0, y0 + h] };
+  return { width: w, height: h, matrix: [1, 0, 0, 1, x0, y0] };
+}
+
+/**
+ * pdf-lib keeps every drawing operator of every page as live objects until `save()`: hundreds of
+ * bytes per curve, i.e. gigabytes for a long handwritten note. Once a page is finished, replace
+ * its operator list with the compressed bytes `save()` would have written.
+ */
+function compactPageContent(page: PDFPage, outPdf: PDFDocument): void {
+  const ctx = outPdf.context;
+  const contents = page.node.Contents();
+  if (!(contents instanceof PDFArray)) return;
+  for (const ref of contents.asArray()) {
+    const stream = ctx.lookup(ref);
+    if (ref instanceof PDFRef && stream instanceof PDFContentStream) {
+      ctx.assign(ref, ctx.flateStream(stream.getUnencodedContents()));
     }
   }
-  return copied;
+  // The page object itself also caches the stream it was appending to.
+  (page as unknown as { contentStream?: PDFContentStream }).contentStream = undefined;
 }
 
 export async function buildVectorPdfBytes(input: VectorPdfBuildInput): Promise<Uint8Array> {
@@ -342,6 +551,7 @@ export async function buildVectorPdfBytes(input: VectorPdfBuildInput): Promise<U
 
   // Fetching and parsing the 750 KB font is wasted on notes the standard fonts can encode.
   let unicodeFont: PDFFont | null | undefined;
+  let unicodeGlyphs = new Set<number>();
   const getUnicodeFont = async (): Promise<PDFFont | null> => {
     if (unicodeFont !== undefined) return unicodeFont;
     unicodeFont = null;
@@ -349,27 +559,37 @@ export async function buildVectorPdfBytes(input: VectorPdfBuildInput): Promise<U
       const bytes = input.unicodeFontBytes ?? (await input.loadUnicodeFont?.());
       if (bytes && bytes.byteLength > 0) {
         unicodeFont = await outPdf.embedFont(bytes, { subset: true });
+        unicodeGlyphs = new Set(unicodeFont.getCharacterSet());
       }
     } catch {
       // Fall back to rasterized text
     }
     return unicodeFont;
   };
+  // fontkit never throws for a missing glyph, it silently encodes an empty box instead.
+  const canUnicodeFontEncode = (text: string) =>
+    Array.from(text).every((ch) => unicodeGlyphs.has(ch.codePointAt(0)!));
 
   const helvetica = await outPdf.embedFont(StandardFonts.Helvetica);
   const helveticaBold = await outPdf.embedFont(StandardFonts.HelveticaBold);
   const times = await outPdf.embedFont(StandardFonts.TimesRoman);
   const courier = await outPdf.embedFont(StandardFonts.Courier);
 
+  // `null` marks a source PDF that is missing or that pdf-lib cannot read (corrupt / encrypted).
+  const loadedSourcePdfs = new Map<string, SourcePdf | null>();
   const templateStreams = new Map<string, PDFRef>();
   // Same image and crop on several pages (duplicated pages, logos): decode and store it once.
   const embeddedImages = new Map<string, PDFImage>();
-  // Remaining copied pages per source blob, in export order (null = blob missing).
-  const copiedSourcePages = new Map<string, { pageCount: number; queue: PDFPage[] } | null>();
   const indices =
     pageIndices && pageIndices.length > 0
       ? pageIndices.filter((i) => i >= 0 && i < note.pages.length)
       : note.pages.map((_, i) => i);
+
+  const lastStepBySource = new Map<string, number>();
+  indices.forEach((pageIdx, step) => {
+    const { source } = note.pages[pageIdx];
+    if (source.kind === 'pdf') lastStepBySource.set(source.blobKey, step);
+  });
 
   for (let step = 0; step < indices.length; step++) {
     const idx = indices[step];
@@ -378,45 +598,50 @@ export async function buildVectorPdfBytes(input: VectorPdfBuildInput): Promise<U
       `Rendering page ${step + 1} of ${indices.length}…`
     );
 
-    const desc = note.pages[idx];
+    const rawDesc = note.pages[idx];
+    const desc: PageDescriptor = {
+      ...rawDesc,
+      widthPt: rawDesc.widthPt > 0 ? finiteOr(rawDesc.widthPt, 612) : 612,
+      heightPt: rawDesc.heightPt > 0 ? finiteOr(rawDesc.heightPt, 792) : 792,
+    };
     let pdfPage: PDFPage;
+    let displaySpace: DisplaySpace | null = null;
 
     if (desc.source.kind === 'pdf') {
-      const { blobKey, pdfPageNumber } = desc.source;
-      let source = copiedSourcePages.get(blobKey);
-      if (source === undefined) {
-        const bytes = blobs[blobKey];
-        source = null;
-        if (bytes) {
-          // ParseSpeeds.Slow (the default) sleeps on a timer after every 100 objects.
-          const srcDoc = await PDFDocument.load(bytes, {
-            ignoreEncryption: true,
-            parseSpeed: ParseSpeeds.Fastest,
-          });
-          const pageCount = srcDoc.getPageCount();
-          const wanted: number[] = [];
-          for (const i of indices.slice(step)) {
-            const src = note.pages[i].source;
-            if (src.kind === 'pdf' && src.blobKey === blobKey && src.pdfPageNumber <= pageCount) {
-              wanted.push(src.pdfPageNumber);
-            }
-          }
-          source = {
-            pageCount,
-            queue: wanted.length > 0 ? await copySourcePages(outPdf, srcDoc, wanted) : [],
-          };
-        }
-        copiedSourcePages.set(blobKey, source);
+      const { blobKey, pdfPageNumber, rotation } = desc.source;
+      let src = loadedSourcePdfs.get(blobKey);
+      if (src === undefined) {
+        src = await loadSourcePdf(blobs[blobKey], outPdf);
+        loadedSourcePdfs.set(blobKey, src);
       }
-      const copied =
-        source && pdfPageNumber <= source.pageCount ? source.queue.shift() : undefined;
-      if (copied) {
-        if (desc.source.rotation) {
-          copied.setRotation(degrees(desc.source.rotation));
+      let copied: PDFPage | null = null;
+      let space: DisplaySpace | null = null;
+      if (src) {
+        try {
+          copied = copySourcePage(src, pdfPageNumber - 1, outPdf);
+          if (rotation) {
+            copied.setRotation(degrees(copied.getRotation().angle + rotation));
+          }
+          space = getDisplaySpace(copied);
+        } catch {
+          copied = null;
         }
+      }
+      // Its last page is copied: free the parsed file instead of holding every source until save.
+      if (lastStepBySource.get(blobKey) === step) loadedSourcePdfs.delete(blobKey);
+      if (copied && space) {
         pdfPage = outPdf.addPage(copied);
+        displaySpace = space;
       } else {
+        // Keep the user's annotations exportable, and say on the page itself what is missing.
         pdfPage = outPdf.addPage([desc.widthPt, desc.heightPt]);
+        pdfPage.drawText(`Original PDF page ${pdfPageNumber} could not be included in this export.`, {
+          x: 24,
+          y: Math.max(12, desc.heightPt - 24),
+          size: 9,
+          font: helvetica,
+          color: rgb(0.6, 0.1, 0.1),
+        });
       }
     } else {
       pdfPage = outPdf.addPage([desc.widthPt, desc.heightPt]);
@@ -425,8 +650,11 @@ export async function buildVectorPdfBytes(input: VectorPdfBuildInput): Promise<U
       }
     }
 
-    const pageWidth = pdfPage.getWidth();
-    const pageHeight = pdfPage.getHeight();
+    const pageWidth = displaySpace?.width ?? pdfPage.getWidth();
+    const pageHeight = displaySpace?.height ?? pdfPage.getHeight();
+    if (displaySpace) {
+      pdfPage.pushOperators(pushGraphicsState(), concatTransformationMatrix(...displaySpace.matrix));
+    }
     const paperTheme: PaperTheme = desc.source.kind === 'template' ? desc.source.theme : 'light';
 
     // 1. Embedded images (with crop & WebP normalization)
@@ -436,15 +664,17 @@ export async function buildVectorPdfBytes(input: VectorPdfBuildInput): Promise<U
       if (!rawBytes) continue;
       try {
         const { x, y, w, h } = img.crop;
-        const imageKey = `${img.blobKey}|${x}|${y}|${w}|${h}`;
-        let embedded = embeddedImages.get(imageKey);
+        const cacheKey = `${img.blobKey}|${x}|${y}|${w}|${h}`;
+        let embedded = embeddedImages.get(cacheKey);
         if (!embedded) {
           const prepared = await prepareImageForPdf(rawBytes, img.crop);
           if (!prepared) continue;
           embedded = prepared.isPng
             ? await outPdf.embedPng(prepared.bytes)
             : await outPdf.embedJpg(prepared.bytes);
-          embeddedImages.set(imageKey, embedded);
+          // Compress now: pdf-lib otherwise holds the fully decoded pixels until save().
+          await embedded.embed();
+          embeddedImages.set(cacheKey, embedded);
         }
         pdfPage.drawImage(embedded, {
           x: img.x,
@@ -458,7 +688,7 @@ export async function buildVectorPdfBytes(input: VectorPdfBuildInput): Promise<U
       }
     }
 
-    const strokes = note.strokesByPage[desc.pageId] ?? [];
+    const strokes = (note.strokesByPage[desc.pageId] ?? []).map(sanitizeStroke);
     const hlOpacity = paperTheme === 'dark' ? 0.28 : 0.34;
     const hlBlend = paperTheme === 'dark' ? BlendMode.Screen : BlendMode.Multiply;
 
@@ -488,15 +718,17 @@ export async function buildVectorPdfBytes(input: VectorPdfBuildInput): Promise<U
       if (stroke.tool !== 'pen' || stroke.points.length === 0) continue;
       const resolved = resolveStrokeColor(stroke.color, paperTheme, 'pen');
       const c = hexToRgb(resolved);
-      // Ink space is y-down, PDF space is y-up.
-      const ops = [`1 0 0 -1 0 ${pageHeight} cm`, `${c.r} ${c.g} ${c.b} rg`];
+      const fill = `${c.r} ${c.g} ${c.b} rg`;
 
       if (stroke.points.length === 1) {
+        const ops = [fill];
         const r = Math.max(0.75, stroke.width * 0.45);
-        appendFilledCircle(ops, stroke.points[0].x, stroke.points[0].y, r);
+        appendFilledCircle(ops, stroke.points[0].x, pageHeight - stroke.points[0].y, r);
         pushIsolatedOps(pdfPage, ops);
         continue;
       }
+      // Ink space is y-down, PDF space is y-up.
+      const ops = [`1 0 0 -1 0 ${pageHeight} cm`, fill];
 
       const { left, right } = buildStrokeOutline(stroke.points, stroke.width, false);
       if (left.length === 0) continue;
@@ -527,8 +759,16 @@ export async function buildVectorPdfBytes(input: VectorPdfBuildInput): Promise<U
 
     // 4. Typed text boxes (Unicode font + automatic 3x PNG fallback for CJK/emoji)
     const textBoxes = note.textBoxesByPage[desc.pageId] ?? [];
-    for (const box of textBoxes) {
-      if (!box.plainText.trim()) continue;
+    for (const rawBox of textBoxes) {
+      if (!rawBox.plainText?.trim()) continue;
+      const box = {
+        ...rawBox,
+        x: finiteOr(rawBox.x, 24),
+        y: finiteOr(rawBox.y, 24),
+        width: finiteOr(rawBox.width, 240),
+        fontSize: rawBox.fontSize > 0 ? finiteOr(rawBox.fontSize, 15) : 15,
+        color: typeof rawBox.color === 'string' ? rawBox.color : '#18181b',
+      };
       const stdFont =
         box.fontFamily === 'serif'
           ? times
@@ -540,7 +780,10 @@ export async function buildVectorPdfBytes(input: VectorPdfBuildInput): Promise<U
       const resolvedHex = resolveStrokeColor(box.color, paperTheme, 'pen');
       const c = hexToRgb(resolvedHex);
       const lines = box.plainText.split('\n');
-      const lineHeight = box.fontSize * 1.35;
+      const lineHeight = box.fontSize * TEXT_LINE_HEIGHT;
+      const maxWidth = Math.max(40, box.width - 12);
+      const color = rgb(c.r, c.g, c.b);
+      let rowIdx = 0; // Wrapped lines take several rows; the next line starts below all of them.
 
       for (let lineIdx = 0; lineIdx < lines.length; lineIdx++) {
         const prefix =
@@ -549,27 +792,40 @@ export async function buildVectorPdfBytes(input: VectorPdfBuildInput): Promise<U
             : box.listMode === 'numbered'
             ? `${lineIdx + 1}. `
             : '';
-        const fullLine = prefix + lines[lineIdx];
-        if (!fullLine) continue;
-
-        const yPos = pageHeight - box.y - box.fontSize - 4 - lineIdx * lineHeight;
-        let chosenFont: PDFFont | null = null;
-        if (canFontEncode(stdFont, fullLine)) {
-          chosenFont = stdFont;
-        } else {
-          const unicode = await getUnicodeFont();
-          if (unicode && canFontEncode(unicode, fullLine)) chosenFont = unicode;
+        // Tabs and control characters have no glyph in any font
+        // eslint-disable-next-line no-control-regex
+        const cleanLine = lines[lineIdx].replace(/\t/g, '    ').replace(/[\x00-\x1f\x7f]/g, '');
+        const fullLine = prefix + cleanLine;
+        const yPos = pageHeight - box.y - box.fontSize - 4 - rowIdx * lineHeight;
+        if (!fullLine) {
+          rowIdx++;
+          continue;
         }
 
-        if (chosenFont) {
-          pdfPage.drawText(fullLine, {
+        const drawWrapped = (text: string, font: PDFFont) => {
+          pdfPage.drawText(text, {
             x: box.x + 6,
             y: yPos,
             size: box.fontSize,
-            font: chosenFont,
-            color: rgb(c.r, c.g, c.b),
-            maxWidth: Math.max(40, box.width - 12),
+            font,
+            color,
+            maxWidth,
+            lineHeight,
           });
+          rowIdx += Math.max(
+            1,
+            breakTextIntoLines(text, outPdf.defaultWordBreaks, maxWidth, (t) =>
+              font.widthOfTextAtSize(t, box.fontSize)
+            ).length
+          );
+        };
+
+        const std = canFontEncode(stdFont, fullLine);
+        const unicode = std ? null : await getUnicodeFont();
+        if (std) {
+          drawWrapped(fullLine, stdFont);
+        } else if (unicode && canUnicodeFontEncode(fullLine)) {
+          drawWrapped(fullLine, unicode);
         } else {
           // Rasterize CJK / emoji line crisply at 3x DPI — zero crash!
           const raster = await rasterizeFallbackTextLine(
@@ -578,31 +834,32 @@ export async function buildVectorPdfBytes(input: VectorPdfBuildInput): Promise<U
             resolvedHex,
             box.bold,
             box.italic,
-            box.fontFamily
+            box.fontFamily,
+            maxWidth
           );
           if (raster) {
             const img = await outPdf.embedPng(raster.pngBytes);
+            await img.embed();
             pdfPage.drawImage(img, {
               x: box.x + 6,
-              y: yPos - box.fontSize * 0.2,
-              width: Math.min(Math.max(40, box.width - 12), raster.widthPt),
+              y: yPos + box.fontSize * 1.25 - raster.heightPt,
+              width: raster.widthPt,
               height: raster.heightPt,
             });
+            rowIdx += raster.rows;
           } else {
-            // Headless Node fallback without OffscreenCanvas: strip unencodable chars safely
-            const safeAscii = fullLine.replace(/[^\x20-\x7E]/g, '?');
-            pdfPage.drawText(safeAscii, {
-              x: box.x + 6,
-              y: yPos,
-              size: box.fontSize,
-              font: stdFont,
-              color: rgb(c.r, c.g, c.b),
-              maxWidth: Math.max(40, box.width - 12),
-            });
+            // No usable OffscreenCanvas: replace only the characters that cannot be encoded
+            const safeText = Array.from(fullLine, (ch) =>
+              (unicode ? canUnicodeFontEncode(ch) : canFontEncode(stdFont, ch)) ? ch : '?'
+            ).join('');
+            drawWrapped(safeText, unicode ?? stdFont);
           }
         }
       }
     }
+
+    if (displaySpace) pdfPage.pushOperators(popGraphicsState());
+    compactPageContent(pdfPage, outPdf);
   }
 
   onProgress?.(96, 'Finalizing PDF stream…');

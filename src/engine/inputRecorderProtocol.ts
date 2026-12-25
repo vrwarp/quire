@@ -189,7 +189,8 @@ export type InputRecorderFromWorkerMessage =
       buffers: ArrayBuffer[];
       compressed: boolean;
       recordCount: number;
-    };
+    }
+  | { type: 'export-error'; reqId: number; message: string };
 
 export function encodePointerType(pointerType: string | undefined): InputTypeCodeValue {
   if (pointerType === 'pen') return InputTypeCode.PEN;

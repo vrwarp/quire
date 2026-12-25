@@ -36,6 +36,7 @@ import type {
 } from '../types';
 import { ProMotionGovernor } from '../engine/promotion';
 import { createScrollBus } from '../engine/scrollBus';
+import { popApplicableCommand, rebaseStrokeEdit } from '../engine/strokeHistory';
 import {
   OneEuroFilter,
   StylusKinematicPredictor,
@@ -91,6 +92,7 @@ import {
   createActiveStrokeLookup,
 } from '../engine/replayTimeline';
 import { generateAndCacheThumbnail } from '../engine/thumbnails';
+import { logDiagnostic } from '../engine/diagnostics';
 import type { InkWorkerMessage } from '../workers/ink.worker';
 import { FloatingToolbar } from './FloatingToolbar';
 import { PageSlot } from './PageSlot';
@@ -148,6 +150,34 @@ interface NoteEditorProps {
   onClearJumpRequest: () => void;
 }
 
+interface StrokeEdit {
+  cmd: UndoCommand;
+  pageId: string;
+  after: VectorStroke[];
+}
+
+/**
+ * Built outside mutatePageStrokes on purpose: closures sharing a scope share their captured
+ * variables, so an inline version would pin `before`/`after` on the Add stroke entries too.
+ */
+function createSnapshotEdit(
+  description: string,
+  pageId: string,
+  current: () => VectorStroke[],
+  apply: (list: VectorStroke[]) => void,
+  before: VectorStroke[],
+  after: VectorStroke[]
+): StrokeEdit {
+  const cmd: UndoCommand = {
+    description,
+    pageId,
+    undo: () => apply(rebaseStrokeEdit(current(), edit.after, before)),
+    redo: () => apply(rebaseStrokeEdit(current(), before, edit.after)),
+  };
+  const edit: StrokeEdit = { cmd, pageId, after };
+  return edit;
+}
+
 export function NoteEditor({
   note,
   settings,
@@ -198,7 +228,6 @@ export function NoteEditor({
   const audioElRef = useRef<HTMLAudioElement | null>(null);
   const audioObjectUrlRef = useRef<string | null>(null);
   const spatialIndexMapRef = useRef<Map<string, PageSpatialIndex>>(new Map());
-  const thumbTimerRef = useRef<number>(0);
   const undoStackRef = useRef<UndoCommand[]>([]);
   const redoStackRef = useRef<UndoCommand[]>([]);
 
@@ -280,6 +309,11 @@ export function NoteEditor({
   const lassoPointerIdRef = useRef<number | null>(null);
   const lassoWindowCleanupRef = useRef<(() => void) | null>(null);
   const lassoBBoxRef = useRef<BBox | null>(null);
+  const lassoPageIdRef = useRef(lassoPageId);
+  lassoPageIdRef.current = lassoPageId;
+  // Last overlay posted for a live selection: the lifted strokes are hidden on the page and exist
+  // on screen only there, so it is redrawn whenever the wet surface is cleared, resized or moved.
+  const lassoOverlayRef = useRef<Extract<InkWorkerMessage, { type: 'lasso-overlay' }> | null>(null);
   const lassoDragRef = useRef<{
     active: boolean;
     pointerId: number | null;
@@ -390,7 +424,7 @@ export function NoteEditor({
     [resolvedTheme, settings.nightCanvasMode]
   );
 
-  const sendToWetWorker = useCallback((msg: InkWorkerMessage) => {
+  const postToWetSurface = useCallback((msg: InkWorkerMessage) => {
     // A bare clear needs no surface of the new size (every zoom step sends one)
     if (msg.type !== 'clear') flushWetResizeRef.current?.();
     if (workerRef.current) {
@@ -492,8 +526,117 @@ export function NoteEditor({
         pts.length = count;
       }
       ctx.restore();
+    } else if (msg.type === 'lasso-overlay') {
+      // Selected strokes are hidden on the page, so they must be drawn here to stay visible.
+      const { bbox, anchorX, anchorY, dx, dy, scale } = msg;
+      const px = 1 / Math.max(0.5, msg.zoom);
+      clearDirty();
+      fallbackDirtyRef.current = { x: 0, y: 0, w: canvas.width, h: canvas.height };
+      ctx.save();
+      ctx.scale(dpr, dpr);
+      ctx.translate(msg.offsetX, msg.offsetY);
+      ctx.scale(msg.zoom, msg.zoom);
+      ctx.save();
+      ctx.translate(anchorX + dx, anchorY + dy);
+      ctx.scale(scale, scale);
+      ctx.translate(-anchorX, -anchorY);
+      for (const stroke of msg.liftedStrokes) drawVectorStroke(ctx, stroke, msg.paperTheme);
+      ctx.restore();
+      ctx.strokeStyle = '#c85a32';
+      ctx.lineWidth = 1.5 * px;
+      ctx.setLineDash([5 * px, 4 * px]);
+      ctx.beginPath();
+      if (msg.liftedStrokes.length > 0 && bbox) {
+        const pad = 6 * px;
+        ctx.rect(
+          anchorX + (bbox.minX - anchorX) * scale + dx - pad,
+          anchorY + (bbox.minY - anchorY) * scale + dy - pad,
+          (bbox.maxX - bbox.minX) * scale + pad * 2,
+          (bbox.maxY - bbox.minY) * scale + pad * 2
+        );
+      } else {
+        for (const p of msg.polygon) ctx.lineTo(p.x + dx, p.y + dy);
+      }
+      ctx.stroke();
+      ctx.restore();
     }
   }, []);
+
+  /** Redraws a live lasso selection where its page is now. */
+  const refreshLassoOverlay = useCallback(() => {
+    const overlay = lassoOverlayRef.current;
+    const wrapper = stageWrapperRef.current;
+    if (!overlay || !wrapper) return;
+    const pageEl = scrollerRef.current?.querySelector(
+      `[data-page-id="${lassoPageIdRef.current}"]`
+    );
+    if (!pageEl) return;
+    const wrapRect = wrapper.getBoundingClientRect();
+    const pRect = pageEl.getBoundingClientRect();
+    postToWetSurface({
+      ...overlay,
+      offsetX: pRect.left - wrapRect.left,
+      offsetY: pRect.top - wrapRect.top,
+      zoom: zoomRef.current,
+    });
+  }, [postToWetSurface]);
+
+  const sendToWetWorker = useCallback(
+    (msg: InkWorkerMessage) => {
+      // A stroke being drawn owns the wet surface. An unrelated blanket clear (the replay effect
+      // sends one on every zoom or page change) would drop its points in the worker, which then
+      // ignores the rest of the stroke; whoever ends a stroke resets activeStrokeRef first.
+      if (msg.type === 'clear' && msg.seq === undefined && activeStrokeRef.current) return;
+      postToWetSurface(msg);
+      if (msg.type === 'lasso-overlay') {
+        lassoOverlayRef.current = msg.liftedStrokes.length > 0 ? msg : null;
+      } else if (msg.type === 'clear') {
+        // Dismissing the selection drops its bounding box first; any other clear (zoom, page
+        // change, end of audio replay) must not take the selected strokes off the screen.
+        if (lassoBBoxRef.current === null) lassoOverlayRef.current = null;
+        else refreshLassoOverlay();
+      }
+    },
+    [postToWetSurface, refreshLassoOverlay]
+  );
+
+  /**
+   * Re-measures the page under a stroke in progress. handlePointerMove maps points with this cached
+   * geometry, so any scroll, resize or zoom mid-stroke must refresh it or the rest of the stroke
+   * is stored in the wrong place. Returns false when nothing is being drawn.
+   */
+  const syncActiveStrokeGeometry = useCallback(() => {
+    const active = activeStrokeRef.current;
+    const wrapper = stageWrapperRef.current;
+    if (!active || !wrapper) return false;
+    const wrapRect = wrapper.getBoundingClientRect();
+    const pRect = active.pageEl.getBoundingClientRect();
+    active.pageLeft = pRect.left;
+    active.pageTop = pRect.top;
+    active.offsetX = pRect.left - wrapRect.left;
+    active.offsetY = pRect.top - wrapRect.top;
+    return true;
+  }, []);
+
+  useLayoutEffect(() => {
+    syncActiveStrokeGeometry();
+    refreshLassoOverlay();
+  }, [zoom, syncActiveStrokeGeometry, refreshLassoOverlay]);
+
+  // Leaving the note with the pencil still down (Back tapped with the other hand) must not lose the
+  // stroke. Layout cleanup: the page slots are still mounted, passive cleanups run after they go.
+  useLayoutEffect(
+    () => () => {
+      const active = activeStrokeRef.current;
+      active?.pageEl.dispatchEvent(
+        new PointerEvent('pointercancel', {
+          pointerId: active.pointerId,
+          pointerType: active.pointerType,
+        })
+      );
+    },
+    []
+  );
 
   // 1. Mount ProMotion 120 Hz Governor + O(1) Dirty-Rect 2D OffscreenCanvas Worker + 120 Hz Scroll Bus
   useEffect(() => {
@@ -521,14 +664,34 @@ export function NoteEditor({
     const dpr = computeWetDpr(rect.width, rect.height);
     wetDprRef.current = dpr;
 
+    // Main-thread 2D ink. A transferred canvas can never be sized or drawn from this thread again
+    // (both throw), so losing the worker after the transfer needs a fresh canvas in its place.
+    let fallbackCanvas = wetCanvas;
+    let canvasTransferred = false;
+    const startMainThreadInk = (width: number, height: number, inkDpr: number) => {
+      workerRef.current?.terminate();
+      workerRef.current = null;
+      if (canvasTransferred) {
+        fallbackCanvas = document.createElement('canvas');
+        fallbackCanvas.className = wetCanvas.className;
+        wetCanvas.style.display = 'none';
+        wetCanvas.after(fallbackCanvas);
+        wetCanvasRef.current = fallbackCanvas;
+      }
+      fallbackCanvas.width = Math.max(1, Math.round(width * inkDpr));
+      fallbackCanvas.height = Math.max(1, Math.round(height * inkDpr));
+      fallbackWetCtxRef.current = fallbackCanvas.getContext('2d');
+      fallbackDirtyRef.current = null;
+    };
+
     // Transfer wet canvas to Dedicated OffscreenCanvas Worker (120 Hz AsyncSetLayerContents path)
     if (
       typeof OffscreenCanvas !== 'undefined' &&
       typeof wetCanvas.transferControlToOffscreen === 'function'
     ) {
+      let worker: Worker | null = null;
       try {
-        const offscreen = wetCanvas.transferControlToOffscreen();
-        const worker = new Worker(new URL('../workers/ink.worker.ts', import.meta.url), {
+        worker = new Worker(new URL('../workers/ink.worker.ts', import.meta.url), {
           type: 'module',
           name: 'quire-ink-worker',
         });
@@ -556,20 +719,33 @@ export function NoteEditor({
             }
           }
         };
+        // Script failed to load (stale deploy, offline cache miss) or a draw threw and left the
+        // worker's canvas state unbalanced: live ink would stay invisible or misplaced.
+        worker.onerror = (ev) => {
+          console.warn('Ink worker failed; drawing live ink on the main thread:', ev.message);
+          if (worker !== workerRef.current) return;
+          const r = wrapper.getBoundingClientRect();
+          startMainThreadInk(r.width, r.height, wetDprRef.current);
+          refreshLassoOverlay();
+          setTelemetry((prev) => ({
+            ...prev,
+            offscreenCanvasActive: false,
+            rendererBackend: '2d-main',
+          }));
+        };
+        const offscreen = wetCanvas.transferControlToOffscreen();
+        canvasTransferred = true;
         worker.postMessage(
           { type: 'init', canvas: offscreen, width: rect.width, height: rect.height, dpr },
           [offscreen]
         );
         workerRef.current = worker;
       } catch {
-        wetCanvas.width = Math.max(1, Math.round(rect.width * dpr));
-        wetCanvas.height = Math.max(1, Math.round(rect.height * dpr));
-        fallbackWetCtxRef.current = wetCanvas.getContext('2d');
+        worker?.terminate();
+        startMainThreadInk(rect.width, rect.height, dpr);
       }
     } else {
-      wetCanvas.width = Math.max(1, Math.round(rect.width * dpr));
-      wetCanvas.height = Math.max(1, Math.round(rect.height * dpr));
-      fallbackWetCtxRef.current = wetCanvas.getContext('2d');
+      startMainThreadInk(rect.width, rect.height, dpr);
     }
 
     let wetResizeTimer = 0;
@@ -588,8 +764,9 @@ export function NoteEditor({
       if (workerRef.current) {
         workerRef.current.postMessage({ type: 'resize', width: r.width, height: r.height, dpr: curDpr });
       } else {
-        wetCanvas.width = Math.max(1, Math.round(r.width * curDpr));
-        wetCanvas.height = Math.max(1, Math.round(r.height * curDpr));
+        fallbackCanvas.width = Math.max(1, Math.round(r.width * curDpr));
+        fallbackCanvas.height = Math.max(1, Math.round(r.height * curDpr));
+        fallbackDirtyRef.current = null;
       }
     };
     const resizeObs = new ResizeObserver(() => {
@@ -599,6 +776,11 @@ export function NoteEditor({
       flushWetResizeRef.current = applyWetResize;
       window.clearTimeout(wetResizeTimer);
       wetResizeTimer = window.setTimeout(applyWetResize, WET_RESIZE_SETTLE_MS);
+      // The page moves right away: a stroke in progress must not map points with its old position,
+      // and a live selection has to follow (posting it applies the resize at once).
+      lassoGeomRef.current = null;
+      syncActiveStrokeGeometry();
+      refreshLassoOverlay();
       if (fitWidthModeRef.current) {
         const page = noteRef.current.pages[activePageIndexRef.current] ?? noteRef.current.pages[0];
         const pageW = page?.widthPt ?? 612;
@@ -614,16 +796,8 @@ export function NoteEditor({
       read: () => ({ left: scroller.scrollLeft, top: scroller.scrollTop }),
       onReading: () => {
         governor.wake();
-        const active = activeStrokeRef.current;
-        if (active) {
-          const wrapRect = wrapper.getBoundingClientRect();
-          const pRect = active.pageEl.getBoundingClientRect();
-          active.pageLeft = pRect.left;
-          active.pageTop = pRect.top;
-          active.offsetX = pRect.left - wrapRect.left;
-          active.offsetY = pRect.top - wrapRect.top;
-          return;
-        }
+        if (syncActiveStrokeGeometry()) return;
+        refreshLassoOverlay();
         const dir = noteRef.current.scrollDirection;
         const viewportMidPx =
           dir === 'vertical'
@@ -829,7 +1003,10 @@ export function NoteEditor({
       const fitZoom = getFitWidthForScroller();
       const snappedToFit = Math.abs(pinch.targetZoom - fitZoom) / fitZoom <= 0.06;
       const nextZoom = snappedToFit ? fitZoom : pinch.targetZoom;
-      const changed = Math.abs(nextZoom - pinch.startZoom) > 0.004;
+      // Also compared with the zoom on screen: a resize can refit it mid-pinch, and an anchor left
+      // pending by a zoom that changes nothing would yank the view on some later, unrelated zoom.
+      const changed =
+        Math.abs(nextZoom - pinch.startZoom) > 0.004 && nextZoom !== zoomRef.current;
       // Taken while the preview transform is still applied: the spot shown under the fingers.
       // The preview scales the whole track, gaps and padding included, but the real layout
       // only scales the pages, so the view is re-anchored on that spot rather than on a scaled
@@ -913,7 +1090,20 @@ export function NoteEditor({
       previewPinch(pinch.startZoom * (zoomSpan / pinch.startDist), midX, midY);
     };
 
+    // Touch events keep going to the element the finger landed on. Once that element leaves the
+    // document (page or text box removed, PDF links reloaded) they no longer bubble to window, so
+    // the release is also watched on the touched elements. Those still in the document are left to
+    // the window listener: the undo recognizer on `scroller` must see the pinch before it ends.
+    let pinchTouchTargets: EventTarget[] = [];
+    const onOrphanTouchEnd = (ev: Event) => {
+      if (!(ev.currentTarget as Node).isConnected) onPinchTouchEnd(ev as TouchEvent);
+    };
     const detachTempTouchPinch = () => {
+      for (const target of pinchTouchTargets) {
+        target.removeEventListener('touchend', onOrphanTouchEnd);
+        target.removeEventListener('touchcancel', onOrphanTouchEnd);
+      }
+      pinchTouchTargets = [];
       window.removeEventListener('touchmove', onPinchTouchMove);
       window.removeEventListener('touchend', onPinchTouchEnd);
       window.removeEventListener('touchcancel', onPinchTouchEnd);
@@ -979,6 +1169,8 @@ export function NoteEditor({
         wetSeqRef.current += 1;
         sendToWetWorker({ type: 'clear' });
       }
+      // Same for a finger lasso: left live, it would go on dragging the selection with the pinch.
+      cancelLivePointer();
       const t0 = scoped[0];
       const t1 = scoped[1];
       pinch.touchId0 = t0.identifier;
@@ -987,10 +1179,25 @@ export function NoteEditor({
       const midX = (t0.clientX + t1.clientX) / 2;
       const midY = (t0.clientY + t1.clientY) / 2;
       beginPinch('touch', midX, midY, dist);
+      detachTempTouchPinch();
+      pinchTouchTargets = [t0.target, t1.target];
+      for (const target of pinchTouchTargets) {
+        target.addEventListener('touchend', onOrphanTouchEnd, { passive: true });
+        target.addEventListener('touchcancel', onOrphanTouchEnd, { passive: true });
+      }
       // Dynamically attach non-passive touchmove ONLY during active 2-finger pinch!
       window.addEventListener('touchmove', onPinchTouchMove, { passive: false });
       window.addEventListener('touchend', onPinchTouchEnd, { passive: true });
       window.addEventListener('touchcancel', onPinchTouchEnd, { passive: true });
+    };
+
+    // Two resting fingers or knuckles arm a pinch without moving. The pencil landing next to them
+    // must win: a pinch still active when handlePointerDown runs would reject the whole stroke.
+    const onPenDownCapture = (e: PointerEvent) => {
+      if (e.pointerType === 'pen' && pinch.active && !pinch.engaged) {
+        detachTempTouchPinch();
+        endPinchState();
+      }
     };
 
     // Passive Single-Finger Double-Tap Zoom (toggles Fit Width <-> ~2x anchored on tap point)
@@ -1061,7 +1268,8 @@ export function NoteEditor({
         const nextZoom = isNearFit ? clampZoom(fitZoom * 2) : fitZoom;
         setFitWidthMode(!isNearFit);
         // Keep the tapped spot under the finger as far as the new layout allows
-        pendingScrollRestoreRef.current = { anchor, settle: false };
+        // (at the zoom limit nothing changes: an unused anchor would misplace the next zoom)
+        if (nextZoom !== curZoom) pendingScrollRestoreRef.current = { anchor, settle: false };
         setZoom(nextZoom);
         inputTraceRecorder.recordDecision(
           ArbitrationDecision.DOUBLE_TAP_ZOOM,
@@ -1152,21 +1360,49 @@ export function NoteEditor({
     const onWindowBlurOrHidden = () => {
       palmGuardRef.current.reset();
       touchContactCount = 0;
-      if (pinch.active && pinch.source === 'touch') {
+      // Any source: a trackpad pinch interrupted by an app switch never gets its `gestureend`,
+      // and a pinch left active makes handlePointerDown reject every pointer, pen included.
+      if (pinch.active) {
         detachTempTouchPinch();
         commitPinch();
       }
     };
-    const onVisibilityChange = () => {
-      if (document.visibilityState === 'hidden') {
-        onWindowBlurOrHidden();
+    // Suspending the app mid-contact can swallow the pointerup/pointercancel, and the next
+    // pointerdown would then overwrite the unfinished stroke. Replay the page's own pointercancel
+    // path instead: it commits pen ink, drops touch dots and releases the eraser or lasso.
+    const cancelLivePointer = () => {
+      const active = activeStrokeRef.current;
+      const drag = lassoDragRef.current;
+      if (active) {
+        active.pageEl.dispatchEvent(
+          new PointerEvent('pointercancel', {
+            pointerId: active.pointerId,
+            pointerType: active.pointerType,
+          })
+        );
+      } else if (drag.active && drag.pageEl && drag.pointerId !== null) {
+        drag.pageEl.dispatchEvent(
+          new PointerEvent('pointercancel', { pointerId: drag.pointerId })
+        );
+      } else if (lassoDrawingRef.current && lassoPointerIdRef.current !== null) {
+        window.dispatchEvent(
+          new PointerEvent('pointercancel', { pointerId: lassoPointerIdRef.current })
+        );
       }
+    };
+    const onPageHide = () => {
+      cancelLivePointer();
+      onWindowBlurOrHidden();
+    };
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') onPageHide();
     };
 
     const contactOpts: AddEventListenerOptions = { capture: true, passive: true };
     window.addEventListener('touchstart', onTouchContactChange, contactOpts);
     window.addEventListener('touchend', onTouchContactChange, contactOpts);
     window.addEventListener('touchcancel', onTouchContactChange, contactOpts);
+    scroller.addEventListener('pointerdown', onPenDownCapture, contactOpts);
     scroller.addEventListener('touchstart', onPinchTouchStart, { passive: true });
     scroller.addEventListener('touchstart', onDoubleTapTouchStart, { passive: true });
     scroller.addEventListener('touchend', onDoubleTapTouchEnd, { passive: true });
@@ -1176,7 +1412,10 @@ export function NoteEditor({
     scroller.addEventListener('gestureend', onGestureEnd, { passive: false });
     scroller.addEventListener('wheel', onPinchWheel, { passive: false });
     window.addEventListener('blur', onWindowBlurOrHidden);
-    document.addEventListener('visibilitychange', onVisibilityChange);
+    // Window capture: must run before App's own hidden/pagehide listeners flush pending saves,
+    // so the stroke committed here is part of that flush.
+    window.addEventListener('visibilitychange', onVisibilityChange, true);
+    window.addEventListener('pagehide', onPageHide, true);
 
     const detachMultiFinger = attachMultiFingerUndoRedo(scroller, {
       onUndo: () => {
@@ -1202,6 +1441,7 @@ export function NoteEditor({
       window.removeEventListener('touchstart', onTouchContactChange, true);
       window.removeEventListener('touchend', onTouchContactChange, true);
       window.removeEventListener('touchcancel', onTouchContactChange, true);
+      scroller.removeEventListener('pointerdown', onPenDownCapture, true);
       scroller.removeEventListener('touchstart', onPinchTouchStart);
       scroller.removeEventListener('touchstart', onDoubleTapTouchStart);
       scroller.removeEventListener('touchend', onDoubleTapTouchEnd);
@@ -1211,7 +1451,8 @@ export function NoteEditor({
       scroller.removeEventListener('gestureend', onGestureEnd);
       scroller.removeEventListener('wheel', onPinchWheel);
       window.removeEventListener('blur', onWindowBlurOrHidden);
-      document.removeEventListener('visibilitychange', onVisibilityChange);
+      window.removeEventListener('visibilitychange', onVisibilityChange, true);
+      window.removeEventListener('pagehide', onPageHide, true);
       detachMultiFinger();
       scroller.removeEventListener('scroll', onScroll);
       scroller.removeEventListener('touchstart', onScrollTouchStart);
@@ -1226,9 +1467,10 @@ export function NoteEditor({
         // WebKit keeps a removed canvas's backing store until GC and counts it against the
         // page's canvas memory limit
         fallbackWetCtxRef.current = null;
-        wetCanvas.width = 1;
-        wetCanvas.height = 1;
+        fallbackCanvas.width = 1;
+        fallbackCanvas.height = 1;
       }
+      if (fallbackCanvas !== wetCanvas) fallbackCanvas.remove();
       governor.dispose();
     };
   }, []);
@@ -1252,6 +1494,23 @@ export function NoteEditor({
       inputTraceRecorder.detach();
     };
   }, [settings.recordInputTrace]);
+
+  // A pen contact that began on a page can end elsewhere (the text and hand tools do not capture
+  // the pointer, and a page can be removed under it). The page then never sees the lift, and the
+  // palm guard would reject every finger, pinch and undo tap from there on.
+  useEffect(() => {
+    const onPenLift = (e: PointerEvent) => {
+      if (e.pointerType === 'pen' && palmGuardRef.current.isPenActive()) {
+        palmGuardRef.current.notePenUp();
+      }
+    };
+    window.addEventListener('pointerup', onPenLift, true);
+    window.addEventListener('pointercancel', onPenLift, true);
+    return () => {
+      window.removeEventListener('pointerup', onPenLift, true);
+      window.removeEventListener('pointercancel', onPenLift, true);
+    };
+  }, []);
 
   const computeFitWidthZoom = useCallback(() => {
     const scroller = scrollerRef.current;
@@ -1291,6 +1550,24 @@ export function NoteEditor({
     };
   }, [sidebarCollapsed, computeFitWidthZoom]);
 
+  // Zoom changes that bring no anchor of their own (rotation, sidebar, Fit and zoom buttons) must
+  // hold the place too. Left alone, the scroll offset would point at a page many pages away, and
+  // as it does not change no scroll event would report that page active: it would stay blank.
+  // During render the DOM still has the old layout, so this records what is on screen now.
+  const laidOutZoomRef = useRef(zoom);
+  if (laidOutZoomRef.current !== zoom && !pendingScrollRestoreRef.current) {
+    const scroller = scrollerRef.current;
+    if (scroller && (scroller.scrollTop > 0 || scroller.scrollLeft > 0)) {
+      const view = scroller.getBoundingClientRect();
+      const anchor = captureViewAnchor(
+        view.left + view.width / 2,
+        note.scrollDirection === 'vertical' ? view.top : view.top + view.height / 2
+      );
+      if (anchor) pendingScrollRestoreRef.current = { anchor, settle: false };
+    }
+  }
+  laidOutZoomRef.current = zoom;
+
   // Restore scroll anchor synchronously after a pinch-to-zoom or double-tap zoom commit updates page layout
   useLayoutEffect(() => {
     const restore = pendingScrollRestoreRef.current;
@@ -1322,10 +1599,20 @@ export function NoteEditor({
     onClearJumpRequest();
   }, [jumpToPageRequest, onClearJumpRequest]);
 
-  // Clean up playback audio ObjectURL & thumbnail debounce timer on unmount
+  // Debounced thumbnail refreshes by page id (editing page 2 must not cancel page 1's)
+  const pendingThumbsRef = useRef(new Map<string, { timer: number; run: () => void }>());
+
+  // Clean up playback audio ObjectURL & flush debounced thumbnail refreshes on unmount
   useEffect(() => {
     return () => {
-      window.clearTimeout(thumbTimerRef.current);
+      // Leaving within the debounce window must not drop the refresh: the library card would
+      // keep showing the page as it was before the last edits.
+      const pending = [...pendingThumbsRef.current.values()];
+      pendingThumbsRef.current.clear();
+      for (const { timer, run } of pending) {
+        window.clearTimeout(timer);
+        run();
+      }
       if (audioElRef.current) {
         audioElRef.current.pause();
         audioElRef.current.src = '';
@@ -1337,10 +1624,21 @@ export function NoteEditor({
     };
   }, []);
 
+  // Wipes replayed ink off the wet surface, which live strokes and the lasso share
+  const clearReplaySurface = useCallback(() => {
+    // An unconditional clear drops the worker's points of a stroke being drawn right now, and
+    // the rest of that stroke would stay invisible until pen-up. Its next sample repaints anyway.
+    if (activeStrokeRef.current) return;
+    // A selection's strokes are hidden on the page and shown only by the overlay wiped here,
+    // so it has to be dropped with it or the selected ink vanishes.
+    if (lassoBBoxRef.current) clearLasso();
+    else sendToWetWorker({ type: 'clear' });
+  }, [sendToWetWorker]);
+
   // 120 FPS Audio-Synced Progressive Ink Replay Loop (FR-AUD-03)
   useEffect(() => {
     if (!isPlaying || !playbackSessionId) {
-      sendToWetWorker({ type: 'clear' });
+      clearReplaySurface();
       return;
     }
     governorRef.current?.setPinned(true);
@@ -1387,6 +1685,12 @@ export function NoteEditor({
     const step = () => {
       if (stopped) return;
       const el = audioElRef.current;
+      if (el?.paused) {
+        // Paused from outside (phone call, Siri, app switch, lock screen) or never started
+        // (play() refused): without this the loop and the 120 Hz governor would run forever.
+        setIsPlaying(false);
+        return;
+      }
       if (el) {
         const ms = el.currentTime * 1000;
         commitTime(ms);
@@ -1423,13 +1727,9 @@ export function NoteEditor({
           }
         }
       }
-      // Media paused from outside (call, Siri, refused play()) holds its position: poll slowly.
-      window.setTimeout(
-        () => {
-          if (!stopped) ch.port2.postMessage(null);
-        },
-        el?.paused ? PLAYBACK_UI_INTERVAL_MS : 8
-      );
+      window.setTimeout(() => {
+        if (!stopped) ch.port2.postMessage(null);
+      }, 8);
     };
 
     ch.port1.onmessage = step;
@@ -1441,11 +1741,28 @@ export function NoteEditor({
       ch.port1.close();
       ch.port2.close();
       // Pausing leaves the timeline on the last sampled position, not the last UI refresh.
-      if (sampledMs !== committedMs) setPlaybackTimeMs(sampledMs);
+      // An unloaded or switched recording has already set its own.
+      if (
+        sampledMs !== committedMs &&
+        audioElRef.current?.dataset.sessionId === playbackSessionId
+      ) {
+        setPlaybackTimeMs(sampledMs);
+      }
       governorRef.current?.setPinned(false);
-      sendToWetWorker({ type: 'clear' });
+      if (replayShown && activeStrokeRef.current) {
+        // The clear below spares the live stroke; take only the replayed ink off the surface.
+        sendToWetWorker({
+          type: 'replay-frame',
+          offsetX: 0,
+          offsetY: 0,
+          zoom,
+          paperTheme: 'light',
+          activeStrokes: [],
+        });
+      }
+      clearReplaySurface();
     };
-  }, [isPlaying, playbackSessionId, activePageIndex, zoom, sendToWetWorker]);
+  }, [isPlaying, playbackSessionId, activePageIndex, zoom, sendToWetWorker, clearReplaySurface]);
 
   // Undo / Redo helpers (50+ steps per session, CUJ 2)
   const pushCommand = useCallback((cmd: UndoCommand) => {
@@ -1454,10 +1771,17 @@ export function NoteEditor({
     redoStackRef.current = [];
   }, []);
 
+  // An open lasso selection shows its strokes on the wet overlay and hides them on the page, so
+  // undoing under it would leave the old ink on screen (and transform it on the next drag).
+  const dropSelectionBeforeHistory = () => {
+    if (lassoBBoxRef.current) clearLasso();
+  };
+
   const performUndo = useCallback(
     (fromGesture = false) => {
-      const cmd = undoStackRef.current.pop();
+      const cmd = popApplicableCommand(undoStackRef.current, noteRef.current.pages);
       if (!cmd) return;
+      dropSelectionBeforeHistory();
       cmd.undo();
       redoStackRef.current.push(cmd);
       if (fromGesture) onToast(`Undo: ${cmd.description}`, 1400);
@@ -1467,8 +1791,9 @@ export function NoteEditor({
 
   const performRedo = useCallback(
     (fromGesture = false) => {
-      const cmd = redoStackRef.current.pop();
+      const cmd = popApplicableCommand(redoStackRef.current, noteRef.current.pages);
       if (!cmd) return;
+      dropSelectionBeforeHistory();
       cmd.redo();
       undoStackRef.current.push(cmd);
       if (fromGesture) onToast(`Redo: ${cmd.description}`, 1400);
@@ -1483,6 +1808,9 @@ export function NoteEditor({
         if (document.activeElement?.tagName === 'TEXTAREA' || document.activeElement?.tagName === 'INPUT') {
           return;
         }
+        // Behind a dialog (Page Manager, or "open in another tab" while storage is handed over)
+        // the page is out of sight: never change ink the user cannot see
+        if (document.querySelector('[aria-modal="true"]')) return;
         e.preventDefault();
         if (e.shiftKey) performRedo();
         else performUndo();
@@ -1492,20 +1820,11 @@ export function NoteEditor({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [performUndo, performRedo]);
 
-  const thumbPendingRef = useRef(new Map<string, () => void>());
-
-  // Built outside mutatePageStrokes on purpose: closures sharing a scope share their captured
-  // variables, so an inline version would pin `before`/`after` on the Add stroke entries too.
-  const snapshotCommand = (
-    description: string,
-    apply: (list: VectorStroke[]) => void,
-    before: VectorStroke[],
-    after: VectorStroke[]
-  ): UndoCommand => ({
-    description,
-    undo: () => apply(before),
-    redo: () => apply(after),
-  });
+  // Undo step of the current eraser sweep, null until its first dab removes something. Also lets a
+  // pinch take back what its first finger rubbed out on landing.
+  const eraserSweepRef = useRef<{ command: UndoCommand } | null>(null);
+  // Newest pushed edit; lets one eraser sweep collapse into a single undo step (see below)
+  const lastEditRef = useRef<StrokeEdit | null>(null);
 
   const mutatePageStrokes = useCallback(
     (
@@ -1555,21 +1874,26 @@ export function NoteEditor({
         const dirtyIds = shouldAppendNextPage
           ? [pageId, nextPages[nextPages.length - 1].pageId]
           : [pageId];
+        noteRef.current = next;
         onUpdateNote(next, dirtyIds);
 
         // Schedule debounced OPFS thumbnail refresh for the modified page
         const targetPageDesc = nextPages.find((p) => p.pageId === pageId);
         if (targetPageDesc) {
-          window.clearTimeout(thumbTimerRef.current);
-          // Kept per page: a deferred refresh must survive a later edit on another page.
-          thumbPendingRef.current.set(pageId, () => {
-            void generateAndCacheThumbnail(
+          const pendingThumbs = pendingThumbsRef.current;
+          window.clearTimeout(pendingThumbs.get(pageId)?.timer);
+          const run = () => {
+            pendingThumbs.delete(pageId);
+            generateAndCacheThumbnail(
               targetPageDesc,
               nextStrokesByPage[pageId] ?? [],
               nextTextBoxesByPage[pageId] ?? []
-            );
-          });
-          const refreshThumb = () => {
+            ).catch((err) => {
+              // Only a preview cache, redrawn on the next edit; the ink is saved separately
+              logDiagnostic('warn', 'thumbnails', 'Thumbnail refresh failed', err);
+            });
+          };
+          const refresh = () => {
             // Redrawing a dense page here would drop frames under a stroke, erase or lasso still
             // in contact: wait for a quiet moment.
             if (
@@ -1577,27 +1901,47 @@ export function NoteEditor({
               lassoDrawingRef.current ||
               lassoDragRef.current.active
             ) {
-              thumbTimerRef.current = window.setTimeout(refreshThumb, 900);
+              entry.timer = window.setTimeout(refresh, 900);
               return;
             }
-            thumbPendingRef.current.forEach((run) => run());
-            thumbPendingRef.current.clear();
+            run();
           };
-          thumbTimerRef.current = window.setTimeout(refreshThumb, 900);
+          const entry = { timer: window.setTimeout(refresh, 900), run };
+          pendingThumbs.set(pageId, entry);
         }
       };
       apply(after);
+      // A sweep of the eraser edits the page on nearly every pointermove. As one command each,
+      // a single long sweep would push all earlier history (and its own first erasures) off
+      // the capped stack, leaving that ink unrecoverable: extend the sweep's command instead.
+      const sweep = activeStrokeRef.current?.color === 'eraser';
+      const last = lastEditRef.current;
+      if (
+        sweep &&
+        last &&
+        last.pageId === pageId &&
+        eraserSweepRef.current?.command === last.cmd &&
+        undoStackRef.current[undoStackRef.current.length - 1] === last.cmd
+      ) {
+        last.after = after;
+        redoStackRef.current = [];
+        return;
+      }
+      const current = () => noteRef.current.strokesByPage[pageId] ?? [];
       if (appended) {
-        const others = () =>
-          (noteRef.current.strokesByPage[pageId] ?? []).filter((s) => s.id !== appended.id);
+        const others = () => current().filter((s) => s.id !== appended.id);
+        lastEditRef.current = null;
         pushCommand({
           description: label,
+          pageId,
           undo: () => apply(others()),
           redo: () => apply([...others(), appended]),
         });
         return;
       }
-      pushCommand(snapshotCommand(label, apply, before, after));
+      const edit = createSnapshotEdit(label, pageId, current, apply, before, after);
+      lastEditRef.current = edit;
+      pushCommand(edit.cmd);
     },
     [onUpdateNote, pushCommand, settings.defaultTemplate, settings.defaultPaperTheme]
   );
@@ -1737,10 +2081,137 @@ export function NoteEditor({
     sendToWetWorker({ type: 'clear' });
   };
 
+  /** Commits an in-progress ink stroke to the page it was started on. */
+  const commitInkStroke = (active: NonNullable<typeof activeStrokeRef.current>) => {
+    // Trim transient lookahead tip on the Wet surface while keeping the exact stroke
+    // visible until WebKit's next Page::updateRendering() -> CommitLayerTree presents the Dry layer!
+    const finishedSeq = active.seq;
+    sendToWetWorker({
+      type: 'wet-trim',
+      seq: finishedSeq,
+      offsetX: active.offsetX,
+      offsetY: active.offsetY,
+      zoom,
+    });
+    activeStrokeRef.current = null;
+
+    const endAudioMs =
+      active.audioSessionId && isRecordingThisNote && recordingState === 'recording'
+        ? getRecordingElapsedMs()
+        : active.startAudioMs !== undefined
+        ? active.startAudioMs + (active.points[active.points.length - 1]?.dtMs ?? 0)
+        : undefined;
+
+    const committed: VectorStroke = {
+      id: createId('str'),
+      pageId: active.page.pageId,
+      tool: active.tool,
+      color: active.color,
+      width: active.width,
+      points: active.points,
+      bbox: computeBBox(active.points, active.width),
+      shapeKind: 'freehand',
+      audioSessionId: active.audioSessionId,
+      startAudioMs: active.startAudioMs,
+      endAudioMs,
+    };
+
+    mutatePageStrokes(active.page.pageId, (prev) => [...prev, committed], 'Add stroke', committed);
+
+    // Clear Wet OffscreenCanvas in a post-rAF macrotask strictly AFTER WebKit flushes the Dry CommitLayerTree
+    window.requestAnimationFrame(() => {
+      window.setTimeout(() => {
+        sendToWetWorker({ type: 'clear', seq: finishedSeq });
+      }, 0);
+    });
+  };
+
+  /**
+   * Closes a stroke whose pointerup has not arrived (and may never arrive) without losing its ink.
+   * Finger strokes are discarded, exactly like a touch pointercancel.
+   */
+  const settleInterruptedStroke = () => {
+    const active = activeStrokeRef.current;
+    if (!active) return;
+    // A single-point pen "stroke" here can be a replayed pointerdown, not ink worth keeping.
+    if (active.color !== 'eraser' && active.pointerType !== 'touch' && active.points.length > 1) {
+      commitInkStroke(active);
+      return;
+    }
+    activeStrokeRef.current = null;
+    wetSeqRef.current += 1;
+    sendToWetWorker({ type: 'clear' });
+  };
+
+  // Zoom changed under a live stroke (rotation, Split View resize refitting the width): re-measure
+  // the cached page origin, or every further sample maps to the wrong spot on the page.
+  useLayoutEffect(() => {
+    const active = activeStrokeRef.current;
+    if (!active || !stageWrapperRef.current) return;
+    const { offsetX, offsetY, pRect } = getPageOffsets(active.pageEl);
+    active.pageLeft = pRect.left;
+    active.pageTop = pRect.top;
+    active.offsetX = offsetX;
+    active.offsetY = offsetY;
+  }, [zoom]);
+
+  // Suspending or leaving the note mid-stroke: iPadOS may never deliver the pointerup, so settle the
+  // stroke now. Window capture runs ahead of App's own hidden/pagehide listeners, which flush saves.
+  const settleInterruptedStrokeRef = useRef(settleInterruptedStroke);
+  settleInterruptedStrokeRef.current = settleInterruptedStroke;
+
+  /** Finishes a gesture whose pointerup did not reach the page slot it started on. */
+  const finishStrayGesture = (e: PointerEvent) => {
+    const cancelled = e.type === 'pointercancel';
+    const active = activeStrokeRef.current;
+    if (active) {
+      if (active.pointerId === e.pointerId) handlePointerUp(e, active.page, active.pageEl, cancelled);
+      return;
+    }
+    const drag = lassoDragRef.current;
+    if (!drag.active || drag.pointerId !== e.pointerId || !drag.pageEl) return;
+    const page = noteRef.current.pages.find((p) => p.pageId === lassoPageId);
+    if (page) handlePointerUp(e, page, drag.pageEl, cancelled);
+    else drag.active = false;
+  };
+  const finishStrayGestureRef = useRef(finishStrayGesture);
+  finishStrayGestureRef.current = finishStrayGesture;
+  useEffect(() => {
+    // Bubble phase: the slot's own handler runs first and normally leaves nothing to finish.
+    const onEnd = (e: PointerEvent) => finishStrayGestureRef.current(e);
+    window.addEventListener('pointerup', onEnd);
+    window.addEventListener('pointercancel', onEnd);
+    return () => {
+      window.removeEventListener('pointerup', onEnd);
+      window.removeEventListener('pointercancel', onEnd);
+    };
+  }, []);
+
+  useEffect(() => {
+    const onHidden = (e: Event) => {
+      if (e.type === 'pagehide' || document.visibilityState === 'hidden') {
+        settleInterruptedStrokeRef.current();
+      }
+    };
+    window.addEventListener('visibilitychange', onHidden, true);
+    window.addEventListener('pagehide', onHidden, true);
+    return () => {
+      window.removeEventListener('visibilitychange', onHidden, true);
+      window.removeEventListener('pagehide', onHidden, true);
+      settleInterruptedStrokeRef.current();
+      // A marquee still being drawn would keep its window listeners firing into the dead editor.
+      lassoWindowCleanupRef.current?.();
+      lassoWindowCleanupRef.current = null;
+    };
+  }, []);
+
   /* ============================================================================
      Pointer Input Handling (240 Hz Coalesced + Predicted + Palm Rejection)
      ============================================================================ */
   const handlePointerDown = (e: PointerEvent, page: PageDescriptor, pageEl: HTMLDivElement) => {
+    // A right/middle click opens a context menu that swallows its pointerup: never start a gesture.
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+
     governorRef.current?.wake();
     // Page rects are measured below; a zoom glide still in flight would offset them.
     cancelZoomSettle();
@@ -1811,6 +2282,30 @@ export function NoteEditor({
       );
       return;
     }
+
+    // A second finger landing on a finger-eraser contact starts a pinch or two-finger tap, which
+    // must not erase: skip its dab and take back what the first finger rubbed out on landing.
+    const sweeping = activeStrokeRef.current;
+    if (
+      sweeping?.color === 'eraser' &&
+      sweeping.pointerType === 'touch' &&
+      sweeping.pointerId !== e.pointerId &&
+      e.pointerType === 'touch'
+    ) {
+      settleInterruptedStroke();
+      const sweep = eraserSweepRef.current;
+      if (
+        sweep &&
+        undoStackRef.current.at(-1) === sweep.command &&
+        (e.timeStamp || performance.now()) - sweeping.startPerf < 350
+      ) {
+        performUndo();
+      }
+      return;
+    }
+
+    // The previous stroke never got its pointerup: keep its ink instead of overwriting it.
+    settleInterruptedStroke();
 
     // Bumping the signal re-renders the whole editor in the middle of a pen-down, so only do it
     // when the toolbar actually has a popover or edit mode to dismiss.
@@ -1904,6 +2399,7 @@ export function NoteEditor({
     // Eraser tool (Analytical Precision Partial or Whole-Stroke + live 120 Hz cursor ring)
     if (tool === 'eraser') {
       const radiusPt = getEraserRadiusPt();
+      eraserSweepRef.current = null;
       applyEraserAt(page.pageId, xPt, yPt);
       sendToWetWorker({
         type: 'eraser-cursor',
@@ -1995,6 +2491,8 @@ export function NoteEditor({
       }
       lassoWindowCleanupRef.current?.();
       lassoWindowCleanupRef.current = null;
+      // A drag that lost its pointerup on another page would otherwise swallow this marquee.
+      lassoDragRef.current.active = false;
       setLassoPageId(page.pageId);
       // A fresh [] would re-render the whole editor on every marquee pen-down.
       setLassoStrokeIds((prev) => (prev.length === 0 ? prev : []));
@@ -2133,6 +2631,13 @@ export function NoteEditor({
   const handlePointerMove = (e: PointerEvent, page: PageDescriptor, pageEl: HTMLDivElement) => {
     if (e.pointerType === 'touch' && palmGuardRef.current.shouldRejectTouch(e)) return;
 
+    // Hovering mouse with no button held: if its pointerup was lost (released outside the window,
+    // over a dialog), end the gesture here instead of inking along with the hover.
+    if (e.pointerType === 'mouse' && e.buttons === 0) {
+      handlePointerUp(e, page, pageEl);
+      return;
+    }
+
     // Safari 27 dispatches every Apple Pencil pointermove a second time right after the matching
     // touchmove, carrying the identical coalesced batch (45% of all pen moves in device traces).
     // Drop the replay before paying for coalesced/predicted unpacking, eraser sweeps or lasso posts.
@@ -2151,10 +2656,19 @@ export function NoteEditor({
     lastMove.x = e.clientX;
     lastMove.y = e.clientY;
 
-    // Active Lasso marquee, move, or corner resize
-    if (tool === 'lasso') {
+    // Active Lasso marquee, move, or corner resize. A stroke that was already down when the tool
+    // was switched to Lasso keeps ownership of its pointer until it lifts.
+    if (tool === 'lasso' && activeStrokeRef.current?.pointerId !== e.pointerId) {
       // Hovering (Pencil or mouse) with no drag or marquee in progress: nothing to measure.
       if (!lassoDragRef.current.active && !lassoDrawingRef.current) return;
+      // A second finger turned this into a pinch / two-finger scroll: drop the lasso gesture, or
+      // lifting the fingers would commit their travel as a move of the selected ink.
+      if (pinchActiveRef.current && e.pointerType === 'touch') {
+        handlePointerUp(e, page, pageEl, true);
+        return;
+      }
+      // Without pointer capture the move can land on another page: its coordinates do not apply.
+      if (page.pageId !== lassoPageId) return;
       const pageMayHaveMoved = lassoGeomRef.current === null || pinchActiveRef.current;
       const { offsetX, offsetY, pRect } = getLassoPageOffsets(pageEl);
       const pt = { x: (e.clientX - pRect.left) / zoom, y: (e.clientY - pRect.top) / zoom };
@@ -2247,9 +2761,10 @@ export function NoteEditor({
     // Active Eraser sweep + live 120 Hz circular cursor ring
     if (active.color === 'eraser') {
       const pt = toPageCoords(e.clientX, e.clientY);
+      // Coordinates are relative to the page the sweep started on, so erase only there.
       // Pressure/tilt-only moves of a still Pencil: this exact spot was just swept, so there is
       // nothing left to test, commit or redraw unless the page's ink changed since.
-      const inkNow = noteRef.current.strokesByPage[page.pageId];
+      const inkNow = noteRef.current.strokesByPage[active.page.pageId];
       const swept = lastEraserSampleRef.current;
       if (
         swept.stroke === active &&
@@ -2260,7 +2775,7 @@ export function NoteEditor({
         return;
       }
       lastEraserSampleRef.current = { stroke: active, ink: inkNow, x: pt.x, y: pt.y };
-      applyEraserAt(page.pageId, pt.x, pt.y);
+      applyEraserAt(active.page.pageId, pt.x, pt.y);
       sendToWetWorker({
         type: 'eraser-cursor',
         offsetX: active.offsetX,
@@ -2341,8 +2856,12 @@ export function NoteEditor({
       palmGuardRef.current.notePenUp();
     }
 
-    // Finish Lasso selection or commit Lasso move/resize
-    if (tool === 'lasso') {
+    // Finish Lasso selection or commit Lasso move/resize (never swallow the pointerup of a stroke
+    // that was already down when the tool was switched to Lasso: its ink would be lost)
+    if (tool === 'lasso' && activeStrokeRef.current?.pointerId !== e.pointerId) {
+      // Lifted over another page (no pointer capture): the window pointerup listeners finish the
+      // gesture on the page it belongs to.
+      if (page.pageId !== lassoPageId) return;
       if (lassoDragRef.current.active) {
         if (lassoDragRef.current.pointerId !== e.pointerId) return;
         const { dx, dy, scale, anchorX, anchorY } = lassoDragRef.current;
@@ -2431,47 +2950,17 @@ export function NoteEditor({
       return;
     }
 
-    // Trim transient lookahead tip on the Wet surface while keeping the exact stroke
-    // visible until WebKit's next Page::updateRendering() -> CommitLayerTree presents the Dry layer!
-    const finishedSeq = active.seq;
-    sendToWetWorker({
-      type: 'wet-trim',
-      seq: finishedSeq,
-      offsetX: active.offsetX,
-      offsetY: active.offsetY,
-      zoom,
-    });
-    activeStrokeRef.current = null;
+    commitInkStroke(active);
+  };
 
-    const endAudioMs =
-      active.audioSessionId && isRecordingThisNote && recordingState === 'recording'
-        ? getRecordingElapsedMs()
-        : active.startAudioMs !== undefined
-        ? active.startAudioMs + (active.points[active.points.length - 1]?.dtMs ?? 0)
-        : undefined;
-
-    const committed: VectorStroke = {
-      id: createId('str'),
-      pageId: page.pageId,
-      tool: active.tool,
-      color: active.color,
-      width: active.width,
-      points: active.points,
-      bbox: computeBBox(active.points, active.width),
-      shapeKind: 'freehand',
-      audioSessionId: active.audioSessionId,
-      startAudioMs: active.startAudioMs,
-      endAudioMs,
-    };
-
-    mutatePageStrokes(page.pageId, (prev) => [...prev, committed], 'Add stroke', committed);
-
-    // Clear Wet OffscreenCanvas in a post-rAF macrotask strictly AFTER WebKit flushes the Dry CommitLayerTree
-    window.requestAnimationFrame(() => {
-      window.setTimeout(() => {
-        sendToWetWorker({ type: 'clear', seq: finishedSeq });
-      }, 0);
-    });
+  const eraseStrokes = (
+    pageId: string,
+    updater: (prev: VectorStroke[]) => VectorStroke[],
+    label: string
+  ) => {
+    mutatePageStrokes(pageId, updater, label);
+    const command = undoStackRef.current.at(-1);
+    eraserSweepRef.current = command ? { command } : null;
   };
 
   const liveStrokesRef = useRef<{ list: VectorStroke[]; set: Set<VectorStroke> } | null>(null);
@@ -2502,11 +2991,7 @@ export function NoteEditor({
         if (hitTestStroke(s, xPt, yPt, radius)) hitIds.add(s.id);
       }
       if (hitIds.size === 0) return;
-      mutatePageStrokes(
-        pageId,
-        (prev) => prev.filter((s) => !hitIds.has(s.id)),
-        'Erase stroke'
-      );
+      eraseStrokes(pageId, (prev) => prev.filter((s) => !hitIds.has(s.id)), 'Erase stroke');
     } else {
       // Clip the few candidates first: most sweep moves only pass near ink, and must not
       // rebuild the whole 5,000-stroke list just to find out nothing changed.
@@ -2522,7 +3007,7 @@ export function NoteEditor({
         if (split === undefined) next.push(s);
         else next.push(...split);
       }
-      mutatePageStrokes(pageId, () => next, 'Partial vector erase');
+      eraseStrokes(pageId, () => next, 'Partial vector erase');
     }
   };
 
@@ -2543,6 +3028,7 @@ export function NoteEditor({
       return;
     }
     lassoBBoxRef.current = null;
+    lassoLiftedRef.current = null;
     lassoDragRef.current.active = false;
     lassoPolygonRef.current = [];
     setLassoStrokeIds((prev) => (prev.length === 0 ? prev : []));
@@ -2550,6 +3036,56 @@ export function NoteEditor({
     wetSeqRef.current += 1;
     sendToWetWorker({ type: 'clear' });
   };
+
+  // Selected strokes are hidden on the page and exist only on the wet overlay, which is wiped by
+  // the replay effect above (zoom, page change, playback) and by a resize, and does not scroll.
+  // Lift them again from the note after any of these, and after undo/redo changed them; let go
+  // of the selection when they are gone or a replay needs the overlay.
+  const lassoStrokes = lassoPageId ? note.strokesByPage[lassoPageId] : undefined;
+  useEffect(() => {
+    if (!lassoPageId || lassoStrokeIds.length === 0) return;
+    const wrapper = stageWrapperRef.current;
+    const scroller = scrollerRef.current;
+    const page = noteRef.current.pages.find((p) => p.pageId === lassoPageId);
+    const lifted = (lassoStrokes ?? []).filter((s) => hiddenStrokeIds.has(s.id));
+    if (isPlaying || !page || !wrapper || !scroller || lifted.length === 0) {
+      clearLasso();
+      return;
+    }
+    const box = computeStrokesBBox(lifted);
+    const lift = () => {
+      if (lassoDragRef.current.active) return;
+      const pageEl = scroller.querySelector<HTMLDivElement>(`[data-page-id="${page.pageId}"]`);
+      if (!pageEl) return;
+      lassoBBoxRef.current = box;
+      lassoDragRef.current.anchorX = (box.minX + box.maxX) / 2;
+      lassoDragRef.current.anchorY = (box.minY + box.maxY) / 2;
+      const { offsetX, offsetY } = getPageOffsets(pageEl);
+      sendToWetWorker({
+        type: 'lasso-overlay',
+        offsetX,
+        offsetY,
+        zoom: zoomRef.current,
+        paperTheme: getEffectivePaperTheme(page),
+        polygon: [],
+        bbox: box,
+        liftedStrokes: lifted,
+        dx: 0,
+        dy: 0,
+        scale: 1,
+        anchorX: lassoDragRef.current.anchorX,
+        anchorY: lassoDragRef.current.anchorY,
+      });
+    };
+    lift();
+    scroller.addEventListener('scroll', lift, { passive: true });
+    const resizeObs = new ResizeObserver(lift);
+    resizeObs.observe(wrapper);
+    return () => {
+      scroller.removeEventListener('scroll', lift);
+      resizeObs.disconnect();
+    };
+  }, [lassoPageId, lassoStrokeIds, lassoStrokes, isPlaying, activePageIndex, zoom]);
 
   const recolorLasso = (newColor: string) => {
     if (!lassoPageId || lassoStrokeIds.length === 0) return;
@@ -2616,17 +3152,70 @@ export function NoteEditor({
   /* ============================================================================
      Audio Recording & Playback Controls (FR-AUD-01..04)
      ============================================================================ */
+  // Bumped whenever an audio load still in flight must not touch the player any more: a newer
+  // load, a recording that was switched, deleted or started, or the editor unmounting.
+  const audioLoadSeqRef = useRef(0);
+  const unmountedRef = useRef(false);
+  // Layout effect: Preact defers useEffect cleanups until after the next paint.
+  useLayoutEffect(() => {
+    unmountedRef.current = false;
+    return () => {
+      unmountedRef.current = true;
+      audioLoadSeqRef.current += 1;
+    };
+  }, []);
+
+  /** Stops playback for good (not a pause): the next Play loads the selected recording afresh. */
+  const unloadPlayback = () => {
+    audioLoadSeqRef.current += 1;
+    const el = audioElRef.current;
+    if (el) {
+      delete el.dataset.sessionId;
+      el.pause();
+      el.src = '';
+    }
+    if (audioObjectUrlRef.current) {
+      URL.revokeObjectURL(audioObjectUrlRef.current);
+      audioObjectUrlRef.current = null;
+    }
+    setIsPlaying(false);
+    setPlaybackTimeMs(0);
+  };
+
+  // A start (mic permission prompt) or stop (final flush) takes a while. A second tap meanwhile
+  // must not run it again: that would open a second recorder nothing can stop any more.
+  const recordingBusyRef = useRef(false);
+
   const toggleRecording = async () => {
-    const startedSessionId = await onToggleRecording(note.id);
+    if (recordingBusyRef.current) return;
+    recordingBusyRef.current = true;
+    let startedSessionId: string | null = null;
+    try {
+      startedSessionId = await onToggleRecording(note.id);
+    } finally {
+      recordingBusyRef.current = false;
+    }
     if (startedSessionId) {
+      // The bar swaps its playback controls for recording ones: audio left running could not be
+      // stopped, would be picked up by the mic, and would replay (ghost) the ink being written.
+      unloadPlayback();
       setPlaybackSessionId(startedSessionId);
       setAudioBarOpen(true);
     }
   };
 
   const stopRecording = async () => {
-    await onStopRecording();
-    setDimCurtain(false);
+    if (recordingBusyRef.current) return;
+    recordingBusyRef.current = true;
+    try {
+      await onStopRecording();
+    } catch (err) {
+      // The recorder keeps its state, so Stop can be tapped again
+      onToast(`Could not finish the recording: ${(err as Error)?.message || 'storage error'}. Tap Stop again.`);
+    } finally {
+      recordingBusyRef.current = false;
+      setDimCurtain(false);
+    }
   };
 
   const handleRenameAudioSession = (sessionId: string, nextName: string) => {
@@ -2645,55 +3234,82 @@ export function NoteEditor({
   const handleDeleteAudioSession = async (sessionId: string) => {
     const target = noteRef.current.audioSessions.find((s) => s.id === sessionId);
     if (!target) return;
-    if (audioElRef.current && audioElRef.current.dataset.sessionId === sessionId) {
-      audioElRef.current.pause();
-      audioElRef.current.src = '';
-      delete audioElRef.current.dataset.sessionId;
-      // Otherwise the deleted recording's bytes stay in memory until the editor closes.
-      if (audioObjectUrlRef.current) {
-        URL.revokeObjectURL(audioObjectUrlRef.current);
-        audioObjectUrlRef.current = null;
-      }
-      setIsPlaying(false);
-    }
+    unloadPlayback();
     const remaining = noteRef.current.audioSessions.filter((s) => s.id !== sessionId);
     onUpdateNote({
       ...noteRef.current,
       updatedAt: Date.now(),
       audioSessions: remaining,
     });
-    await quireStorage.deleteBlob(target.blobKey);
     setPlaybackSessionId(remaining[0]?.id ?? null);
     if (remaining.length === 0) setAudioBarOpen(false);
     onToast(`Deleted audio "${target.name}"`);
+    // Conflict copies made by a .quire import point at the same audio file, so it may only go
+    // with its last user. If that cannot be established it stays: blob GC reclaims orphans.
+    try {
+      const noteId = noteRef.current.id;
+      const others = await quireStorage.loadNoteSummaries();
+      const stillUsed = others.some(
+        (n) => n.id !== noteId && n.audioSessions?.some((s) => s.blobKey === target.blobKey)
+      );
+      if (!stillUsed) await quireStorage.deleteBlob(target.blobKey);
+    } catch {
+      // The recording is already gone from the note; only its storage is still held.
+    }
   };
 
   const handleDownloadAudioSession = async (sessionId: string) => {
     const target = noteRef.current.audioSessions.find((s) => s.id === sessionId);
     if (!target) return;
-    const bytes = await quireStorage.loadBlob(target.blobKey);
-    if (!bytes) {
-      onToast('Audio recording data not found.');
-      return;
+    try {
+      const bytes = await quireStorage.loadBlob(target.blobKey);
+      if (!bytes) {
+        onToast('Audio recording data not found.');
+        return;
+      }
+      const { shareOrDownloadFile } = await import('../engine/exportEngine');
+      const ext = target.mimeType.includes('mp4') ? 'm4a' : 'webm';
+      const safe = target.name.replace(/[^a-z0-9\-_ ]/gi, '_').slice(0, 48) || 'recording';
+      await shareOrDownloadFile(bytes, `${safe}.${ext}`, target.mimeType, false);
+      onToast(`Exported "${target.name}.${ext}"`);
+    } catch (err) {
+      onToast(`Could not export audio: ${(err as Error)?.message || 'storage error'}`);
     }
-    const { shareOrDownloadFile } = await import('../engine/exportEngine');
-    const ext = target.mimeType.includes('mp4') ? 'm4a' : 'webm';
-    const safe = target.name.replace(/[^a-z0-9\-_ ]/gi, '_').slice(0, 48) || 'recording';
-    await shareOrDownloadFile(bytes, `${safe}.${ext}`, target.mimeType, false);
-    onToast(`Exported "${target.name}.${ext}"`);
   };
 
   const ensurePlaybackAudioLoaded = async (sessionId: string): Promise<HTMLAudioElement | null> => {
     const session = noteRef.current.audioSessions.find((s) => s.id === sessionId);
     if (!session) return null;
     if (!audioElRef.current) {
-      audioElRef.current = new Audio();
-      audioElRef.current.onended = () => setIsPlaying(false);
+      const created = new Audio();
+      created.onended = () => setIsPlaying(false);
+      // iPadOS pauses media by itself (screen lock, app switch, calls, unplugged headphones) and
+      // may resume it afterwards: follow the element, or the replay stays stuck over the page.
+      created.onpause = () => setIsPlaying(false);
+      created.onplay = () => setIsPlaying(true);
+      created.onerror = () => {
+        if (!created.dataset.sessionId) return;
+        delete created.dataset.sessionId; // Reload from storage on the next attempt
+        setIsPlaying(false);
+      };
+      audioElRef.current = created;
     }
     const el = audioElRef.current;
+    const seq = ++audioLoadSeqRef.current;
     if (el.dataset.sessionId !== sessionId) {
-      const bytes = await quireStorage.loadBlob(session.blobKey);
-      if (!bytes) return null;
+      el.pause();
+      let bytes: Uint8Array | null = null;
+      let failure = 'Audio recording data not found.';
+      try {
+        bytes = await quireStorage.loadBlob(session.blobKey);
+      } catch (err) {
+        failure = `Could not load audio: ${(err as Error)?.message || 'storage error'}`;
+      }
+      if (seq !== audioLoadSeqRef.current) return null;
+      if (!bytes || bytes.byteLength === 0) {
+        onToast(failure);
+        return null;
+      }
       if (audioObjectUrlRef.current) {
         URL.revokeObjectURL(audioObjectUrlRef.current);
       }
@@ -2708,7 +3324,28 @@ export function NoteEditor({
     return el;
   };
 
+  const startPlayback = async (el: HTMLAudioElement) => {
+    try {
+      await el.play();
+      setIsPlaying(!el.paused);
+    } catch (err) {
+      const reason = (err as Error).name;
+      // Paused or given a new source before it started: whoever did that owns the state now.
+      if (reason === 'AbortError') return;
+      setIsPlaying(false);
+      onToast(
+        reason === 'NotAllowedError'
+          ? 'Audio is ready. Tap play to start it.'
+          : 'This recording could not be played.'
+      );
+    }
+  };
+
   const jumpAudioToStroke = async (sessionId: string, startAudioMs: number) => {
+    // While recording, the bar has no control that could stop the playback again.
+    if (isRecordingThisNote) return;
+    // Ink outlives a deleted recording; selecting that one would leave Play without a target.
+    if (!noteRef.current.audioSessions.some((s) => s.id === sessionId)) return;
     setPlaybackSessionId(sessionId);
     setAudioBarOpen(true);
     const el = await ensurePlaybackAudioLoaded(sessionId);
@@ -2716,21 +3353,21 @@ export function NoteEditor({
     const targetSec = Math.max(0, (startAudioMs - settings.audioPreRollMs) / 1000);
     el.currentTime = targetSec;
     setPlaybackTimeMs(targetSec * 1000);
-    await el.play().catch(() => {});
-    setIsPlaying(true);
+    await startPlayback(el);
   };
 
   const togglePlayback = async () => {
-    const sid = playbackSessionId ?? note.audioSessions[0]?.id;
+    // The recording the bar shows: the stored id may be unset or no longer exist
+    const sid = activeSession?.id;
     if (!sid) return;
+    if (sid !== playbackSessionId) setPlaybackSessionId(sid);
     const el = await ensurePlaybackAudioLoaded(sid);
     if (!el) return;
     if (isPlaying) {
       el.pause();
       setIsPlaying(false);
     } else {
-      await el.play().catch(() => {});
-      setIsPlaying(true);
+      await startPlayback(el);
     }
   };
 
@@ -2748,7 +3385,19 @@ export function NoteEditor({
     const page = note.pages.find((p) => p.pageId === targetPageId) ?? note.pages[activePageIndex];
     if (!page) return;
     const blobKey = `img_${createId('blob')}`;
-    await quireStorage.saveBlob(blobKey, file);
+    try {
+      await quireStorage.saveBlob(blobKey, file);
+    } catch (err) {
+      onToast(`Could not insert image: ${(err as Error)?.message || 'storage error'}`);
+      return;
+    }
+    if (unmountedRef.current) {
+      // `noteRef` stopped following the note when this editor closed. Saving that snapshot would
+      // overwrite anything written since, e.g. ink added after opening the note again.
+      onToast('Image not inserted: the note was closed before it was saved.');
+      void quireStorage.deleteBlob(blobKey).catch(() => {});
+      return;
+    }
     const newImg: ImageItem = {
       id: createId('img'),
       pageId: page.pageId,
@@ -3357,7 +4006,11 @@ export function NoteEditor({
                   <select
                     aria-label="Select audio recording"
                     value={activeSession.id}
-                    onChange={(e) => setPlaybackSessionId((e.target as HTMLSelectElement).value)}
+                    onChange={(e) => {
+                      // The player still holds the previous recording
+                      unloadPlayback();
+                      setPlaybackSessionId((e.target as HTMLSelectElement).value);
+                    }}
                     style={{
                       padding: '3px 6px',
                       borderRadius: '6px',
@@ -3504,19 +4157,22 @@ export function NoteEditor({
       )}
 
       {/* OLED Battery-Saver Dim Curtain while Wake Lock Recording is Active */}
-      {dimCurtain && (
+      {dimCurtain && isRecordingThisNote && (
         <div
           class="oled-dim-curtain"
           onPointerDown={() => setDimCurtain(false)}
           role="button"
           tabIndex={0}
         >
-          <span class="rec-dot" />
+          {recordingState === 'recording' && <span class="rec-dot" />}
           <div style={{ fontFamily: 'var(--font-mono)', fontSize: '26px' }}>
             {formatDuration(recordingElapsedMs)}
           </div>
           <div style={{ fontSize: '13px', opacity: 0.72 }}>
-            Recording audio safely (10s OPFS flush). Tap or touch Pencil anywhere to wake.
+            {/* The curtain covers the toast that announces an interruption */}
+            {recordingState === 'recording'
+              ? 'Recording audio safely (10s OPFS flush). Tap or touch Pencil anywhere to wake.'
+              : 'Recording is PAUSED. Tap anywhere to wake, then tap Resume.'}
           </div>
         </div>
       )}

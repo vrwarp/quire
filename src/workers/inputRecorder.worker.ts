@@ -34,6 +34,13 @@ const RECORD_BYTES = RECORD_STRIDE * 8; // 128 bytes
 const BLOCK_BYTES = BLOCK_RECORDS * RECORD_BYTES; // 524,288 bytes (512 KB)
 // Upper bound on how much staged input a page reload / WebContent process kill can lose
 const OPFS_PERSIST_INTERVAL_MS = 2000;
+const OPFS_LOCK_ATTEMPTS = 6;
+const OPFS_LOCK_RETRY_MS = 200;
+// While another tab holds the trace file, how often to look whether it has gone
+const OPFS_REOPEN_INTERVAL_MS = 30_000;
+// The trace shares the origin's quota with the user's notes, so the file must stay bounded. Trimming
+// a quarter at a time keeps the cost of moving the retained records down rare.
+const OPFS_TRIM_TO_RECORDS = Math.floor(MAX_RETAINED_RECORDS * 0.75);
 
 interface SyncAccessHandleLike {
   getSize(): number;
@@ -56,11 +63,15 @@ let stagingCount = 0;
 // OPFS backend state
 let backend: 'opfs' | 'memory-compressed' = 'memory-compressed';
 let opfsHandle: SyncAccessHandleLike | null = null;
+// False once the disk is full: the handle stays open so the saved trace can be exported and cleared
+let opfsWritable = false;
 let opfsRecords = 0;
 let opfsReadyPromise: Promise<void> | null = null;
 let lastOpfsPersistAt = 0;
+let lastOpfsOpenAt = 0;
 let opfsUnsynced = false; // bytes written since the last flush() to the device
 let exportingHandle: SyncAccessHandleLike | null = null; // being read by an export
+let writeFailedDuringExport = false;
 
 // Compressed memory fallback state
 const compressedSegments: CompressedSegment[] = [];
@@ -81,6 +92,11 @@ function postBack(msg: InputRecorderFromWorkerMessage, transfer?: Transferable[]
 }
 
 async function initOpfs(): Promise<void> {
+  // Non-zero only when reopening after the handle was lost: those records are already counted
+  const alreadyCounted = opfsRecords;
+  opfsRecords = 0;
+  lastOpfsOpenAt = performance.now();
+  let handle: SyncAccessHandleLike | null = null;
   try {
     const storage = (self as unknown as { navigator?: Navigator }).navigator?.storage;
     if (!storage || typeof storage.getDirectory !== 'function') return;
@@ -92,7 +108,16 @@ async function initOpfs(): Promise<void> {
       }
     ).createSyncAccessHandle;
     if (typeof createSync !== 'function') return;
-    const handle = await createSync.call(fileHandle);
+    // After a reload the old page's worker can still hold the exclusive lock for a moment. Giving up
+    // at once would hide the saved trace and keep the whole new session in RAM.
+    for (let attempt = 1; !handle; attempt++) {
+      try {
+        handle = await createSync.call(fileHandle);
+      } catch (err) {
+        if (attempt >= OPFS_LOCK_ATTEMPTS) throw err;
+        await new Promise((resolve) => setTimeout(resolve, OPFS_LOCK_RETRY_MS));
+      }
+    }
     // Start a clean session file or keep existing records if aligned
     const existingBytes = handle.getSize();
     const existingRecs = Math.floor(existingBytes / RECORD_BYTES);
@@ -102,26 +127,92 @@ async function initOpfs(): Promise<void> {
     }
     opfsHandle = handle;
     opfsRecords = existingRecs;
-    totalRecorded += existingRecs;
+    totalRecorded += existingRecs - alreadyCounted;
+    opfsWritable = true;
     backend = 'opfs';
+    if (opfsRecords > MAX_RETAINED_RECORDS) trimOpfsTo(OPFS_TRIM_TO_RECORDS);
 
     // If any compressed segments accumulated while OPFS was initializing, flush them to OPFS
-    if (compressedSegments.length > 0) {
-      for (const seg of compressedSegments) {
-        const raw = gunzipSync(seg.gz);
-        const writeAt = opfsRecords * RECORD_BYTES;
-        opfsHandle.write(raw, { at: writeAt });
-        opfsRecords += seg.count;
-        opfsUnsynced = true;
+    try {
+      while (compressedSegments.length > 0) {
+        const seg = compressedSegments[0];
+        writeToOpfs(gunzipSync(seg.gz), seg.count);
+        compressedSegments.shift();
+        compressedRecords -= seg.count;
+        compressedBytes -= seg.gz.byteLength;
       }
-      compressedSegments.length = 0;
-      compressedRecords = 0;
-      compressedBytes = 0;
+    } catch {
+      // Disk full: the rest stays in RAM and the saved trace stays readable
+      opfsWritable = false;
+      backend = 'memory-compressed';
+      handle.truncate(opfsRecords * RECORD_BYTES);
     }
+    if (opfsRecords > MAX_RETAINED_RECORDS) trimOpfsTo(OPFS_TRIM_TO_RECORDS);
   } catch {
+    // Release the exclusive lock, otherwise nothing can open the file until this worker dies
+    try {
+      handle?.close();
+    } catch {
+      // ignore
+    }
     opfsHandle = null;
+    opfsWritable = false;
+    opfsRecords = 0;
     backend = 'memory-compressed';
   }
+}
+
+/** Appends records, treating a short write (disk full) as a failure. */
+function writeToOpfs(view: Uint8Array, count: number): void {
+  const written = opfsHandle!.write(view, { at: opfsRecords * RECORD_BYTES });
+  if (written !== view.byteLength) throw new Error('Short write to input trace');
+  opfsRecords += count;
+  opfsUnsynced = true;
+}
+
+/**
+ * A write failed. Disk full: hand half of the trace's space back to the notes and keep the handle,
+ * so the saved part can still be exported and cleared. Handle lost (WebKit can invalidate it while
+ * the app is suspended): reopen the file, which also moves the RAM segments back into it.
+ */
+function handleOpfsWriteFailure(): void {
+  opfsWritable = false;
+  backend = 'memory-compressed';
+  if (exportingHandle) {
+    writeFailedDuringExport = true; // the export still reads this file: it repairs it when done
+    return;
+  }
+  try {
+    opfsHandle!.truncate(opfsRecords * RECORD_BYTES);
+    trimOpfsTo(Math.floor(opfsRecords / 2));
+  } catch {
+    reopenOpfs();
+  }
+}
+
+/** Empties the trace file, which also makes a full disk writable again. */
+function clearOpfsFile(): boolean {
+  try {
+    opfsHandle!.truncate(0);
+    opfsHandle!.flush();
+    opfsUnsynced = false;
+    opfsWritable = true;
+    backend = 'opfs';
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function reopenOpfs(): void {
+  try {
+    opfsHandle?.close();
+  } catch {
+    // ignore
+  }
+  opfsHandle = null;
+  opfsWritable = false;
+  opfsReadyPromise = initOpfs();
 }
 
 opfsReadyPromise = initOpfs();
@@ -136,25 +227,43 @@ function tallyDecisions(arr: Float64Array, count: number): void {
   }
 }
 
+/** Drops the oldest records so only the newest `keep` remain, moving them down in place. */
+function trimOpfsTo(keep: number): void {
+  if (!opfsHandle || opfsRecords <= keep) return;
+  const drop = opfsRecords - keep;
+  const block = new Uint8Array(BLOCK_BYTES);
+  for (let moved = 0; moved < keep; moved += BLOCK_RECORDS) {
+    const view = block.subarray(0, Math.min(BLOCK_RECORDS, keep - moved) * RECORD_BYTES);
+    opfsHandle.read(view, { at: (drop + moved) * RECORD_BYTES });
+    opfsHandle.write(view, { at: moved * RECORD_BYTES });
+  }
+  opfsHandle.truncate(keep * RECORD_BYTES);
+  opfsUnsynced = true;
+  opfsRecords = keep;
+  droppedRecords += drop;
+}
+
 function flushStagingToStorage(): void {
   if (stagingCount === 0) return;
   const byteLen = stagingCount * RECORD_BYTES;
   const view = new Uint8Array(staging.buffer, 0, byteLen);
 
-  if (opfsHandle) {
+  if (opfsHandle && opfsWritable) {
     try {
-      const writeAt = opfsRecords * RECORD_BYTES;
-      opfsHandle.write(view, { at: writeAt });
-      opfsRecords += stagingCount;
+      writeToOpfs(view, stagingCount);
       stagingCount = 0;
-      opfsUnsynced = true;
+      // The records an export still has to read must stay where they are: it trims when done
+      if (opfsRecords > MAX_RETAINED_RECORDS && !exportingHandle) {
+        try {
+          trimOpfsTo(OPFS_TRIM_TO_RECORDS);
+        } catch {
+          // The next write reports a broken handle
+        }
+      }
       return;
     } catch {
       // Fall through to compressed memory if OPFS write fails (e.g. quota exceeded)
-      // An export still has records to read from it: it closes the handle when done
-      if (opfsHandle !== exportingHandle) closeQuietly(opfsHandle);
-      opfsHandle = null;
-      backend = 'memory-compressed';
+      handleOpfsWriteFailure();
     }
   }
 
@@ -172,14 +281,6 @@ function flushStagingToStorage(): void {
   }
 }
 
-function closeQuietly(handle: SyncAccessHandleLike): void {
-  try {
-    handle.close();
-  } catch {
-    // ignore
-  }
-}
-
 /**
  * Writes the partially filled staging block through to OPFS. Without this the newest (up to)
  * 4,096 records exist only in worker RAM and vanish when the page reloads or is killed, which
@@ -188,7 +289,7 @@ function closeQuietly(handle: SyncAccessHandleLike): void {
  * page regardless, and tiny segments would only hurt its compression ratio).
  */
 function persistStagingToOpfs(sync: boolean): void {
-  if (!opfsHandle) return;
+  if (!opfsHandle || !opfsWritable) return;
   lastOpfsPersistAt = performance.now();
   flushStagingToStorage();
   if (sync) syncOpfs();
@@ -330,8 +431,7 @@ async function buildStreamingExport(
 }
 
 async function writeExport(meta: Record<string, unknown>, sink: ExportSink): Promise<number> {
-  flushStagingToStorage();
-  syncOpfs();
+  await settleForExport();
 
   const handle = opfsHandle;
   exportingHandle = handle;
@@ -339,8 +439,33 @@ async function writeExport(meta: Record<string, unknown>, sink: ExportSink): Pro
     return await writeSnapshot(meta, sink, handle);
   } finally {
     exportingHandle = null;
-    // A write failed mid-export and the backend moved on: release the handle now
-    if (handle && opfsHandle !== handle) closeQuietly(handle);
+    if (writeFailedDuringExport) {
+      writeFailedDuringExport = false;
+      handleOpfsWriteFailure();
+    } else if (opfsRecords > MAX_RETAINED_RECORDS) {
+      try {
+        trimOpfsTo(OPFS_TRIM_TO_RECORDS);
+      } catch {
+        // The next write reports a broken handle
+      }
+    }
+  }
+}
+
+/** Moves staged records to storage and reopens the trace file if its handle turns out to be dead. */
+async function settleForExport(): Promise<void> {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    flushStagingToStorage();
+    try {
+      opfsHandle?.flush();
+      opfsUnsynced = false;
+    } catch {
+      reopenOpfs();
+    }
+    // Reopening takes a while, and capture chunks may land meanwhile
+    const ready = opfsReadyPromise;
+    await ready;
+    if (stagingCount === 0 && ready === opfsReadyPromise) return;
   }
 }
 
@@ -393,6 +518,25 @@ async function writeSnapshot(
   return recordCount;
 }
 
+async function clearTrace(): Promise<void> {
+  if (opfsReadyPromise) await opfsReadyPromise;
+  stagingCount = 0;
+  compressedSegments.length = 0;
+  compressedRecords = 0;
+  compressedBytes = 0;
+  if (opfsHandle && !clearOpfsFile()) {
+    reopenOpfs();
+    await opfsReadyPromise;
+    if (opfsHandle) clearOpfsFile();
+  }
+  opfsRecords = 0;
+  totalRecorded = 0;
+  droppedRecords = 0;
+  for (const k of Object.keys(decisionCounts)) {
+    delete decisionCounts[k];
+  }
+}
+
 // An export yields between blocks; clear, stats and further exports queue behind it as before.
 let exportGate: Promise<void> = Promise.resolve();
 
@@ -404,56 +548,51 @@ self.onmessage = async (ev: MessageEvent<InputRecorderToWorkerMessage>) => {
     ingestChunk(msg.buffer, msg.count);
   } else if (msg.type === 'persist') {
     if (opfsReadyPromise) await opfsReadyPromise;
+    if (!opfsHandle && performance.now() - lastOpfsOpenAt >= OPFS_REOPEN_INTERVAL_MS) {
+      reopenOpfs();
+      await opfsReadyPromise;
+    }
     persistStagingToOpfs(true);
   } else if (msg.type === 'clear') {
-    if (opfsReadyPromise) await opfsReadyPromise;
+    exportGate = exportGate.then(clearTrace);
     await exportGate;
-    stagingCount = 0;
-    compressedSegments.length = 0;
-    compressedRecords = 0;
-    compressedBytes = 0;
-    if (opfsHandle) {
-      try {
-        opfsHandle.truncate(0);
-        opfsHandle.flush();
-      } catch {
-        // ignore
-      }
-    }
-    opfsRecords = 0;
-    totalRecorded = 0;
-    droppedRecords = 0;
-    for (const k of Object.keys(decisionCounts)) {
-      delete decisionCounts[k];
-    }
   } else if (msg.type === 'stats') {
     if (opfsReadyPromise) await opfsReadyPromise;
     await exportGate;
     postBack({ type: 'stats', reqId: msg.reqId, stats: getStats() });
   } else if (msg.type === 'export') {
     const run = exportGate.then(async () => {
-      const { parts, recordCount } = await buildStreamingExport(
-        msg.meta as unknown as Record<string, unknown>,
-        msg.compress
-      );
-      // Parts are handed over as they are: joining them first would double peak memory
-      const buffers = parts.map((part) =>
-        part.byteLength === part.buffer.byteLength
-          ? (part.buffer as ArrayBuffer)
-          : (part.slice().buffer as ArrayBuffer)
-      );
-      postBack(
-        {
-          type: 'export-result',
+      try {
+        const { parts, recordCount } = await buildStreamingExport(
+          msg.meta as unknown as Record<string, unknown>,
+          msg.compress
+        );
+        // Parts are handed over as they are: joining them first would double peak memory
+        const buffers = parts.map((part) =>
+          part.byteLength === part.buffer.byteLength
+            ? (part.buffer as ArrayBuffer)
+            : (part.slice().buffer as ArrayBuffer)
+        );
+        postBack(
+          {
+            type: 'export-result',
+            reqId: msg.reqId,
+            buffers,
+            compressed: msg.compress,
+            recordCount,
+          },
+          buffers
+        );
+      } catch (err) {
+        // Always answer, or the caller waits forever
+        postBack({
+          type: 'export-error',
           reqId: msg.reqId,
-          buffers,
-          compressed: msg.compress,
-          recordCount,
-        },
-        buffers
-      );
+          message: err instanceof Error ? err.message : String(err),
+        });
+      }
     });
-    exportGate = run.catch(() => {});
+    exportGate = run;
     await run;
   }
 };

@@ -74,6 +74,8 @@ class PdfEngine {
   private tileCacheBytes = 0;
   private inFlightTiles = new Map<string, InFlightTile>();
   private readonly maxCachedTiles = 16;
+  /** Poster-sized pages reach 64 MB per tile, so even MIN_CACHED_TILES of them need a limit. */
+  private readonly maxPosterTileBytes = 400 * 1024 * 1024;
   // Links of a stored PDF page never change (each import gets a fresh blob key), while callers ask
   // again on every zoom step.
   private linkCache = new Map<string, PdfLinkAnnotation[]>();
@@ -123,13 +125,9 @@ class PdfEngine {
     };
     worker.onerror = (ev) => {
       logDiagnostic('error', 'pdf.worker', `PDFTileWorker ${i} error`, ev.message);
-      // Fail what it was doing, otherwise the slot would stay busy and block the queue
-      const failed = [...slot.pending.values()];
-      slot.pending.clear();
-      // A worker that never loaded answers nothing: drop it, the next request spawns a new one
-      this.removeSlot(slot);
-      for (const entry of failed) entry.reject(new Error(ev.message || 'PDFTileWorker error'));
+      this.retireSlot(slot);
     };
+    worker.onmessageerror = () => this.retireSlot(slot);
     this.pool.push(slot);
     return slot;
   }
@@ -139,6 +137,14 @@ class PdfEngine {
     if (at < 0) return;
     this.pool.splice(at, 1);
     slot.worker.terminate();
+  }
+
+  /** Drops a dead worker, failing its outstanding calls so no import or tile render waits forever. */
+  private retireSlot(slot: WorkerSlot): void {
+    this.removeSlot(slot);
+    const calls = [...slot.pending.values()];
+    slot.pending.clear();
+    for (const call of calls) call.reject(new Error('The PDF worker stopped unexpectedly. Please try again.'));
   }
 
   /** An idle worker, spawning the second one only once the first is occupied. */
@@ -255,9 +261,9 @@ class PdfEngine {
   ): Promise<T> {
     const id = ++slot.rpcId;
     return new Promise<T>((resolve, reject) => {
-      // The worker may have errored while the caller was reading the PDF
+      // The worker may have died while the caller was reading the PDF
       if (!this.pool.includes(slot)) {
-        reject(new Error('PDFTileWorker was terminated'));
+        reject(new Error('The PDF worker stopped unexpectedly. Please try again.'));
         return;
       }
       slot.pending.set(id, {
@@ -476,7 +482,8 @@ class PdfEngine {
   private evictTilesIfNeeded(): void {
     for (const [key, entry] of this.tileCache) {
       const overBudget =
-        this.tileCacheBytes > MAX_CACHED_TILE_BYTES && this.tileCache.size > MIN_CACHED_TILES;
+        (this.tileCacheBytes > MAX_CACHED_TILE_BYTES && this.tileCache.size > MIN_CACHED_TILES) ||
+        (this.tileCacheBytes > this.maxPosterTileBytes && this.tileCache.size > 1);
       if (this.tileCache.size <= this.maxCachedTiles && !overBudget) break;
       entry.bitmap.close();
       this.tileCacheBytes -= entry.bytes;

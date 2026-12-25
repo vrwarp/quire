@@ -8,13 +8,19 @@ import {
 } from './canvasRenderer';
 import { pdfEngine } from './pdfEngine';
 import { quireStorage } from './storage';
+import { logDiagnostic } from './diagnostics';
+import { resolveEffectivePaperTheme } from './theme';
 
 /**
  * Background Page Thumbnail Generator & OPFS Cache (320px wide).
  * Gives Library Cards & Page Manager real visual previews of PDFs + handwritten ink.
  */
 
+const MAX_THUMB_H = 2560;
+
 const memoryThumbUrls = new Map<string, string>();
+/** One superseded URL per page, kept alive because mounted views may still reference it. */
+const retiredThumbUrls = new Map<string, string>();
 const inFlightThumbs = new Map<string, Promise<string | null>>();
 
 /** Frees the backing store now: WebKit keeps detached canvases against its memory cap until GC. */
@@ -39,6 +45,15 @@ if (typeof document !== 'undefined') {
   });
 }
 
+function createPenCanvas(): HTMLCanvasElement {
+  const canvas = document.createElement('canvas');
+  // A lost context comes back blank: appending to it would drop the earlier strokes
+  canvas.addEventListener('contextlost', () => {
+    if (penLayer?.canvas === canvas) penLayer = null;
+  });
+  return canvas;
+}
+
 function drawPenLayer(
   page: PageDescriptor,
   strokes: VectorStroke[],
@@ -47,7 +62,7 @@ function drawPenLayer(
 ): HTMLCanvasElement {
   const key = `${page.pageId}:${page.widthPt}:${page.heightPt}:${paperTheme}`;
   const pen = strokes.filter((s) => s.tool === 'pen');
-  const canvas = penLayer?.canvas ?? document.createElement('canvas');
+  const canvas = penLayer?.canvas ?? createPenCanvas();
   const drawn = penLayer?.key === key ? penLayer.strokes : [];
   penLayer = null;
   const appended =
@@ -57,10 +72,11 @@ function drawPenLayer(
     pen
       .slice(drawn.length)
       .every((s) => appendDryPenStroke(canvas, s, page.widthPt, page.heightPt, scale, paperTheme));
-  if (!appended) {
-    renderDryPenLayer(canvas, pen, page.widthPt, page.heightPt, scale, paperTheme);
-  }
-  penLayer = { canvas, key, strokes: pen };
+  const complete =
+    appended ||
+    renderDryPenLayer(canvas, pen, page.widthPt, page.heightPt, scale, paperTheme) !== false;
+  // After a failed render nothing on the canvas may be appended to later
+  penLayer = { canvas, key, strokes: complete ? pen : [] };
   return canvas;
 }
 
@@ -78,6 +94,9 @@ export async function loadThumbUrl(pageId: string): Promise<string | null> {
   const p = (async () => {
     try {
       const bytes = await quireStorage.loadThumbnail(pageId);
+      // A fresher thumbnail may have been generated while the stored one was being read
+      const fresh = memoryThumbUrls.get(pageId);
+      if (fresh) return fresh;
       if (!bytes || bytes.byteLength === 0) return null;
       const url = URL.createObjectURL(new Blob([new Uint8Array(bytes)], { type: 'image/webp' }));
       memoryThumbUrls.set(pageId, url);
@@ -100,7 +119,8 @@ export async function generateAndCacheThumbnail(
 ): Promise<string | null> {
   if (typeof document === 'undefined') return null;
   const targetW = 320;
-  const scale = targetW / Math.max(1, page.widthPt);
+  // Width drives the scale, except for extremely tall strips whose canvas would exhaust memory
+  const scale = Math.min(targetW / Math.max(1, page.widthPt), MAX_THUMB_H / Math.max(1, page.heightPt));
   const w = Math.max(1, Math.round(page.widthPt * scale));
   const h = Math.max(1, Math.round(page.heightPt * scale));
 
@@ -110,7 +130,7 @@ export async function generateAndCacheThumbnail(
   const ctx = canvas.getContext('2d');
   if (!ctx) return null;
 
-  const paperTheme: PaperTheme = page.source.kind === 'template' ? page.source.theme : 'light';
+  const paperTheme: PaperTheme = resolveEffectivePaperTheme(page.source, 'light', 'off');
   if (page.source.kind === 'pdf') {
     ctx.fillStyle = '#ffffff';
     ctx.fillRect(0, 0, w, h);
@@ -120,7 +140,12 @@ export async function generateAndCacheThumbnail(
       Math.max(0.5, scale),
       page.source.rotation
     );
-    if (tile) ctx.drawImage(tile, 0, 0, w, h);
+    if (!tile) {
+      // Transient PDF worker failure: keep the stored preview instead of replacing it with a blank
+      releaseCanvas(canvas);
+      return getCachedThumbUrl(page.pageId);
+    }
+    ctx.drawImage(tile, 0, 0, w, h);
   } else {
     drawPaperTemplateCanvas(ctx, page.source.template, paperTheme, page.widthPt, page.heightPt, scale, {
       fillBackground: true,
@@ -164,12 +189,22 @@ export async function generateAndCacheThumbnail(
   releaseCanvas(canvas);
   if (!blob) return null;
 
-  const bytes = new Uint8Array(await blob.arrayBuffer());
-  await quireStorage.saveThumbnail(page.pageId, bytes);
-
+  // Publish the preview before storing it: it is valid even when the disk cache cannot be written
   const prevUrl = memoryThumbUrls.get(page.pageId);
-  if (prevUrl) URL.revokeObjectURL(prevUrl);
+  if (prevUrl) {
+    // The library or page manager may still be showing prevUrl, so only free the one before it
+    const retired = retiredThumbUrls.get(page.pageId);
+    if (retired) URL.revokeObjectURL(retired);
+    retiredThumbUrls.set(page.pageId, prevUrl);
+  }
   const nextUrl = URL.createObjectURL(blob);
   memoryThumbUrls.set(page.pageId, nextUrl);
+
+  try {
+    await quireStorage.saveThumbnail(page.pageId, new Uint8Array(await blob.arrayBuffer()));
+  } catch (err) {
+    // Regenerable cache: the page itself is saved separately, so report but do not reject
+    logDiagnostic('warn', 'thumbnails', 'Could not store page thumbnail', err);
+  }
   return nextUrl;
 }

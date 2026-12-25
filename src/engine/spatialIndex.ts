@@ -1,6 +1,9 @@
 import type { BBox, PageDescriptor, ScrollDirection, VectorStroke } from '../types';
 import { bboxesIntersect } from './inkMath';
 
+/** Most grid cells one stroke may occupy (~3000 pt square); larger ones skip the grid. */
+const MAX_CELLS_PER_STROKE = 4096;
+
 interface IndexedStroke {
   stroke: VectorStroke;
   /** Ascending along the page's stroke array; fractional for strokes spliced in between. */
@@ -20,6 +23,8 @@ export class PageSpatialIndex {
   private cells = new Map<number, IndexedStroke[]>();
   private entriesById = new Map<string, IndexedStroke>();
   private entries: IndexedStroke[] = [];
+  /** Strokes whose bounds are too large to spread over the grid; checked on every query. */
+  private oversized: IndexedStroke[] = [];
   private strokeRef: VectorStroke[] | null = null;
   private strokeCount = 0;
   private hasDuplicateIds = false;
@@ -47,6 +52,7 @@ export class PageSpatialIndex {
 
   private rebuild(strokes: VectorStroke[]): void {
     this.cells.clear();
+    this.oversized = [];
     this.entriesById.clear();
     this.entries = strokes.map((stroke, order) => ({ stroke, order, queryStamp: 0 }));
     for (const entry of this.entries) this.insert(entry);
@@ -107,39 +113,60 @@ export class PageSpatialIndex {
     return true;
   }
 
-  private insert(entry: IndexedStroke): void {
-    this.entriesById.set(entry.stroke.id, entry);
-    const b = entry.stroke.bbox;
+  /** Grid cells covered by `b`, or null when it is too large (or not a number) for the grid. */
+  private cellRange(b: BBox): { minCx: number; maxCx: number; minCy: number; maxCy: number } | null {
     const minCx = Math.floor(b.minX / this.cellSize);
     const maxCx = Math.floor(b.maxX / this.cellSize);
     const minCy = Math.floor(b.minY / this.cellSize);
     const maxCy = Math.floor(b.maxY / this.cellSize);
 
+    // A damaged or foreign archive can carry absurd bounds (even Infinity, from a JSON `1e999`);
+    // walking their cells would hang the app. Negated so NaN also lands here. Each side is checked
+    // too: inverted x bounds make the area negative while the y loop still runs for billions.
+    const cols = maxCx - minCx + 1;
+    const rows = maxCy - minCy + 1;
+    const max = MAX_CELLS_PER_STROKE;
+    if (!(cols <= max && rows <= max && cols * rows <= max)) {
+      return null;
+    }
+    return { minCx, maxCx, minCy, maxCy };
+  }
+
+  /** Lists stay in page order, so queries return strokes exactly as a rebuild would. */
+  private static insertOrdered(list: IndexedStroke[], entry: IndexedStroke): void {
+    let at = list.length;
+    while (at > 0 && list[at - 1].order > entry.order) at--;
+    if (at === list.length) list.push(entry);
+    else list.splice(at, 0, entry);
+  }
+
+  private insert(entry: IndexedStroke): void {
+    this.entriesById.set(entry.stroke.id, entry);
+    const range = this.cellRange(entry.stroke.bbox);
+    if (!range) {
+      PageSpatialIndex.insertOrdered(this.oversized, entry);
+      return;
+    }
+    const { minCx, maxCx, minCy, maxCy } = range;
     for (let cy = minCy; cy <= maxCy; cy++) {
       for (let cx = minCx; cx <= maxCx; cx++) {
         const key = this.cellKey(cx, cy);
         const bucket = this.cells.get(key);
-        if (!bucket) {
-          this.cells.set(key, [entry]);
-          continue;
-        }
-        // Buckets stay in page order, so queries return strokes exactly as a rebuild would.
-        let at = bucket.length;
-        while (at > 0 && bucket[at - 1].order > entry.order) at--;
-        if (at === bucket.length) bucket.push(entry);
-        else bucket.splice(at, 0, entry);
+        if (bucket) PageSpatialIndex.insertOrdered(bucket, entry);
+        else this.cells.set(key, [entry]);
       }
     }
   }
 
   private remove(entry: IndexedStroke): void {
     this.entriesById.delete(entry.stroke.id);
-    const b = entry.stroke.bbox;
-    const minCx = Math.floor(b.minX / this.cellSize);
-    const maxCx = Math.floor(b.maxX / this.cellSize);
-    const minCy = Math.floor(b.minY / this.cellSize);
-    const maxCy = Math.floor(b.maxY / this.cellSize);
-
+    const range = this.cellRange(entry.stroke.bbox);
+    if (!range) {
+      const at = this.oversized.indexOf(entry);
+      if (at >= 0) this.oversized.splice(at, 1);
+      return;
+    }
+    const { minCx, maxCx, minCy, maxCy } = range;
     for (let cy = minCy; cy <= maxCy; cy++) {
       for (let cx = minCx; cx <= maxCx; cx++) {
         const key = this.cellKey(cx, cy);
@@ -160,6 +187,9 @@ export class PageSpatialIndex {
 
     const stamp = ++this.queryStamp;
     const results: VectorStroke[] = [];
+    for (const entry of this.oversized) {
+      if (bboxesIntersect(entry.stroke.bbox, box)) results.push(entry.stroke);
+    }
     for (let cy = minCy; cy <= maxCy; cy++) {
       for (let cx = minCx; cx <= maxCx; cx++) {
         const bucket = this.cells.get(this.cellKey(cx, cy));

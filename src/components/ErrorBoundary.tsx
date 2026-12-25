@@ -1,5 +1,6 @@
 import { Component, type ComponentChildren } from 'preact';
 import { buildDiagnosticsReport, logDiagnostic } from '../engine/diagnostics';
+import { quireStorage } from '../engine/storage';
 
 interface ErrorBoundaryState {
   error: Error | null;
@@ -25,11 +26,20 @@ export class ErrorBoundary extends Component<{ children: ComponentChildren }, Er
   private handleEmergencyBackup = async () => {
     this.setState({ exporting: true, statusMsg: 'Packing emergency .quire backup…' });
     try {
-      const { exportFullLibraryBackup, triggerFileDownload } = await import('../engine/exportEngine');
+      const { exportFullLibraryBackup, describeArchiveOmissions, triggerFileDownload } = await import(
+        '../engine/exportEngine'
+      );
       const bytes = await exportFullLibraryBackup();
       const stamp = new Date().toISOString().slice(0, 10);
       triggerFileDownload(bytes, `Quire_Emergency_Backup_${stamp}.quire`, 'application/zip');
-      this.setState({ exporting: false, statusMsg: 'Emergency backup downloaded safely.' });
+      const omissions = describeArchiveOmissions();
+      this.setState({
+        exporting: false,
+        statusMsg:
+          omissions
+            ? `Backup downloaded WITHOUT ${omissions}`
+            : 'Emergency backup downloaded safely.',
+      });
     } catch (err) {
       this.setState({
         exporting: false,
@@ -48,7 +58,31 @@ export class ErrorBoundary extends Component<{ children: ComponentChildren }, Er
     document.body.appendChild(a);
     a.click();
     a.remove();
-    window.setTimeout(() => URL.revokeObjectURL(url), 4000);
+    window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
+  };
+
+  /**
+   * Reloads into the library. Launch restores the note named by the URL hash or by
+   * `lastOpenedNoteId`, so when that note is what crashed, a plain reload crashes again on
+   * every launch. The storage round-trip also lets saves flushed by the crashed UI finish.
+   */
+  private handleReload = async () => {
+    const forgetOpenNote = async () => {
+      const settings = await quireStorage.loadSettings();
+      if (settings.lastOpenedNoteId) {
+        await quireStorage.saveSettings({ ...settings, lastOpenedNoteId: null });
+      }
+    };
+    try {
+      await Promise.race([
+        forgetOpenNote(),
+        new Promise<void>((resolve) => window.setTimeout(resolve, 3000)),
+      ]);
+    } catch (err) {
+      logDiagnostic('warn', 'ErrorBoundary', 'Could not clear the last opened note', err);
+    }
+    window.history.replaceState(null, '', window.location.pathname + window.location.search);
+    window.location.reload();
   };
 
   render() {
@@ -112,7 +146,7 @@ export class ErrorBoundary extends Component<{ children: ComponentChildren }, Er
             <button
               type="button"
               class="btn-secondary"
-              onClick={() => window.location.reload()}
+              onClick={() => void this.handleReload()}
             >
               Reload Quire
             </button>

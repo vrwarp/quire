@@ -10,7 +10,8 @@ import { buildVectorPdfBytes } from '../engine/pdfVectorBuilder';
  * - Zip-bomb & path-traversal safety bounds during import
  */
 
-const MAX_UNZIPPED_BYTES = 512 * 1024 * 1024; // 512 MB safety cap
+const MAX_UNZIPPED_BYTES = 512 * 1024 * 1024; // 512 MB safety cap (floor)
+const MAX_EXPANSION_RATIO = 16;
 
 export interface ExportWorkerRequest {
   id: number;
@@ -26,24 +27,18 @@ export interface ExportWorkerResponse {
   error?: string;
 }
 
-let cachedFontBytes: Uint8Array | null | undefined = undefined;
+let cachedFontBytes: Uint8Array | undefined = undefined;
 
 async function loadUnicodeFont(fontUrl?: string): Promise<Uint8Array | null> {
   if (cachedFontBytes !== undefined) return cachedFontBytes;
-  if (!fontUrl) {
-    cachedFontBytes = null;
-    return null;
-  }
+  if (!fontUrl) return null;
+  // Failures are not cached: a momentary network drop must not degrade every later export
   try {
     const resp = await fetch(fontUrl);
-    if (!resp.ok) {
-      cachedFontBytes = null;
-      return null;
-    }
+    if (!resp.ok) return null;
     cachedFontBytes = new Uint8Array(await resp.arrayBuffer());
     return cachedFontBytes;
   } catch {
-    cachedFontBytes = null;
     return null;
   }
 }
@@ -84,9 +79,14 @@ function* manifestChunks(manifest: Record<string, unknown>): Generator<string> {
   yield sep === '{' ? '{}' : '}';
 }
 
-function streamZipFiles(
-  manifest: Record<string, unknown>,
-  blobs: Record<string, Uint8Array>,
+/** Text entries are encoded and deflated piece by piece. */
+interface ZipEntry {
+  path: string;
+  data: Uint8Array | Iterable<string>;
+}
+
+export function streamZipFiles(
+  entries: ZipEntry[],
   onProgress?: (pct: number, label: string) => void
 ): Promise<Uint8Array> {
   return new Promise((resolve, reject) => {
@@ -113,27 +113,22 @@ function streamZipFiles(
       }
     });
 
-    const keys = Object.keys(blobs);
-    const total = keys.length + 1;
-    const report = (i: number, path: string) =>
-      onProgress?.(Math.round(((i + 0.5) / total) * 95), `Packing ${path}…`);
-
-    report(0, 'manifest.json');
-    const manifestStream = new ZipDeflate('manifest.json', { level: 6 });
-    zip.add(manifestStream);
-    for (const chunk of manifestChunks(manifest)) manifestStream.push(strToU8(chunk));
-    manifestStream.push(new Uint8Array(0), true);
-
-    keys.forEach((key, i) => {
-      const path = `blobs/${key}`;
-      const data = blobs[key];
-      report(i + 1, path);
+    entries.forEach((entry, i) => {
+      const { path, data } = entry;
+      onProgress?.(Math.round(((i + 0.5) / entries.length) * 95), `Packing ${path}…`);
+      if (!(data instanceof Uint8Array)) {
+        const stream = new ZipDeflate(path, { level: 6 });
+        zip.add(stream);
+        for (const text of data) stream.push(strToU8(text));
+        stream.push(new Uint8Array(0), true);
+        return;
+      }
       const stream = isCompressedMedia(data)
         ? new ZipPassThrough(path)
         : new ZipDeflate(path, { level: isPdf(data) ? 1 : 6 });
       zip.add(stream);
       stream.push(data, true);
-      delete blobs[key]; // a deflated source can go now; stored ones live on as chunks
+      entry.data = new Uint8Array(0); // a deflated source can go now; stored ones live on as chunks
     });
 
     zip.end();
@@ -145,96 +140,97 @@ function isUnsafeEntryPath(name: string): boolean {
   return !name || name.includes('..') || name.includes('\\');
 }
 
+/** Scale the bomb guard with the archive: large libraries must restore from their own backups. */
+function maxUnzippedBytes(archive: Uint8Array): number {
+  return Math.max(MAX_UNZIPPED_BYTES, archive.byteLength * MAX_EXPANSION_RATIO);
+}
+
+function sizeLimitError(maxBytes: number): Error {
+  return new Error(`Archive exceeds ${Math.round(maxBytes / (1024 * 1024))} MB safety limit`);
+}
+
+const DAMAGED = 'Archive is damaged or incomplete';
+
+/** The archive has no readable central directory, which means its end is missing. */
+class NoZipDirectoryError extends Error {}
+
 /**
- * Reads entries at the sizes the central directory declares: one exact allocation each, with no
- * byte-by-byte signature scan. Returns null when the directory is unusable (e.g. a truncated file).
+ * Reads entries through the ZIP central directory, at the sizes it declares. The streaming `Unzip`
+ * reader has to guess where each entry ends by scanning the compressed bytes for a `PK` signature
+ * (our writer emits data descriptors), so a large PDF/audio blob containing those 4 bytes made a
+ * perfectly good backup impossible to restore.
  */
-function readZipDirectory(bytes: Uint8Array): Record<string, Uint8Array> | null {
-  let declared = 0;
-  let rejected: Error | undefined;
+export function unzipArchive(bytes: Uint8Array): Record<string, Uint8Array> {
+  const maxBytes = maxUnzippedBytes(bytes);
+  let totalExtracted = 0;
+  const expectedSizes = new Map<string, number>();
+  let entries: Record<string, Uint8Array>;
   try {
-    const entries = unzipSync(bytes, {
+    entries = unzipSync(bytes, {
       filter: (file) => {
-        // Stored entries are copied by `size`, deflated ones allocated by `originalSize`.
-        declared += Math.max(file.size, file.originalSize);
         if (isUnsafeEntryPath(file.name.replace(/^\/+/, ''))) {
-          rejected = new Error(`Unsafe archive entry path: ${file.name}`);
-        } else if (declared > MAX_UNZIPPED_BYTES) {
-          rejected = new Error('Archive exceeds 512 MB safety limit');
+          throw new Error(`Unsafe archive entry path: ${file.name}`);
         }
-        if (rejected) throw rejected;
+        // Stored entries are copied by `size`, deflated ones allocated by `originalSize`
+        totalExtracted += Math.max(file.size, file.originalSize);
+        if (totalExtracted > maxBytes) throw sizeLimitError(maxBytes);
+        expectedSizes.set(file.name, file.originalSize);
         return true;
       },
     });
-    const files: Record<string, Uint8Array> = {};
-    for (const [name, data] of Object.entries(entries)) files[name.replace(/^\/+/, '')] = data;
-    return files['manifest.json'] ? files : null;
-  } catch {
-    if (rejected) throw rejected;
-    return null;
+  } catch (err) {
+    if ((err as { code?: number }).code === undefined) throw err;
+    if (expectedSizes.size === 0) throw new NoZipDirectoryError(DAMAGED, { cause: err });
+    throw new Error(DAMAGED, { cause: err });
   }
+  const files: Record<string, Uint8Array> = {};
+  for (const [name, data] of Object.entries(entries)) {
+    if (data.byteLength !== expectedSizes.get(name)) throw new Error(DAMAGED);
+    files[name.replace(/^\/+/, '')] = data;
+  }
+  return files;
 }
 
 /** Salvages whole entries from the local headers when there is no central directory. */
-function streamUnzipBytes(
-  bytes: Uint8Array,
-  onProgress?: (pct: number, label: string) => void
-): Promise<Record<string, Uint8Array>> {
-  return new Promise((resolve, reject) => {
-    const files: Record<string, Uint8Array> = {};
-    let totalExtracted = 0;
-    let failed = false;
-
-    const unzip = new Unzip((file) => {
-      const safeName = file.name.replace(/^\/+/, '');
-      if (isUnsafeEntryPath(safeName)) {
-        failed = true;
-        reject(new Error(`Unsafe archive entry path: ${file.name}`));
-        return;
+function salvageArchive(bytes: Uint8Array): Record<string, Uint8Array> {
+  const maxBytes = maxUnzippedBytes(bytes);
+  const files: Record<string, Uint8Array> = {};
+  let totalExtracted = 0;
+  const unzip = new Unzip((file) => {
+    const safeName = file.name.replace(/^\/+/, '');
+    if (isUnsafeEntryPath(safeName)) throw new Error(`Unsafe archive entry path: ${file.name}`);
+    const chunks: Uint8Array[] = [];
+    let fileLen = 0;
+    file.ondata = (err, data, final) => {
+      if (err) throw err;
+      if (data && data.byteLength > 0) {
+        totalExtracted += data.byteLength;
+        if (totalExtracted > maxBytes) throw sizeLimitError(maxBytes);
+        chunks.push(data);
+        fileLen += data.byteLength;
       }
-      const chunks: Uint8Array[] = [];
-      let fileLen = 0;
-      file.ondata = (err, data, final) => {
-        if (failed) return;
-        if (err) {
-          failed = true;
-          reject(err);
-          return;
+      if (final) {
+        const merged = new Uint8Array(fileLen);
+        let off = 0;
+        for (const c of chunks) {
+          merged.set(c, off);
+          off += c.byteLength;
         }
-        if (data && data.byteLength > 0) {
-          totalExtracted += data.byteLength;
-          if (totalExtracted > MAX_UNZIPPED_BYTES) {
-            failed = true;
-            reject(new Error('Archive exceeds 512 MB safety limit'));
-            return;
-          }
-          chunks.push(data);
-          fileLen += data.byteLength;
-        }
-        if (final) {
-          const out = new Uint8Array(fileLen);
-          let off = 0;
-          for (const c of chunks) {
-            out.set(c, off);
-            off += c.byteLength;
-          }
-          files[safeName] = out;
-        }
-      };
-      file.start();
-    });
-
-    unzip.register(UnzipInflate);
-    try {
-      unzip.push(bytes, true);
-      if (!failed) {
-        onProgress?.(100, 'Archive unpacked');
-        resolve(files);
+        files[safeName] = merged;
       }
-    } catch (err) {
-      if (!failed) reject(err);
-    }
+    };
+    file.start();
   });
+  unzip.register(UnzipInflate);
+  try {
+    unzip.push(bytes, true);
+  } catch (err) {
+    if ((err as { code?: number }).code === undefined) throw err;
+    // The cut-off tail cannot be read. What came before it is whole.
+  }
+  // Without the notes there is nothing to rescue
+  if (!files['manifest.json']) throw new Error(DAMAGED);
+  return files;
 }
 
 self.onmessage = async (ev: MessageEvent<ExportWorkerRequest>) => {
@@ -268,7 +264,12 @@ self.onmessage = async (ev: MessageEvent<ExportWorkerRequest>) => {
     if (method === 'packArchive') {
       const manifest = params.manifest as Record<string, unknown>;
       const blobs = params.blobs as Record<string, Uint8Array>;
-      const archiveBytes = await streamZipFiles(manifest, blobs, emitProgress);
+      const entries: ZipEntry[] = [{ path: 'manifest.json', data: manifestChunks(manifest) }];
+      for (const [key, data] of Object.entries(blobs)) {
+        entries.push({ path: `blobs/${key}`, data });
+        delete blobs[key];
+      }
+      const archiveBytes = await streamZipFiles(entries, emitProgress);
       self.postMessage({ id, ok: true, result: archiveBytes } satisfies ExportWorkerResponse, [
         archiveBytes.buffer,
       ]);
@@ -278,9 +279,16 @@ self.onmessage = async (ev: MessageEvent<ExportWorkerRequest>) => {
     if (method === 'unpackArchive') {
       const bytes = params.bytes as Uint8Array;
       emitProgress(35, 'Decompressing .quire archive…');
-      let entries = readZipDirectory(bytes);
-      if (entries) emitProgress(100, 'Archive unpacked');
-      else entries = await streamUnzipBytes(bytes, emitProgress);
+      let entries: Record<string, Uint8Array>;
+      let salvaged = false;
+      try {
+        entries = unzipArchive(bytes);
+      } catch (err) {
+        if (!(err instanceof NoZipDirectoryError)) throw err;
+        entries = salvageArchive(bytes);
+        salvaged = true;
+      }
+      emitProgress(100, 'Archive unpacked');
       const manifestBytes = entries['manifest.json'];
       if (!manifestBytes) {
         throw new Error('Invalid .quire archive: missing manifest.json');
@@ -303,7 +311,7 @@ self.onmessage = async (ev: MessageEvent<ExportWorkerRequest>) => {
         }
       }
       self.postMessage(
-        { id, ok: true, result: { manifest, blobs } } satisfies ExportWorkerResponse,
+        { id, ok: true, result: { manifest, blobs, salvaged } } satisfies ExportWorkerResponse,
         transfer
       );
       return;

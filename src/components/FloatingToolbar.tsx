@@ -84,8 +84,6 @@ const ghostTransform = (x: number, y: number): string =>
 
 interface ToolbarActions {
   slotPointerDown: (preset: ToolPreset, e: PointerEvent) => void;
-  slotPointerMove: (e: PointerEvent) => void;
-  slotPointerEnd: (e: PointerEvent) => void;
   slotClick: (preset: ToolPreset) => void;
   updatePreset: (presetId: string, updater: (prev: ToolPreset) => ToolPreset) => void;
   queueCustomColor: (presetId: string, color: string) => void;
@@ -150,9 +148,6 @@ const PresetSlotButton = memo(function PresetSlotButton({
       aria-pressed={active}
       onContextMenu={(e) => e.preventDefault()}
       onPointerDown={(e) => actionsRef.current.slotPointerDown(preset, e)}
-      onPointerMove={(e) => actionsRef.current.slotPointerMove(e)}
-      onPointerUp={(e) => actionsRef.current.slotPointerEnd(e)}
-      onPointerCancel={(e) => actionsRef.current.slotPointerEnd(e)}
       onClick={() => actionsRef.current.slotClick(preset)}
     >
       <span class="preset-icon-glyph" style={{ color: displayHex }}>
@@ -498,6 +493,7 @@ export const FloatingToolbar = memo(function FloatingToolbar({
   const ghostPosRef = useRef({ x: 0, y: 0 });
 
   const longPressTimerRef = useRef<number>(0);
+  const releaseEarlyListenersRef = useRef<(() => void) | null>(null);
   const deleteHoldTimerRef = useRef<number>(0);
   const suppressNextClickRef = useRef<boolean>(false);
   const pendingNewPresetIdRef = useRef<string | null>(null);
@@ -585,15 +581,18 @@ export const FloatingToolbar = memo(function FloatingToolbar({
 
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        // Also abandon a live drag, or releasing it after Escape would still delete the preset
+        cancelPresetDrag();
         setOpenPopover(null);
         setEditMode(false);
       }
     };
 
-    window.addEventListener('pointerdown', handlePointerDown);
+    // Capture phase: canvas text boxes stop pointerdown from bubbling to window.
+    window.addEventListener('pointerdown', handlePointerDown, true);
     window.addEventListener('keydown', handleKeyDown);
     return () => {
-      window.removeEventListener('pointerdown', handlePointerDown);
+      window.removeEventListener('pointerdown', handlePointerDown, true);
       window.removeEventListener('keydown', handleKeyDown);
     };
   }, [openPopover, editMode]);
@@ -613,6 +612,7 @@ export const FloatingToolbar = memo(function FloatingToolbar({
       actionsRef.current.flushCustomColor();
       window.clearTimeout(longPressTimerRef.current);
       window.clearTimeout(deleteHoldTimerRef.current);
+      releaseEarlyListenersRef.current?.();
     };
   }, []);
 
@@ -757,13 +757,14 @@ export const FloatingToolbar = memo(function FloatingToolbar({
   const handlePresetPointerDown = (preset: ToolPreset, e: PointerEvent) => {
     if (e.button !== 0 && e.pointerType === 'mouse') return;
     clearTimers();
+    // A long press or drag may end without a click, so a leftover flag must not eat this tap.
+    suppressNextClickRef.current = false;
     const target = e.currentTarget as HTMLButtonElement;
     const startX = e.clientX;
     const startY = e.clientY;
     const pointerId = e.pointerId;
 
     if (editModeRef.current) {
-      suppressNextClickRef.current = false;
       try {
         target.setPointerCapture(pointerId);
       } catch {
@@ -820,10 +821,19 @@ export const FloatingToolbar = memo(function FloatingToolbar({
         window.clearTimeout(longPressTimerRef.current);
         longPressTimerRef.current = 0;
       }
+      releaseEarlyListeners();
+    };
+    const releaseEarlyListeners = () => {
       window.removeEventListener('pointermove', onEarlyMove);
       window.removeEventListener('pointerup', onEarlyEnd);
       window.removeEventListener('pointercancel', onEarlyEnd);
+      if (releaseEarlyListenersRef.current === releaseEarlyListeners) {
+        releaseEarlyListenersRef.current = null;
+      }
     };
+    // A new press supersedes the previous one, so its listeners must not cancel this timer.
+    releaseEarlyListenersRef.current?.();
+    releaseEarlyListenersRef.current = releaseEarlyListeners;
     window.addEventListener('pointermove', onEarlyMove);
     window.addEventListener('pointerup', onEarlyEnd);
     window.addEventListener('pointercancel', onEarlyEnd);
@@ -832,6 +842,12 @@ export const FloatingToolbar = memo(function FloatingToolbar({
   const handlePresetPointerMove = (e: PointerEvent) => {
     const curDrag = dragStateRef.current;
     if (!curDrag || curDrag.pointerId !== e.pointerId) return;
+    if (e.pointerType === 'mouse' && e.buttons === 0) {
+      // The mouseup was lost (window switch, native menu): abandon the drag instead of following
+      // a mouse that no longer holds the button.
+      cancelPresetDrag();
+      return;
+    }
 
     const dist = Math.hypot(e.clientX - curDrag.startX, e.clientY - curDrag.startY);
     const dragging = curDrag.dragging || dist > DRAG_THRESHOLD_PX;
@@ -870,17 +886,49 @@ export const FloatingToolbar = memo(function FloatingToolbar({
     }
   };
 
+  const cancelPresetDrag = () => {
+    window.clearTimeout(deleteHoldTimerRef.current);
+    deleteHoldTimerRef.current = 0;
+    setDragState(null);
+  };
+
   const finishPresetDrag = (e: PointerEvent) => {
     const curDrag = dragStateRef.current;
     if (!curDrag || curDrag.pointerId !== e.pointerId) return;
     window.clearTimeout(deleteHoldTimerRef.current);
     deleteHoldTimerRef.current = 0;
 
-    if (curDrag.dragging && curDrag.outsideToolbar && curDrag.deleteArmed) {
+    // A pointercancel (system gesture, app switch) is not a release: never delete on it.
+    if (
+      e.type === 'pointerup' &&
+      curDrag.dragging &&
+      curDrag.outsideToolbar &&
+      curDrag.deleteArmed
+    ) {
       deletePresetById(curDrag.presetId);
     }
     setDragState(null);
   };
+
+  // A live drag is tracked on window, not on the slot button: reordering moves the dragged
+  // button in the DOM, which drops its pointer capture, so a release away from the slots would
+  // never reach the button and the drag would stay stuck.
+  const dragHandlersRef = useRef({ move: handlePresetPointerMove, finish: finishPresetDrag });
+  dragHandlersRef.current = { move: handlePresetPointerMove, finish: finishPresetDrag };
+  const isDragTracked = dragState !== null;
+  useLayoutEffect(() => {
+    if (!isDragTracked) return;
+    const onMove = (e: PointerEvent) => dragHandlersRef.current.move(e);
+    const onEnd = (e: PointerEvent) => dragHandlersRef.current.finish(e);
+    window.addEventListener('pointermove', onMove, true);
+    window.addEventListener('pointerup', onEnd, true);
+    window.addEventListener('pointercancel', onEnd, true);
+    return () => {
+      window.removeEventListener('pointermove', onMove, true);
+      window.removeEventListener('pointerup', onEnd, true);
+      window.removeEventListener('pointercancel', onEnd, true);
+    };
+  }, [isDragTracked]);
 
   const handlePresetClick = (preset: ToolPreset) => {
     if (suppressNextClickRef.current) {
@@ -920,8 +968,6 @@ export const FloatingToolbar = memo(function FloatingToolbar({
 
   const actions: ToolbarActions = {
     slotPointerDown: handlePresetPointerDown,
-    slotPointerMove: handlePresetPointerMove,
-    slotPointerEnd: finishPresetDrag,
     slotClick: handlePresetClick,
     updatePreset,
     queueCustomColor,
