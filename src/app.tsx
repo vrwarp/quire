@@ -123,6 +123,8 @@ export function App() {
   const recordingStartingRef = useRef(false);
   const stoppingRecordingRef = useRef<Promise<void> | null>(null);
   const stopRecordingRef = useRef<() => Promise<void>>(async () => {});
+  /** Recorder whose last seconds did not reach storage on the first Stop; the next Stop retries. */
+  const unfinishedRecorderRef = useRef<AudioSyncRecorder | null>(null);
   const [recordingState, setRecordingState] = useState<RecordingState>('idle');
   const [recordingNoteId, setRecordingNoteId] = useState<string | null>(null);
   const [recordingSessionId, setRecordingSessionId] = useState<string | null>(null);
@@ -620,6 +622,14 @@ export function App() {
         logDiagnostic('error', 'audio', 'Failed to finish audio recording', err);
         return { durationMs: elapsedMs, segments: null };
       });
+      if (failure && unfinishedRecorderRef.current !== rec) {
+        // Its last seconds exist only in this recorder: keep it for one more Stop. A second failure
+        // gives up below, so that a full disk cannot block recording until the next reload.
+        unfinishedRecorderRef.current = rec;
+        setRecordingState('paused');
+        throw failure;
+      }
+      unfinishedRecorderRef.current = null;
       audioRecorderRef.current = null;
       setRecordingState('idle');
       setRecordingNoteId(null);
@@ -820,6 +830,11 @@ export function App() {
   const handleImportFile = useCallback(
     async (file: File) => {
       const isArchive = file.name.toLowerCase().endsWith('.quire');
+      if (!isArchive && file.type.startsWith('image/')) {
+        // The share sheet offers Quire for pictures too, and parsing one as a PDF can only fail
+        showToast(`"${file.name}" is a picture. Open a note and use Insert Image to add it.`);
+        return;
+      }
       if (!isArchive && file.size > 200 * 1024 * 1024) {
         // Same limit as pdfEngine, checked before reading: buffering the file can kill an iPad tab
         showToast('PDF exceeds 200 MB safety limit. Please split or compress the PDF first.');
@@ -1772,7 +1787,8 @@ export function App() {
             type="button"
             class="btn-primary"
             style={{ padding: '4px 9px', fontSize: '12px' }}
-            onClick={() => void handleStopRecording()}
+            // The recorder has already told the user why, and Stop stays available
+            onClick={() => void handleStopRecording().catch(() => {})}
           >
             <Square size={12} /> Stop
           </button>

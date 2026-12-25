@@ -38,6 +38,7 @@ vi.mock('../src/components/NoteEditor', () => ({
 }));
 
 import { App } from '../src/app';
+import { AudioSyncRecorder } from '../src/engine/audio';
 import { DEFAULT_SETTINGS, createBlankPage, createNewNote, noteToSummary } from '../src/engine/storage';
 
 let root: HTMLElement;
@@ -427,5 +428,35 @@ describe('App library stability', () => {
     (root.querySelector('#btn-pm-apply-current') as HTMLButtonElement).click();
     await settle();
     expect(db.get(note.id)!.pages[0].source).toMatchObject({ template: 'lined', theme: 'cream' });
+  });
+
+  it('explains what to do with a shared picture instead of failing it as a PDF', async () => {
+    await mount();
+    const picture = Object.assign(new File(['x'], 'photo.jpg', { type: 'image/jpeg' }), {
+      arrayBuffer: vi.fn(async () => new ArrayBuffer(1)),
+    });
+    pick(picture);
+    await vi.waitFor(() => expect(root.textContent).toContain('Insert Image'));
+    expect(pdf.importPdfBytes).not.toHaveBeenCalled();
+  });
+
+  it('keeps a recording whose end could not be saved for one more Stop, then lets go', async () => {
+    const n = makeNote('Lecture');
+    const session = { id: 'aud_1', name: 'Recording 1', blobKey: 'b', mimeType: 'audio/webm', startedAt: 1, durationMs: 0, segments: [] };
+    vi.spyOn(AudioSyncRecorder.prototype, 'start').mockResolvedValue(session as never);
+    const stop = vi.spyOn(AudioSyncRecorder.prototype, 'stop').mockRejectedValue(new Error('disk full'));
+    vi.spyOn(AudioSyncRecorder.prototype, 'recordingState', 'get').mockReturnValue('recording');
+    window.history.replaceState(null, '', `#/note/${n.id}`);
+    await mount();
+    await editor.props!.onToggleRecording(n.id);
+    await vi.waitFor(() => expect(editor.props!.recordingState).toBe('recording'));
+
+    await expect(editor.props!.onStopRecording()).rejects.toThrow('disk full');
+    await vi.waitFor(() => expect(editor.props!.recordingState).toBe('paused'));
+
+    await editor.props!.onStopRecording();
+    await vi.waitFor(() => expect(editor.props!.recordingState).toBe('idle'));
+    expect(stop).toHaveBeenCalledTimes(2);
+    vi.restoreAllMocks();
   });
 });
