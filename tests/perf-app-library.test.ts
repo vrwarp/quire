@@ -1,5 +1,7 @@
-import { describe, expect, it } from 'vitest';
-import { sameSidebarNotes } from '../src/app';
+import { describe, expect, it, vi } from 'vitest';
+import { h, render } from 'preact';
+import { act } from 'preact/test-utils';
+import { NoteCardList, sameSidebarNotes } from '../src/app';
 import type { NoteSummary } from '../src/types';
 
 function summary(id: string, patch: Partial<NoteSummary> = {}): NoteSummary {
@@ -38,5 +40,57 @@ describe('sameSidebarNotes', () => {
     expect(sameSidebarNotes(base, withSecond({ tags: ['a'] }))).toBe(false);
     expect(sameSidebarNotes(base, [summary('0'), ...base])).toBe(false);
     expect(sameSidebarNotes(base, [base[1], base[0], base[2]])).toBe(false);
+  });
+});
+
+describe('NoteCardList', () => {
+  const actions = {
+    open: vi.fn(),
+    restore: vi.fn(),
+    deleteForever: vi.fn(),
+    toggleMoveMenu: vi.fn(),
+    moveToFolder: vi.fn(),
+    toggleFavorite: vi.fn(),
+    trash: vi.fn(),
+  };
+  const base = {
+    viewMode: 'grid' as const,
+    resolvedTheme: 'light' as const,
+    nightCanvasMode: 'off' as const,
+    thumbUrls: {},
+    moveMenuNoteId: null,
+    folders: [],
+    actions,
+  };
+
+  it('re-renders only the card whose note changed', () => {
+    let reads = 0;
+    // Tags are read once per card render and never by the list itself.
+    const counted = (id: string, patch: Partial<NoteSummary> = {}) => {
+      const note = summary(id, patch);
+      const tags = note.tags;
+      Object.defineProperty(note, 'tags', {
+        enumerable: true,
+        get: () => {
+          reads++;
+          return tags;
+        },
+      });
+      return note;
+    };
+    const notes = ['1', '2', '3', '4'].map((id) => counted(id));
+    const root = document.createElement('div');
+    act(() => render(h(NoteCardList, { ...base, notes }), root));
+    expect(root.querySelectorAll('.note-card')).toHaveLength(4);
+    expect(reads).toBe(4);
+
+    act(() => render(h(NoteCardList, { ...base, notes }), root));
+    expect(reads).toBe(4);
+
+    const next = notes.map((n) => (n.id === '3' ? counted('3', { title: 'Renamed' }) : n));
+    act(() => render(h(NoteCardList, { ...base, notes: next }), root));
+    expect(reads).toBe(5);
+    expect(root.querySelectorAll('.note-meta-title')[2].textContent).toBe('Renamed');
+    act(() => render(null, root));
   });
 });

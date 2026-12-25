@@ -1069,6 +1069,44 @@ export function App() {
     setSettingsOpen(true);
   }, [refreshStorageHealth]);
 
+  const noteCardActions = useMemo<NoteCardActions>(
+    () => ({
+      open: (n) => void openNoteById(n.id),
+      restore: (n) => {
+        persistSummaryOnly({ ...n, deletedAt: null, updatedAt: Date.now() });
+        showToast(`Restored "${n.title}"`);
+      },
+      deleteForever: (n) =>
+        setConfirmDialog({
+          title: `Permanently delete "${n.title}"?`,
+          message:
+            'This note and any unreferenced PDF, image, or audio attachments will be permanently removed from local storage.',
+          confirmLabel: 'Delete Forever',
+          onConfirm: () => {
+            cancelPendingSave(n.id);
+            setNoteSummaries((prev) => prev.filter((item) => item.id !== n.id));
+            void quireStorage.hardDeleteNote(n.id).then(() => {
+              void refreshStorageHealth();
+            });
+            setConfirmDialog(null);
+            showToast(`Permanently deleted "${n.title}"`);
+          },
+        }),
+      toggleMoveMenu: (n) => setMoveMenuNoteId((prev) => (prev === n.id ? null : n.id)),
+      moveToFolder: (n, folderId) => {
+        persistSummaryOnly({ ...n, folderId, updatedAt: Date.now() });
+        setMoveMenuNoteId(null);
+        showToast(folderId ? 'Moved note to folder' : 'Moved note to All Notes');
+      },
+      toggleFavorite: (n) => persistSummaryOnly({ ...n, isFavorite: !n.isFavorite }),
+      trash: (n) => {
+        persistSummaryOnly({ ...n, deletedAt: Date.now() });
+        showToast(`Moved "${n.title}" to Recently Deleted`);
+      },
+    }),
+    [openNoteById, persistSummaryOnly, cancelPendingSave, refreshStorageHealth, showToast]
+  );
+
   // The editor only prints m:ss for its own recording; the raw 200 ms ticks would re-render it 5x a second.
   const editorRecordingElapsedMs =
     recordingNoteId && recordingNoteId === activeNote?.id
@@ -1268,201 +1306,16 @@ export function App() {
                   )}
                 </div>
               ) : (
-                <div class={viewMode === 'grid' ? 'notes-grid' : 'notes-list'}>
-                  {visibleLibraryNotes.map((n) => {
-                    const firstPage = n.pages[0];
-                    const thumbUrl = firstPage ? thumbUrls[firstPage.pageId] : undefined;
-                    const effectiveThumbTheme = firstPage
-                      ? resolveEffectivePaperTheme(
-                          firstPage.source,
-                          resolvedTheme,
-                          settings.nightCanvasMode
-                        )
-                      : 'light';
-                    const thumbCls =
-                      firstPage?.source.kind === 'template'
-                        ? `paper-theme-${effectiveThumbTheme} paper-tpl-${firstPage.source.template}`
-                        : `paper-theme-${effectiveThumbTheme}`;
-                    const thumbBg =
-                      !thumbUrl && firstPage?.source.kind === 'template' && firstPage.source.template !== 'blank'
-                        ? getPaperTemplateSvgDataUri(
-                            firstPage.source.template,
-                            effectiveThumbTheme,
-                            firstPage.widthPt,
-                            firstPage.heightPt
-                          )
-                        : undefined;
-                    const isTrash = !!n.deletedAt;
-
-                    return (
-                      <article
-                        key={n.id}
-                        class={`note-card ${viewMode === 'list' ? 'list-row' : ''}`}
-                        draggable={!isTrash}
-                        onDragStart={(e) => {
-                          e.dataTransfer?.setData('text/quire-note-id', n.id);
-                        }}
-                        onClick={() => {
-                          if (!isTrash) {
-                            void openNoteById(n.id);
-                          }
-                        }}
-                      >
-                        {viewMode === 'grid' && (
-                          <div
-                            class={`note-thumb ${thumbCls}`}
-                            style={{
-                              ...(thumbBg ? { backgroundImage: thumbBg } : {}),
-                              position: 'relative',
-                              overflow: 'hidden',
-                            }}
-                          >
-                            {thumbUrl && (
-                              <img
-                                src={thumbUrl}
-                                alt=""
-                                style={{
-                                  position: 'absolute',
-                                  inset: 0,
-                                  width: '100%',
-                                  height: '100%',
-                                  objectFit: 'cover',
-                                }}
-                              />
-                            )}
-                            <span class="note-thumb-badge" style={{ position: 'relative', zIndex: 1 }}>
-                              {firstPage?.source.kind === 'pdf' ? 'PDF · ' : ''}
-                              {n.pages.length} {n.pages.length === 1 ? 'page' : 'pages'}
-                              {n.audioSessions.length > 0 ? ' · Audio' : ''}
-                            </span>
-                          </div>
-                        )}
-
-                        <div style={{ minWidth: 0, flex: 1 }}>
-                          <div class="note-meta-title">{n.title}</div>
-                          <div class="note-meta-sub">
-                            <span>{new Date(n.updatedAt).toLocaleDateString()}</span>
-                            {n.audioSessions.length > 0 && <Mic size={12} />}
-                            {firstPage?.source.kind === 'pdf' && <FileText size={12} />}
-                            {n.tags.slice(0, 2).map((t) => (
-                              <span key={t}>#{t}</span>
-                            ))}
-                          </div>
-                        </div>
-
-                        <div class="note-card-actions" onClick={(e) => e.stopPropagation()}>
-                          {isTrash ? (
-                            <>
-                              <button
-                                type="button"
-                                class="btn-secondary"
-                                style={{ padding: '4px 8px', fontSize: '12px' }}
-                                onClick={() => {
-                                  persistSummaryOnly({ ...n, deletedAt: null, updatedAt: Date.now() });
-                                  showToast(`Restored "${n.title}"`);
-                                }}
-                              >
-                                <RotateCcw size={13} /> Restore
-                              </button>
-                              <button
-                                type="button"
-                                class="btn-icon"
-                                style={{ color: 'var(--danger)' }}
-                                aria-label={`Permanently delete ${n.title}`}
-                                onClick={() => {
-                                  setConfirmDialog({
-                                    title: `Permanently delete "${n.title}"?`,
-                                    message:
-                                      'This note and any unreferenced PDF, image, or audio attachments will be permanently removed from local storage.',
-                                    confirmLabel: 'Delete Forever',
-                                    onConfirm: () => {
-                                      cancelPendingSave(n.id);
-                                      setNoteSummaries((prev) => prev.filter((item) => item.id !== n.id));
-                                      void quireStorage.hardDeleteNote(n.id).then(() => {
-                                        void refreshStorageHealth();
-                                      });
-                                      setConfirmDialog(null);
-                                      showToast(`Permanently deleted "${n.title}"`);
-                                    },
-                                  });
-                                }}
-                              >
-                                <Trash2 size={15} />
-                              </button>
-                            </>
-                          ) : (
-                            <>
-                              {folders.length > 0 && (
-                                <button
-                                  type="button"
-                                  class="btn-icon"
-                                  title="Move to Folder"
-                                  aria-label={`Move ${n.title} to folder`}
-                                  onClick={() =>
-                                    setMoveMenuNoteId((prev) => (prev === n.id ? null : n.id))
-                                  }
-                                >
-                                  <FolderInput size={15} />
-                                </button>
-                              )}
-                              {moveMenuNoteId === n.id && (
-                                <select
-                                  aria-label={`Choose folder for ${n.title}`}
-                                  value={n.folderId ?? ''}
-                                  onChange={(e) => {
-                                    const fid = (e.target as HTMLSelectElement).value || null;
-                                    persistSummaryOnly({
-                                      ...n,
-                                      folderId: fid,
-                                      updatedAt: Date.now(),
-                                    });
-                                    setMoveMenuNoteId(null);
-                                    showToast(fid ? 'Moved note to folder' : 'Moved note to All Notes');
-                                  }}
-                                  style={{
-                                    padding: '3px 6px',
-                                    borderRadius: '6px',
-                                    border: '1px solid var(--border-strong)',
-                                    background: 'var(--surface-1)',
-                                    fontSize: '11.5px',
-                                  }}
-                                >
-                                  <option value="">All Notes (Root)</option>
-                                  {folders
-                                    .filter((f) => !f.deletedAt)
-                                    .map((f) => (
-                                      <option key={f.id} value={f.id}>
-                                        {f.name}
-                                      </option>
-                                    ))}
-                                </select>
-                              )}
-                              <button
-                                type="button"
-                                class={`btn-icon ${n.isFavorite ? 'active' : ''}`}
-                                aria-label={`Favorite ${n.title}`}
-                                onClick={() => persistSummaryOnly({ ...n, isFavorite: !n.isFavorite })}
-                              >
-                                <Star size={15} fill={n.isFavorite ? 'currentColor' : 'none'} />
-                              </button>
-                              <button
-                                type="button"
-                                class="btn-icon"
-                                aria-label={`Move ${n.title} to Trash`}
-                                onClick={() => {
-                                  persistSummaryOnly({ ...n, deletedAt: Date.now() });
-                                  showToast(`Moved "${n.title}" to Recently Deleted`);
-                                }}
-                              >
-                                <Trash2 size={15} />
-                              </button>
-                            </>
-                          )}
-                        </div>
-                      </article>
-                    );
-                  })}
-                </div>
+                <NoteCardList
+                  notes={visibleLibraryNotes}
+                  viewMode={viewMode}
+                  thumbUrls={thumbUrls}
+                  resolvedTheme={resolvedTheme}
+                  nightCanvasMode={settings.nightCanvasMode}
+                  moveMenuNoteId={moveMenuNoteId}
+                  folders={folders}
+                  actions={noteCardActions}
+                />
               )}
             </div>
           </div>
@@ -1627,3 +1480,220 @@ export function sameSidebarNotes(prev: NoteSummary[], next: NoteSummary[]): bool
     );
   });
 }
+
+interface NoteCardActions {
+  open: (n: NoteSummary) => void;
+  restore: (n: NoteSummary) => void;
+  deleteForever: (n: NoteSummary) => void;
+  toggleMoveMenu: (n: NoteSummary) => void;
+  moveToFolder: (n: NoteSummary, folderId: string | null) => void;
+  toggleFavorite: (n: NoteSummary) => void;
+  trash: (n: NoteSummary) => void;
+}
+
+interface NoteCardAppearance {
+  viewMode: 'grid' | 'list';
+  resolvedTheme: ReturnType<typeof resolveThemeMode>;
+  nightCanvasMode: AppSettings['nightCanvasMode'];
+  actions: NoteCardActions;
+}
+
+/** Memoised apart from App so toasts, recording ticks and dialogs never diff the note cards. */
+export const NoteCardList = memo(function NoteCardList({
+  notes,
+  thumbUrls,
+  moveMenuNoteId,
+  folders,
+  ...appearance
+}: NoteCardAppearance & {
+  notes: NoteSummary[];
+  thumbUrls: Record<string, string>;
+  moveMenuNoteId: string | null;
+  folders: Folder[];
+}) {
+  const hasFolders = folders.length > 0;
+  return (
+    <div class={appearance.viewMode === 'grid' ? 'notes-grid' : 'notes-list'}>
+      {notes.map((n) => (
+        <NoteCard
+          key={n.id}
+          note={n}
+          thumbUrl={n.pages[0] ? thumbUrls[n.pages[0].pageId] : undefined}
+          hasFolders={hasFolders}
+          moveMenuFolders={moveMenuNoteId === n.id ? folders : null}
+          {...appearance}
+        />
+      ))}
+    </div>
+  );
+});
+
+const NoteCard = memo(function NoteCard({
+  note: n,
+  viewMode,
+  thumbUrl,
+  resolvedTheme,
+  nightCanvasMode,
+  hasFolders,
+  moveMenuFolders,
+  actions,
+}: NoteCardAppearance & {
+  note: NoteSummary;
+  thumbUrl: string | undefined;
+  hasFolders: boolean;
+  /** Set only while this card's move menu is open. */
+  moveMenuFolders: Folder[] | null;
+}) {
+  const firstPage = n.pages[0];
+  const effectiveThumbTheme = firstPage
+    ? resolveEffectivePaperTheme(firstPage.source, resolvedTheme, nightCanvasMode)
+    : 'light';
+  const thumbCls =
+    firstPage?.source.kind === 'template'
+      ? `paper-theme-${effectiveThumbTheme} paper-tpl-${firstPage.source.template}`
+      : `paper-theme-${effectiveThumbTheme}`;
+  const thumbBg =
+    !thumbUrl && firstPage?.source.kind === 'template' && firstPage.source.template !== 'blank'
+      ? getPaperTemplateSvgDataUri(
+          firstPage.source.template,
+          effectiveThumbTheme,
+          firstPage.widthPt,
+          firstPage.heightPt
+        )
+      : undefined;
+  const isTrash = !!n.deletedAt;
+
+  return (
+    <article
+      class={`note-card ${viewMode === 'list' ? 'list-row' : ''}`}
+      draggable={!isTrash}
+      onDragStart={(e) => {
+        e.dataTransfer?.setData('text/quire-note-id', n.id);
+      }}
+      onClick={() => {
+        if (!isTrash) actions.open(n);
+      }}
+    >
+      {viewMode === 'grid' && (
+        <div
+          class={`note-thumb ${thumbCls}`}
+          style={{
+            ...(thumbBg ? { backgroundImage: thumbBg } : {}),
+            position: 'relative',
+            overflow: 'hidden',
+          }}
+        >
+          {thumbUrl && (
+            <img
+              src={thumbUrl}
+              alt=""
+              style={{
+                position: 'absolute',
+                inset: 0,
+                width: '100%',
+                height: '100%',
+                objectFit: 'cover',
+              }}
+            />
+          )}
+          <span class="note-thumb-badge" style={{ position: 'relative', zIndex: 1 }}>
+            {firstPage?.source.kind === 'pdf' ? 'PDF · ' : ''}
+            {n.pages.length} {n.pages.length === 1 ? 'page' : 'pages'}
+            {n.audioSessions.length > 0 ? ' · Audio' : ''}
+          </span>
+        </div>
+      )}
+
+      <div style={{ minWidth: 0, flex: 1 }}>
+        <div class="note-meta-title">{n.title}</div>
+        <div class="note-meta-sub">
+          <span>{new Date(n.updatedAt).toLocaleDateString()}</span>
+          {n.audioSessions.length > 0 && <Mic size={12} />}
+          {firstPage?.source.kind === 'pdf' && <FileText size={12} />}
+          {n.tags.slice(0, 2).map((t) => (
+            <span key={t}>#{t}</span>
+          ))}
+        </div>
+      </div>
+
+      <div class="note-card-actions" onClick={(e) => e.stopPropagation()}>
+        {isTrash ? (
+          <>
+            <button
+              type="button"
+              class="btn-secondary"
+              style={{ padding: '4px 8px', fontSize: '12px' }}
+              onClick={() => actions.restore(n)}
+            >
+              <RotateCcw size={13} /> Restore
+            </button>
+            <button
+              type="button"
+              class="btn-icon"
+              style={{ color: 'var(--danger)' }}
+              aria-label={`Permanently delete ${n.title}`}
+              onClick={() => actions.deleteForever(n)}
+            >
+              <Trash2 size={15} />
+            </button>
+          </>
+        ) : (
+          <>
+            {hasFolders && (
+              <button
+                type="button"
+                class="btn-icon"
+                title="Move to Folder"
+                aria-label={`Move ${n.title} to folder`}
+                onClick={() => actions.toggleMoveMenu(n)}
+              >
+                <FolderInput size={15} />
+              </button>
+            )}
+            {moveMenuFolders && (
+              <select
+                aria-label={`Choose folder for ${n.title}`}
+                value={n.folderId ?? ''}
+                onChange={(e) =>
+                  actions.moveToFolder(n, (e.target as HTMLSelectElement).value || null)
+                }
+                style={{
+                  padding: '3px 6px',
+                  borderRadius: '6px',
+                  border: '1px solid var(--border-strong)',
+                  background: 'var(--surface-1)',
+                  fontSize: '11.5px',
+                }}
+              >
+                <option value="">All Notes (Root)</option>
+                {moveMenuFolders
+                  .filter((f) => !f.deletedAt)
+                  .map((f) => (
+                    <option key={f.id} value={f.id}>
+                      {f.name}
+                    </option>
+                  ))}
+              </select>
+            )}
+            <button
+              type="button"
+              class={`btn-icon ${n.isFavorite ? 'active' : ''}`}
+              aria-label={`Favorite ${n.title}`}
+              onClick={() => actions.toggleFavorite(n)}
+            >
+              <Star size={15} fill={n.isFavorite ? 'currentColor' : 'none'} />
+            </button>
+            <button
+              type="button"
+              class="btn-icon"
+              aria-label={`Move ${n.title} to Trash`}
+              onClick={() => actions.trash(n)}
+            >
+              <Trash2 size={15} />
+            </button>
+          </>
+        )}
+      </div>
+    </article>
+  );
+});
