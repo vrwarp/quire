@@ -446,7 +446,13 @@ export function FloatingToolbar({
     window.clearTimeout(deleteHoldTimerRef.current);
     deleteHoldTimerRef.current = 0;
 
-    if (curDrag.dragging && curDrag.outsideToolbar && curDrag.deleteArmed) {
+    // A pointercancel (system gesture, app switch) is not a release: never delete on it.
+    if (
+      e.type === 'pointerup' &&
+      curDrag.dragging &&
+      curDrag.outsideToolbar &&
+      curDrag.deleteArmed
+    ) {
       deletePresetById(curDrag.presetId);
     }
     setDragState(null);

@@ -90,4 +90,24 @@ describe('FloatingToolbar gesture stability', () => {
     fire(document.body, 'pointerup', 70, 300);
     expect(ghost()).toBeNull();
   });
+
+  it('keeps the preset when the system cancels an armed remove-drag', () => {
+    const before = order();
+    const dragOutAndHold = () => {
+      longPressFirstSlot();
+      fire(slots()[0], 'pointermove', 20, 300);
+      act(() => {
+        vi.advanceTimersByTime(500);
+      });
+      expect(host.querySelector('.preset-drag-ghost.delete-armed')).not.toBeNull();
+    };
+    dragOutAndHold();
+    fire(slots()[0], 'pointercancel', 20, 300);
+    expect(ghost()).toBeNull();
+    expect(order()).toEqual(before);
+    // A real release still removes it.
+    dragOutAndHold();
+    fire(slots()[0], 'pointerup', 20, 300);
+    expect(order()).toEqual(before.slice(1));
+  });
 });
