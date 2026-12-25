@@ -740,7 +740,8 @@ export function triggerFileDownload(data: Uint8Array | Blob, fileName: string, m
   document.body.appendChild(a);
   a.click();
   a.remove();
-  window.setTimeout(() => URL.revokeObjectURL(url), 4000);
+  // iOS asks "Do you want to download…?" first and only reads the URL once the user confirms
+  window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
 }
 
 /**
@@ -752,7 +753,7 @@ export async function shareOrDownloadFile(
   fileName: string,
   mimeType: string,
   preferShareSheet = false
-): Promise<'shared' | 'downloaded'> {
+): Promise<'shared' | 'downloaded' | 'cancelled'> {
   const blob = data instanceof Blob ? data : new Blob([data as Uint8Array<ArrayBuffer>], { type: mimeType });
   if (preferShareSheet && typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
     try {
@@ -763,7 +764,7 @@ export async function shareOrDownloadFile(
       }
     } catch (err) {
       if ((err as Error).name === 'AbortError') {
-        return 'shared';
+        return 'cancelled';
       }
       // Fall through to download
     }

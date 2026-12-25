@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { strFromU8, strToU8, unzipSync, zipSync } from 'fflate';
 import type { Folder, NoteDocument, NoteSummary, PagePayload, VectorStroke } from '../src/types';
 
@@ -77,6 +77,7 @@ import {
   exportNoteToQuireBundle,
   getSkippedBackupNotes,
   importQuireArchive,
+  shareOrDownloadFile,
 } from '../src/engine/exportEngine';
 import { DEFAULT_SETTINGS, createNewNote, quireStorage } from '../src/engine/storage';
 
@@ -291,5 +292,37 @@ describe('Full-library backup', () => {
 
     fake.unreadableNotes.add(good.id);
     await expect(exportFullLibraryBackup()).rejects.toThrow(/Corrupt .qbin/);
+  });
+});
+
+describe('shareOrDownloadFile', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.useRealTimers();
+  });
+
+  const shareRejecting = (name: string): void => {
+    const share = async (): Promise<void> => {
+      throw Object.assign(new Error(name), { name });
+    };
+    vi.stubGlobal('navigator', { share, canShare: () => true });
+  };
+
+  it('reports a dismissed share sheet as cancelled, not as a saved file', async () => {
+    shareRejecting('AbortError');
+    expect(await shareOrDownloadFile(new Uint8Array(1), 'a.quire', 'application/zip', true)).toBe('cancelled');
+  });
+
+  it('downloads when sharing is not allowed and keeps the URL alive for the iOS download prompt', async () => {
+    vi.useFakeTimers();
+    shareRejecting('NotAllowedError');
+    const revoke = vi.fn();
+    vi.stubGlobal('URL', Object.assign(URL, { createObjectURL: () => 'blob:x', revokeObjectURL: revoke }));
+    vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {});
+    expect(await shareOrDownloadFile(new Uint8Array(1), 'a.quire', 'application/zip', true)).toBe('downloaded');
+    vi.advanceTimersByTime(30_000);
+    expect(revoke).not.toHaveBeenCalled();
+    vi.advanceTimersByTime(60_000);
+    expect(revoke).toHaveBeenCalledWith('blob:x');
   });
 });

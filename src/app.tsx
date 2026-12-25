@@ -896,7 +896,11 @@ export function App() {
         }
       }
 
-      await shareOrDownloadFile(bytes, fileName, 'application/zip', preferShare);
+      const outcome = await shareOrDownloadFile(bytes, fileName, 'application/zip', preferShare);
+      if (outcome === 'cancelled') {
+        showToast('Backup cancelled: nothing was saved');
+        return;
+      }
       updateSettings({
         ...settingsRef.current,
         backup: { ...settingsRef.current.backup, lastBackupAt: Date.now() },
