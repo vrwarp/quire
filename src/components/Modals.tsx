@@ -645,6 +645,9 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
 }
 
+// A restore outlives the sheet that started it, so a reopened Settings must still see it running.
+let restoreJob: Promise<void> | null = null;
+
 export function SettingsModal({
   settings,
   storageHealth,
@@ -668,7 +671,7 @@ export function SettingsModal({
   onPickLocalBackupFolder: () => Promise<void>;
   onClose: () => void;
 }) {
-  const [busy, setBusy] = useState(false);
+  const [busy, setBusy] = useState(restoreJob !== null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [traceBusy, setTraceBusy] = useState(false);
   const [traceStats, setTraceStats] = useState<InputRecorderStats | null>(null);
@@ -691,6 +694,18 @@ export function SettingsModal({
       window.clearInterval(timer);
     };
   }, [settings.recordInputTrace]);
+
+  useEffect(() => {
+    void restoreJob?.finally(() => setBusy(false));
+  }, []);
+
+  const handleRestore = (file: File) => {
+    setBusy(true);
+    restoreJob = onImportFullBackup(file).finally(() => {
+      restoreJob = null;
+      setBusy(false);
+    });
+  };
 
   const handleDownloadDiag = () => {
     const json = buildDiagnosticsReport({ storageHealth, inputTraceStats: traceStats });
@@ -1014,7 +1029,12 @@ export function SettingsModal({
 
               <label
                 class="btn-secondary"
-                style={{ cursor: 'pointer', fontSize: '12.5px', textAlign: 'center' }}
+                style={{
+                  cursor: busy ? 'default' : 'pointer',
+                  opacity: busy ? 0.5 : undefined,
+                  fontSize: '12.5px',
+                  textAlign: 'center',
+                }}
               >
                 <Upload size={15} /> Restore / Merge .quire Backup (Conflict-Safe)
                 <input
@@ -1022,12 +1042,10 @@ export function SettingsModal({
                   type="file"
                   accept=".quire,application/zip"
                   style={{ display: 'none' }}
+                  disabled={busy}
                   onChange={(e) => {
                     const file = (e.target as HTMLInputElement).files?.[0];
-                    if (file) {
-                      setBusy(true);
-                      void onImportFullBackup(file).finally(() => setBusy(false));
-                    }
+                    if (file && !restoreJob) handleRestore(file);
                     (e.target as HTMLInputElement).value = '';
                   }}
                 />

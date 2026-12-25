@@ -1,7 +1,7 @@
 import { h, render } from 'preact';
 import type { VNode } from 'preact';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { ExportModal, PasswordModal } from '../src/components/Modals';
+import { ExportModal, PasswordModal, SettingsModal } from '../src/components/Modals';
 import { DEFAULT_SETTINGS, createNewNote } from '../src/engine/storage';
 import type { NoteDocument } from '../src/types';
 
@@ -108,5 +108,49 @@ describe('PasswordModal', () => {
     await settle();
     submit();
     expect(onSubmit).toHaveBeenCalledTimes(2);
+  });
+});
+
+describe('SettingsModal restore', () => {
+  const settingsModal = (onImportFullBackup: (file: File) => Promise<void>) =>
+    h(SettingsModal, {
+      settings: DEFAULT_SETTINGS,
+      storageHealth: null,
+      pwaUpdateAvailable: true,
+      onCheckForUpdates: async () => {},
+      onApplyPwaUpdate: noop,
+      onUpdateSettings: noop,
+      onExportFullBackup: async () => {},
+      onImportFullBackup,
+      onPickLocalBackupFolder: async () => {},
+      onClose: noop,
+    });
+  const pick = (name = 'backup.quire') => {
+    const input = byId<HTMLInputElement>('input-import-backup');
+    Object.defineProperty(input, 'files', { value: [new File(['x'], name)], configurable: true });
+    input.dispatchEvent(new Event('change', { bubbles: true }));
+  };
+
+  it('does not start a second restore when Settings is reopened mid-restore', async () => {
+    const job = deferred<void>();
+    const onImport = vi.fn((_file: File) => job.promise);
+    mount(settingsModal(onImport));
+    pick();
+    await settle();
+    mount(null);
+    mount(settingsModal(onImport));
+    await settle();
+
+    expect(byId<HTMLInputElement>('input-import-backup').disabled).toBe(true);
+    expect(byId<HTMLButtonElement>('btn-export-full-backup').disabled).toBe(true);
+    pick();
+    expect(onImport).toHaveBeenCalledTimes(1);
+
+    job.resolve();
+    await settle();
+    expect(byId<HTMLInputElement>('input-import-backup').disabled).toBe(false);
+    pick();
+    expect(onImport).toHaveBeenCalledTimes(2);
+    await settle();
   });
 });
