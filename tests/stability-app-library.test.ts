@@ -10,6 +10,7 @@ const { storage, pdf, archive, pwa, editor } = vi.hoisted(() => ({
     exportFullLibraryBackup: vi.fn(),
     shareOrDownloadFile: vi.fn(),
     writeBytesToDirectoryHandle: vi.fn(),
+    getSkippedBackupNotes: () => [],
   },
   pwa: { apply: vi.fn(), notify: null as null | ((c: { applyUpdate: () => void }) => void) },
   editor: { props: null as null | Record<string, any> },
