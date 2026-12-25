@@ -939,7 +939,10 @@ export function App() {
     return Date.now() - last > days * 24 * 60 * 60 * 1000;
   }, [settings.backup.reminderIntervalDays, settings.backup.lastBackupAt, activeNotes.length]);
 
+  // While a note is open the grid is unmounted, but every stroke commit still replaces noteSummaries.
+  const libraryVisible = !activeNote;
   const visibleLibraryNotes = useMemo(() => {
+    if (!libraryVisible) return NO_NOTES;
     let base: NoteSummary[];
     if (filter.kind === 'trash') {
       base = noteSummaries.filter((n) => !!n.deletedAt);
@@ -964,7 +967,7 @@ export function App() {
       return b[sortKey] - a[sortKey];
     });
     return filter.kind === 'recents' ? sorted.slice(0, 12) : sorted;
-  }, [noteSummaries, activeNotes, folders, filter, searchQuery, ftsMatchedIds, sortKey]);
+  }, [libraryVisible, noteSummaries, activeNotes, folders, filter, searchQuery, ftsMatchedIds, sortKey]);
 
   const filterTitle = useMemo(() => {
     switch (filter.kind) {
@@ -984,7 +987,10 @@ export function App() {
   }, [filter, folders]);
 
   const recordingNoteTitle = useMemo(
-    () => noteSummaries.find((n) => n.id === recordingNoteId)?.title ?? 'Note',
+    () =>
+      recordingNoteId
+        ? noteSummaries.find((n) => n.id === recordingNoteId)?.title ?? 'Note'
+        : 'Note',
     [noteSummaries, recordingNoteId]
   );
 
@@ -1545,3 +1551,5 @@ export function App() {
     </div>
   );
 }
+
+const NO_NOTES: NoteSummary[] = [];
