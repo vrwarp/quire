@@ -1,15 +1,21 @@
 import {
+  PDFArray,
   PDFDocument,
   PDFName,
+  PDFOperator,
+  PDFOperatorNames,
   PDFPage,
   BlendMode,
+  ParseSpeeds,
   StandardFonts,
   degrees,
   rgb,
   type PDFFont,
+  type PDFImage,
+  type PDFRef,
 } from 'pdf-lib';
 import fontkit from '@pdf-lib/fontkit';
-import type { NoteDocument, PageDescriptor, PaperTheme, VectorStroke } from '../types';
+import type { NoteDocument, PageDescriptor, PaperTemplate, PaperTheme, VectorStroke } from '../types';
 import { buildStrokeOutline } from './inkMath';
 import { resolveStrokeColor } from './canvasRenderer';
 import { PAPER_THEME_PALETTE, getPaperTemplateGeometry } from './paperTemplate';
@@ -20,6 +26,8 @@ export interface VectorPdfBuildInput {
   includeBackground: boolean;
   pageIndices?: number[];
   unicodeFontBytes?: Uint8Array | null;
+  /** Used instead of `unicodeFontBytes`, and only once a line needs the Unicode font. */
+  loadUnicodeFont?: () => Promise<Uint8Array | null>;
   onProgress?: (pct: number, label: string) => void;
 }
 
@@ -40,92 +48,124 @@ function hexToRgb(hex: string): { r: number; g: number; b: number } {
   };
 }
 
+// Two decimals for ink paths, four for tiny shapes. Rounding (not toFixed) also drops trailing zeros.
+const n2 = (n: number): string => String(Math.round(n * 100) / 100);
+const n4 = (n: number): string => String(Math.round(n * 10000) / 10000);
+
 /**
- * Converts a polyline into smooth SVG cubic-Bézier (`C`) path commands via Catmull-Rom tangents.
+ * Converts a polyline into smooth cubic-Bezier (`c`) path operators via Catmull-Rom tangents.
  */
-function appendSmoothCubicSvg(d: string[], pts: Array<{ x: number; y: number }>): void {
-  if (pts.length < 2) return;
-  if (pts.length === 2) {
-    d.push(`L ${pts[1].x.toFixed(2)} ${pts[1].y.toFixed(2)}`);
+function appendSmoothCubic(ops: string[], pts: Array<{ x: number; y: number }>): void {
+  const last = pts.length - 1;
+  if (last < 1) return;
+  if (last === 1) {
+    ops.push(`${n2(pts[1].x)} ${n2(pts[1].y)} l`);
     return;
   }
-  for (let i = 0; i < pts.length - 1; i++) {
-    const p0 = pts[Math.max(0, i - 1)];
+  for (let i = 0; i < last; i++) {
+    const p0 = pts[i > 0 ? i - 1 : 0];
     const p1 = pts[i];
     const p2 = pts[i + 1];
-    const p3 = pts[Math.min(pts.length - 1, i + 2)];
+    const p3 = pts[i + 2 < last ? i + 2 : last];
     const c1x = p1.x + (p2.x - p0.x) / 6;
     const c1y = p1.y + (p2.y - p0.y) / 6;
     const c2x = p2.x - (p3.x - p1.x) / 6;
     const c2y = p2.y - (p3.y - p1.y) / 6;
-    d.push(
-      `C ${c1x.toFixed(2)} ${c1y.toFixed(2)} ${c2x.toFixed(2)} ${c2y.toFixed(2)} ${p2.x.toFixed(2)} ${p2.y.toFixed(2)}`
-    );
+    ops.push(`${n2(c1x)} ${n2(c1y)} ${n2(c2x)} ${n2(c2y)} ${n2(p2.x)} ${n2(p2.y)} c`);
   }
 }
 
-function drawPaperTemplatePdf(page: PDFPage, desc: PageDescriptor): void {
-  if (desc.source.kind !== 'template') return;
-  const { template, theme } = desc.source;
-  const { widthPt: w, heightPt: h } = desc;
+const KAPPA = (4 * (Math.SQRT2 - 1)) / 3;
+
+function appendFilledCircle(ops: string[], cx: number, cy: number, radius: number): void {
+  const k = radius * KAPPA;
+  const x0 = n4(cx - radius);
+  const x1 = n4(cx + radius);
+  const y0 = n4(cy - radius);
+  const y1 = n4(cy + radius);
+  const x = n4(cx);
+  const y = n4(cy);
+  ops.push(
+    `${x0} ${y} m`,
+    `${x0} ${n4(cy - k)} ${n4(cx - k)} ${y0} ${x} ${y0} c`,
+    `${n4(cx + k)} ${y0} ${x1} ${n4(cy - k)} ${x1} ${y} c`,
+    `${x1} ${n4(cy + k)} ${n4(cx + k)} ${y1} ${x} ${y1} c`,
+    `${n4(cx - k)} ${y1} ${x0} ${n4(cy + k)} ${x0} ${y} c`,
+    'f'
+  );
+}
+
+/**
+ * Appends ready-made content operators to a page, isolated in q/Q. Going through one string keeps
+ * a dense page from allocating an operator plus six number objects for every ink point.
+ */
+function pushIsolatedOps(page: PDFPage, ops: string[]): void {
+  page.pushOperators(
+    PDFOperator.of(PDFOperatorNames.PopGraphicsState, [`q\n${ops.join('\n')}\n`])
+  );
+}
+
+function buildPaperTemplateOps(
+  template: PaperTemplate,
+  theme: PaperTheme,
+  w: number,
+  h: number
+): string {
   const palette = PAPER_THEME_PALETTE[theme];
 
-  page.drawRectangle({
-    x: 0,
-    y: 0,
-    width: w,
-    height: h,
-    color: rgb(palette.bgRgb.r, palette.bgRgb.g, palette.bgRgb.b),
-  });
+  const bg = palette.bgRgb;
+  const ops = ['q', `${bg.r} ${bg.g} ${bg.b} rg`, `0 0 ${w} ${h} re`, 'f'];
 
-  if (template === 'blank') return;
+  if (template !== 'blank') {
+    const geom = getPaperTemplateGeometry(template, w, h);
+    const rule = palette.rulePdfRgb;
+    const hLine = (y: string) => ops.push(`0 ${y} m`, `${w} ${y} l`, 'S');
+    const vLine = (x: string) => ops.push(`${x} 0 m`, `${x} ${h} l`, 'S');
+    ops.push(`${rule.r} ${rule.g} ${rule.b} RG`, `${rule.r} ${rule.g} ${rule.b} rg`);
 
-  const geom = getPaperTemplateGeometry(template, w, h);
-  const lineColor = rgb(palette.rulePdfRgb.r, palette.rulePdfRgb.g, palette.rulePdfRgb.b);
-  const marginColor = rgb(palette.marginPdfRgb.r, palette.marginPdfRgb.g, palette.marginPdfRgb.b);
-
-  if (geom.kind === 'lined') {
-    for (const yTop of geom.ruleYsPt) {
-      const yPdf = h - yTop;
-      page.drawLine({
-        start: { x: 0, y: yPdf },
-        end: { x: w, y: yPdf },
-        thickness: geom.ruleStrokeWidthPt,
-        color: lineColor,
-      });
-    }
-    page.drawLine({
-      start: { x: geom.marginXPt, y: 0 },
-      end: { x: geom.marginXPt, y: h },
-      thickness: geom.marginStrokeWidthPt,
-      color: marginColor,
-    });
-  } else if (geom.kind === 'grid') {
-    for (const x of geom.verticalXsPt) {
-      page.drawLine({
-        start: { x, y: 0 },
-        end: { x, y: h },
-        thickness: geom.strokeWidthPt,
-        color: lineColor,
-      });
-    }
-    for (const yTop of geom.horizontalYsPt) {
-      const yPdf = h - yTop;
-      page.drawLine({
-        start: { x: 0, y: yPdf },
-        end: { x: w, y: yPdf },
-        thickness: geom.strokeWidthPt,
-        color: lineColor,
-      });
-    }
-  } else if (geom.kind === 'dotted') {
-    for (const yTop of geom.ysPt) {
-      const yPdf = h - yTop;
-      for (const x of geom.xsPt) {
-        page.drawCircle({ x, y: yPdf, size: geom.radiusPt, color: lineColor });
+    if (geom.kind === 'lined') {
+      const margin = palette.marginPdfRgb;
+      ops.push(`${geom.ruleStrokeWidthPt} w`);
+      for (const yTop of geom.ruleYsPt) hLine(n4(h - yTop));
+      ops.push(`${margin.r} ${margin.g} ${margin.b} RG`, `${geom.marginStrokeWidthPt} w`);
+      vLine(n4(geom.marginXPt));
+    } else if (geom.kind === 'grid') {
+      ops.push(`${geom.strokeWidthPt} w`);
+      for (const x of geom.verticalXsPt) vLine(n4(x));
+      for (const yTop of geom.horizontalYsPt) hLine(n4(h - yTop));
+    } else if (geom.kind === 'dotted') {
+      for (const yTop of geom.ysPt) {
+        for (const x of geom.xsPt) appendFilledCircle(ops, x, h - yTop, geom.radiusPt);
       }
     }
   }
+
+  ops.push('Q');
+  return ops.join('\n');
+}
+
+/**
+ * Draws the paper background. Pages with the same paper and size share one content stream, so a
+ * long dotted notebook does not carry thousands of dot paths per page.
+ */
+function drawPaperTemplatePdf(
+  outPdf: PDFDocument,
+  page: PDFPage,
+  desc: PageDescriptor,
+  streams: Map<string, PDFRef>
+): void {
+  if (desc.source.kind !== 'template') return;
+  const { template, theme } = desc.source;
+  const { widthPt: w, heightPt: h } = desc;
+  const key = `${template}|${theme}|${w}|${h}`;
+  let ref = streams.get(key);
+  if (!ref) {
+    ref = outPdf.context.register(
+      outPdf.context.flateStream(buildPaperTemplateOps(template, theme, w, h))
+    );
+    streams.set(key, ref);
+  }
+  page.node.addContentStream(ref);
 }
 
 /**
@@ -145,7 +185,7 @@ async function prepareImageForPdf(
 
   if (typeof OffscreenCanvas !== 'undefined' && typeof createImageBitmap === 'function') {
     try {
-      const bmp = await createImageBitmap(new Blob([new Uint8Array(bytes)]));
+      const bmp = await createImageBitmap(new Blob([bytes as BlobPart]));
       const sx = Math.max(0, Math.round(crop.x * bmp.width));
       const sy = Math.max(0, Math.round(crop.y * bmp.height));
       const sw = Math.max(1, Math.min(bmp.width - sx, Math.round(crop.w * bmp.width)));
@@ -224,7 +264,7 @@ function canFontEncode(font: PDFFont, text: string): boolean {
  * Transparency Group (`/I true /K true`) composited with Multiply/Screen at constant opacity
  * so overlapping passes never darken in PDF viewers (TDD §7.4).
  */
-async function drawKnockoutHighlighterGroup(
+function drawKnockoutHighlighterGroup(
   outPdf: PDFDocument,
   targetPage: PDFPage,
   colorHex: string,
@@ -233,80 +273,99 @@ async function drawKnockoutHighlighterGroup(
   pageHeight: number,
   opacity: number,
   blendMode: BlendMode
-): Promise<void> {
-  const scratchDoc = await PDFDocument.create();
-  const scratchPage = scratchDoc.addPage([pageWidth, pageHeight]);
+): void {
   const c = hexToRgb(colorHex);
-  const pdfColor = rgb(c.r, c.g, c.b);
+  const color = `${c.r} ${c.g} ${c.b}`;
+  // Built directly as a form XObject: a scratch PDFDocument per color would cost a full
+  // document setup plus a second pass over every operator.
+  const ops = ['q', `1 0 0 -1 0 ${pageHeight} cm`, `${color} rg`, `${color} RG`];
 
   for (const stroke of strokes) {
-    if (stroke.points.length === 0) continue;
-    if (stroke.points.length === 1) {
-      scratchPage.drawCircle({
-        x: stroke.points[0].x,
-        y: pageHeight - stroke.points[0].y,
-        size: stroke.width * 0.5,
-        color: pdfColor,
-      });
+    const pts = stroke.points;
+    if (pts.length === 0) continue;
+    if (pts.length === 1) {
+      appendFilledCircle(ops, pts[0].x, pts[0].y, stroke.width * 0.5);
       continue;
     }
-    const pathParts = [`M ${stroke.points[0].x.toFixed(2)} ${stroke.points[0].y.toFixed(2)}`];
-    for (let i = 1; i < stroke.points.length; i++) {
-      pathParts.push(`L ${stroke.points[i].x.toFixed(2)} ${stroke.points[i].y.toFixed(2)}`);
-    }
-    scratchPage.drawSvgPath(pathParts.join(' '), {
-      x: 0,
-      y: pageHeight,
-      borderColor: pdfColor,
-      borderWidth: stroke.width,
-    });
+    ops.push(`${stroke.width || 1} w`, `${n2(pts[0].x)} ${n2(pts[0].y)} m`);
+    for (let i = 1; i < pts.length; i++) ops.push(`${n2(pts[i].x)} ${n2(pts[i].y)} l`);
+    ops.push('S');
   }
+  ops.push('Q');
 
-  const [embedded] = await outPdf.embedPages([scratchPage]);
-  await embedded.embed();
-  const xObjStream = outPdf.context.lookup(embedded.ref) as { dict?: { set: (k: PDFName, v: unknown) => void } } | undefined;
-  if (xObjStream?.dict) {
-    const groupDict = outPdf.context.obj({
-      Type: PDFName.of('Group'),
-      S: PDFName.of('Transparency'),
-      I: true,
-      K: true,
-    });
-    xObjStream.dict.set(PDFName.of('Group'), groupDict);
-  }
-
-  targetPage.drawPage(embedded, {
-    x: 0,
-    y: 0,
-    width: pageWidth,
-    height: pageHeight,
-    opacity,
-    blendMode,
+  const { context } = outPdf;
+  const form = context.flateStream(ops.join('\n'), {
+    Type: 'XObject',
+    Subtype: 'Form',
+    FormType: 1,
+    BBox: [0, 0, pageWidth, pageHeight],
+    Resources: {},
+    Group: { Type: 'Group', S: 'Transparency', I: true, K: true },
   });
+  const formName = targetPage.node.newXObject('Highlighter', context.register(form));
+  const gsName = targetPage.node.newExtGState(
+    'GS',
+    context.obj({ Type: 'ExtGState', ca: opacity, BM: blendMode })
+  );
+  pushIsolatedOps(targetPage, [`${gsName} gs`, `${formName} Do`]);
+}
+
+/**
+ * Copies every needed page of one source PDF in a single pass. pdf-lib de-duplicates
+ * shared objects (fonts, images, link targets) only within one `copyPages` call.
+ */
+async function copySourcePages(
+  outPdf: PDFDocument,
+  srcDoc: PDFDocument,
+  pageNumbers: number[]
+): Promise<PDFPage[]> {
+  const copied = await outPdf.copyPages(
+    srcDoc,
+    pageNumbers.map((n) => n - 1)
+  );
+  for (const page of copied) {
+    // Ink is appended to Contents, so pages must never share one array instance.
+    const contents = page.node.Contents();
+    if (contents instanceof PDFArray) {
+      page.node.set(PDFName.of('Contents'), contents.clone(outPdf.context));
+    }
+  }
+  return copied;
 }
 
 export async function buildVectorPdfBytes(input: VectorPdfBuildInput): Promise<Uint8Array> {
-  const { note, blobs, includeBackground, pageIndices, unicodeFontBytes, onProgress } = input;
+  const { note, blobs, includeBackground, pageIndices, onProgress } = input;
   const outPdf = await PDFDocument.create();
   outPdf.registerFontkit(fontkit);
   outPdf.setTitle(note.title);
   outPdf.setCreator('Quire Web v1.0 (120 Hz Vector Ink Engine)');
 
-  let unicodeFont: PDFFont | null = null;
-  if (unicodeFontBytes && unicodeFontBytes.byteLength > 0) {
+  // Fetching and parsing the 750 KB font is wasted on notes the standard fonts can encode.
+  let unicodeFont: PDFFont | null | undefined;
+  const getUnicodeFont = async (): Promise<PDFFont | null> => {
+    if (unicodeFont !== undefined) return unicodeFont;
+    unicodeFont = null;
     try {
-      unicodeFont = await outPdf.embedFont(unicodeFontBytes, { subset: true });
+      const bytes = input.unicodeFontBytes ?? (await input.loadUnicodeFont?.());
+      if (bytes && bytes.byteLength > 0) {
+        unicodeFont = await outPdf.embedFont(bytes, { subset: true });
+      }
     } catch {
-      unicodeFont = null;
+      // Fall back to rasterized text
     }
-  }
+    return unicodeFont;
+  };
 
   const helvetica = await outPdf.embedFont(StandardFonts.Helvetica);
   const helveticaBold = await outPdf.embedFont(StandardFonts.HelveticaBold);
   const times = await outPdf.embedFont(StandardFonts.TimesRoman);
   const courier = await outPdf.embedFont(StandardFonts.Courier);
 
-  const loadedSourcePdfs = new Map<string, PDFDocument>();
+  const templateStreams = new Map<string, PDFRef>();
+  // Same image and crop on several pages (duplicated pages, logos): decode and store it once.
+  const embeddedImages = new Map<string, PDFImage>();
+  // Remaining copied pages per source blob, in export order (null = blob missing).
+  const copiedSourcePages = new Map<string, { pageCount: number; queue: PDFPage[] } | null>();
   const indices =
     pageIndices && pageIndices.length > 0
       ? pageIndices.filter((i) => i >= 0 && i < note.pages.length)
@@ -323,16 +382,35 @@ export async function buildVectorPdfBytes(input: VectorPdfBuildInput): Promise<U
     let pdfPage: PDFPage;
 
     if (desc.source.kind === 'pdf') {
-      let srcDoc = loadedSourcePdfs.get(desc.source.blobKey);
-      if (!srcDoc) {
-        const bytes = blobs[desc.source.blobKey];
+      const { blobKey, pdfPageNumber } = desc.source;
+      let source = copiedSourcePages.get(blobKey);
+      if (source === undefined) {
+        const bytes = blobs[blobKey];
+        source = null;
         if (bytes) {
-          srcDoc = await PDFDocument.load(bytes, { ignoreEncryption: true });
-          loadedSourcePdfs.set(desc.source.blobKey, srcDoc);
+          // ParseSpeeds.Slow (the default) sleeps on a timer after every 100 objects.
+          const srcDoc = await PDFDocument.load(bytes, {
+            ignoreEncryption: true,
+            parseSpeed: ParseSpeeds.Fastest,
+          });
+          const pageCount = srcDoc.getPageCount();
+          const wanted: number[] = [];
+          for (const i of indices.slice(step)) {
+            const src = note.pages[i].source;
+            if (src.kind === 'pdf' && src.blobKey === blobKey && src.pdfPageNumber <= pageCount) {
+              wanted.push(src.pdfPageNumber);
+            }
+          }
+          source = {
+            pageCount,
+            queue: wanted.length > 0 ? await copySourcePages(outPdf, srcDoc, wanted) : [],
+          };
         }
+        copiedSourcePages.set(blobKey, source);
       }
-      if (srcDoc && desc.source.pdfPageNumber <= srcDoc.getPageCount()) {
-        const [copied] = await outPdf.copyPages(srcDoc, [desc.source.pdfPageNumber - 1]);
+      const copied =
+        source && pdfPageNumber <= source.pageCount ? source.queue.shift() : undefined;
+      if (copied) {
         if (desc.source.rotation) {
           copied.setRotation(degrees(desc.source.rotation));
         }
@@ -343,7 +421,7 @@ export async function buildVectorPdfBytes(input: VectorPdfBuildInput): Promise<U
     } else {
       pdfPage = outPdf.addPage([desc.widthPt, desc.heightPt]);
       if (includeBackground) {
-        drawPaperTemplatePdf(pdfPage, desc);
+        drawPaperTemplatePdf(outPdf, pdfPage, desc, templateStreams);
       }
     }
 
@@ -357,11 +435,17 @@ export async function buildVectorPdfBytes(input: VectorPdfBuildInput): Promise<U
       const rawBytes = blobs[img.blobKey];
       if (!rawBytes) continue;
       try {
-        const prepared = await prepareImageForPdf(rawBytes, img.crop);
-        if (!prepared) continue;
-        const embedded = prepared.isPng
-          ? await outPdf.embedPng(prepared.bytes)
-          : await outPdf.embedJpg(prepared.bytes);
+        const { x, y, w, h } = img.crop;
+        const imageKey = `${img.blobKey}|${x}|${y}|${w}|${h}`;
+        let embedded = embeddedImages.get(imageKey);
+        if (!embedded) {
+          const prepared = await prepareImageForPdf(rawBytes, img.crop);
+          if (!prepared) continue;
+          embedded = prepared.isPng
+            ? await outPdf.embedPng(prepared.bytes)
+            : await outPdf.embedJpg(prepared.bytes);
+          embeddedImages.set(imageKey, embedded);
+        }
         pdfPage.drawImage(embedded, {
           x: img.x,
           y: pageHeight - img.y - img.height,
@@ -387,7 +471,7 @@ export async function buildVectorPdfBytes(input: VectorPdfBuildInput): Promise<U
       hlByColor.set(stroke.color, group);
     }
     for (const [colorHex, group] of hlByColor.entries()) {
-      await drawKnockoutHighlighterGroup(
+      drawKnockoutHighlighterGroup(
         outPdf,
         pdfPage,
         colorHex,
@@ -404,34 +488,18 @@ export async function buildVectorPdfBytes(input: VectorPdfBuildInput): Promise<U
       if (stroke.tool !== 'pen' || stroke.points.length === 0) continue;
       const resolved = resolveStrokeColor(stroke.color, paperTheme, 'pen');
       const c = hexToRgb(resolved);
-      const fillColor = rgb(c.r, c.g, c.b);
+      // Ink space is y-down, PDF space is y-up.
+      const ops = [`1 0 0 -1 0 ${pageHeight} cm`, `${c.r} ${c.g} ${c.b} rg`];
 
       if (stroke.points.length === 1) {
         const r = Math.max(0.75, stroke.width * 0.45);
-        pdfPage.drawCircle({
-          x: stroke.points[0].x,
-          y: pageHeight - stroke.points[0].y,
-          size: r,
-          color: fillColor,
-        });
+        appendFilledCircle(ops, stroke.points[0].x, stroke.points[0].y, r);
+        pushIsolatedOps(pdfPage, ops);
         continue;
       }
 
       const { left, right } = buildStrokeOutline(stroke.points, stroke.width, false);
       if (left.length === 0) continue;
-
-      const d: string[] = [`M ${left[0].x.toFixed(2)} ${left[0].y.toFixed(2)}`];
-      appendSmoothCubicSvg(d, left);
-      const rightRev = right.slice().reverse();
-      d.push(`L ${rightRev[0].x.toFixed(2)} ${rightRev[0].y.toFixed(2)}`);
-      appendSmoothCubicSvg(d, rightRev);
-      d.push('Z');
-
-      pdfPage.drawSvgPath(d.join(' '), {
-        x: 0,
-        y: pageHeight,
-        color: fillColor,
-      });
 
       const startR = Math.max(
         0.5,
@@ -442,20 +510,19 @@ export async function buildVectorPdfBytes(input: VectorPdfBuildInput): Promise<U
         0.5,
         Math.hypot(left[endIdx].x - right[endIdx].x, left[endIdx].y - right[endIdx].y) * 0.5
       );
+
+      ops.push(`${n2(left[0].x)} ${n2(left[0].y)} m`);
+      appendSmoothCubic(ops, left);
+      right.reverse();
+      ops.push(`${n2(right[0].x)} ${n2(right[0].y)} l`);
+      appendSmoothCubic(ops, right);
+      ops.push('h', 'f');
+
       const firstPt = stroke.points[0];
       const lastPt = stroke.points[stroke.points.length - 1];
-      pdfPage.drawCircle({
-        x: firstPt.x,
-        y: pageHeight - firstPt.y,
-        size: startR,
-        color: fillColor,
-      });
-      pdfPage.drawCircle({
-        x: lastPt.x,
-        y: pageHeight - lastPt.y,
-        size: endR,
-        color: fillColor,
-      });
+      appendFilledCircle(ops, firstPt.x, firstPt.y, startR);
+      appendFilledCircle(ops, lastPt.x, lastPt.y, endR);
+      pushIsolatedOps(pdfPage, ops);
     }
 
     // 4. Typed text boxes (Unicode font + automatic 3x PNG fallback for CJK/emoji)
@@ -489,8 +556,9 @@ export async function buildVectorPdfBytes(input: VectorPdfBuildInput): Promise<U
         let chosenFont: PDFFont | null = null;
         if (canFontEncode(stdFont, fullLine)) {
           chosenFont = stdFont;
-        } else if (unicodeFont && canFontEncode(unicodeFont, fullLine)) {
-          chosenFont = unicodeFont;
+        } else {
+          const unicode = await getUnicodeFont();
+          if (unicode && canFontEncode(unicode, fullLine)) chosenFont = unicode;
         }
 
         if (chosenFont) {
@@ -538,7 +606,8 @@ export async function buildVectorPdfBytes(input: VectorPdfBuildInput): Promise<U
   }
 
   onProgress?.(96, 'Finalizing PDF stream…');
-  const out = await outPdf.save();
+  // The default yields to a timer every 50 objects, which only adds idle time here.
+  const out = await outPdf.save({ objectsPerTick: Infinity });
   onProgress?.(100, 'Done');
   return out;
 }
