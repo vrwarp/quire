@@ -355,4 +355,23 @@ describe('storage worker deletes and folders', () => {
     expect(await rpc('loadNote', { noteId: 'del' })).toBeNull();
     expect(await rpc('searchNoteIds', { query: 'physics' })).toEqual(['keep']);
   });
+
+  it('re-indexes folder notes on rename only, in one transaction', async () => {
+    const folder = { id: 'f1', name: 'Chemistry', parentId: null, color: '#fff', createdAt: 1 };
+    await rpc('saveFolder', { folder });
+    for (const id of ['x', 'y', 'z']) {
+      await rpc('saveNote', { note: makeNote(id, 1, { folderId: 'f1' }) });
+    }
+    expect(await rpc('searchNoteIds', { query: 'chemistry' })).toHaveLength(3);
+    sqlLog.length = 0;
+    await rpc('saveFolder', { folder: { ...folder, color: '#000' } });
+    expect(ftsWrites()).toBe(0);
+    expect(await rpc('loadAllFolders')).toMatchObject([{ id: 'f1', color: '#000' }]);
+
+    sqlLog.length = 0;
+    await rpc('saveFolder', { folder: { ...folder, name: 'Biology' } });
+    expect(sqlLog.filter((q) => q === 'BEGIN')).toHaveLength(1);
+    expect((await rpc<string[]>('searchNoteIds', { query: 'biology' })).sort()).toEqual(['x', 'y', 'z']);
+    expect(await rpc('searchNoteIds', { query: 'chemistry' })).toEqual([]);
+  });
 });
