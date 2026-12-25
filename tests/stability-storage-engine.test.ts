@@ -322,3 +322,47 @@ describe('IndexedDB fallback', () => {
     expect((await quireStorage.loadNoteSummaries()).map((n) => n.id)).toEqual(['kept']);
   }, 1500);
 });
+
+/** In-memory catalog behind the worker double, surviving "relaunches" of the storage module. */
+function useCatalog(failSave: (id: string) => boolean = () => false) {
+  const meta = new Map<string, unknown>();
+  const notes = new Map<string, NoteDocument>();
+  const blobs = new Map<string, Uint8Array>();
+  FakeWorker.handler = (method, params) => {
+    if (method === 'getMeta') return meta.get(String(params.key)) ?? null;
+    if (method === 'setMeta') return void meta.set(String(params.key), params.value);
+    if (method === 'loadNote') return notes.get(String(params.noteId)) ?? null;
+    if (method === 'saveBlob') return void blobs.set(String(params.key), params.data as Uint8Array);
+    if (method === 'saveNote') {
+      const note = params.note as NoteDocument;
+      if (failSave(note.id)) throw new Error('bad note');
+      return void notes.set(note.id, note);
+    }
+    return null;
+  };
+  return { meta, notes, blobs };
+}
+
+describe('legacy v1 migration', () => {
+  it('isolates a failing note and never reverts edits when it retries', async () => {
+    const idb = new FakeIdb();
+    vi.stubGlobal('indexedDB', idb);
+    for (const id of ['a', 'bad', 'c']) idb.stores.notes.set(id, makeNote(id));
+    idb.stores.blobs.set('pdf_1', new Uint8Array([7]));
+    let broken = true;
+    const { meta, notes, blobs } = useCatalog((id) => broken && id === 'bad');
+
+    await (await freshStorage()).quireStorage.init();
+    expect([...notes.keys()]).toEqual(['a', 'c']);
+    expect(blobs.has('pdf_1')).toBe(true);
+    expect(meta.get('migrated_v1')).toBeUndefined();
+
+    notes.set('a', { ...makeNote('a', 'edited since'), updatedAt: 2 });
+    notes.delete('c');
+    broken = false;
+    await (await freshStorage()).quireStorage.init();
+    expect(notes.get('a')?.title).toBe('edited since');
+    expect([...notes.keys()].sort()).toEqual(['a', 'bad']);
+    expect(meta.get('migrated_v1')).toBe(true);
+  });
+});

@@ -465,50 +465,45 @@ class QuireStorage {
       const alreadyDone = await this.callWorker<boolean>('getMeta', { key: 'migrated_v1' });
       if (alreadyDone) return;
 
-      const db = await this.openLegacyDB();
-      const readAll = <T>(storeName: string): Promise<T[]> =>
-        new Promise((resolve, reject) => {
-          const tx = db.transaction(storeName, 'readonly');
-          const req = tx.objectStore(storeName).getAll();
-          req.onsuccess = () => resolve((req.result as T[]) ?? []);
-          req.onerror = () => reject(req.error);
-        });
+      // Finished items are recorded one by one: a retry after a partial failure must never
+      // re-import (and so revert) something the user has edited or deleted since.
+      const doneKey = 'migrated_v1_items';
+      const done = new Set(
+        (await this.callWorker<string[] | null>('getMeta', { key: doneKey })) ?? []
+      );
+      let failed = 0;
+      const migrateItem = async (item: string, run: () => Promise<unknown>): Promise<void> => {
+        if (done.has(item)) return;
+        try {
+          await run();
+          done.add(item);
+          await this.callWorker('setMeta', { key: doneKey, value: [...done] });
+        } catch (err) {
+          failed++;
+          logDiagnostic('error', 'storage.migration', `Could not migrate ${item}; will retry`, err);
+        }
+      };
 
-      const readAllWithKeys = <T>(storeName: string): Promise<Array<{ key: string; value: T }>> =>
-        new Promise((resolve, reject) => {
-          const tx = db.transaction(storeName, 'readonly');
-          const store = tx.objectStore(storeName);
-          const keysReq = store.getAllKeys();
-          const valsReq = store.getAll();
-          tx.oncomplete = () => {
-            const keys = (keysReq.result ?? []) as string[];
-            const vals = (valsReq.result ?? []) as T[];
-            const pairs: Array<{ key: string; value: T }> = [];
-            for (let i = 0; i < keys.length; i++) {
-              pairs.push({ key: String(keys[i]), value: vals[i] });
-            }
-            resolve(pairs);
-          };
-          tx.onerror = () => reject(tx.error);
-        });
-
-      const [legacyNotes, legacyFolders, legacyBlobs, legacySettings] = await Promise.all([
-        readAll<NoteDocument>(STORE_NOTES),
-        readAll<Folder>(STORE_FOLDERS),
-        readAllWithKeys<Uint8Array>(STORE_BLOBS),
-        new Promise<Record<string, unknown> | undefined>((resolve, reject) => {
-          const tx = db.transaction(STORE_META, 'readonly');
-          const req = tx.objectStore(STORE_META).get('settings');
-          req.onsuccess = () => resolve(req.result as Record<string, unknown> | undefined);
-          req.onerror = () => reject(req.error);
-        }),
-      ]);
+      const legacyNotes =
+        (await this.readLegacy<NoteDocument[]>(STORE_NOTES, (store) => store.getAll())) ?? [];
+      const legacyFolders =
+        (await this.readLegacy<Folder[]>(STORE_FOLDERS, (store) => store.getAll())) ?? [];
+      const legacyBlobKeys =
+        (await this.readLegacy<IDBValidKey[]>(STORE_BLOBS, (store) => store.getAllKeys())) ?? [];
+      const legacySettings = await this.readLegacy<Record<string, unknown>>(STORE_META, (store) =>
+        store.get('settings')
+      );
 
       // Also check legacy OPFS `/quire/blobs` directory
+      let oldBlobs: FileSystemDirectoryHandle | null = null;
       try {
         const root = await navigator.storage.getDirectory();
         const oldQuire = await root.getDirectoryHandle('quire');
-        const oldBlobs = await oldQuire.getDirectoryHandle('blobs');
+        oldBlobs = await oldQuire.getDirectoryHandle('blobs');
+      } catch {
+        // No legacy OPFS blobs directory
+      }
+      if (oldBlobs) {
         const iter = (
           oldBlobs as FileSystemDirectoryHandle & {
             entries: () => AsyncIterable<[string, FileSystemHandle]>;
@@ -516,41 +511,64 @@ class QuireStorage {
         ).entries();
         for await (const [name, handle] of iter) {
           if (handle.kind === 'file') {
-            const file = await (handle as FileSystemFileHandle).getFile();
-            const bytes = new Uint8Array(await file.arrayBuffer());
-            await this.callWorker('saveBlob', { key: name, data: bytes }, [bytes.buffer]);
+            await migrateItem(`opfs-blob:${name}`, async () => {
+              const file = await (handle as FileSystemFileHandle).getFile();
+              const bytes = new Uint8Array(await file.arrayBuffer());
+              await this.callWorker('saveBlob', { key: name, data: bytes }, [bytes.buffer]);
+            });
           }
         }
-      } catch {
-        // No legacy OPFS blobs directory
       }
 
       if (legacyNotes.length > 0 || legacyFolders.length > 0 || legacySettings) {
-        for (const pair of legacyBlobs) {
-          if (pair.value instanceof Uint8Array) {
-            const copy = new Uint8Array(pair.value);
-            await this.callWorker('saveBlob', { key: pair.key, data: copy }, [copy.buffer]);
-          }
+        for (const blobKey of legacyBlobKeys) {
+          // One at a time: a library of PDFs and recordings does not fit in memory at once
+          await migrateItem(`blob:${String(blobKey)}`, async () => {
+            const value = await this.readLegacy<unknown>(STORE_BLOBS, (store) => store.get(blobKey));
+            if (!(value instanceof Uint8Array)) return;
+            const copy = new Uint8Array(value);
+            await this.callWorker('saveBlob', { key: String(blobKey), data: copy }, [copy.buffer]);
+          });
         }
+        const currentFolders = (await this.callWorker<Folder[] | null>('loadAllFolders')) ?? [];
         for (const folder of legacyFolders) {
-          await this.callWorker('saveFolder', { folder });
+          await migrateItem(`folder:${folder.id}`, async () => {
+            if (currentFolders.some((f) => f.id === folder.id)) return;
+            await this.callWorker('saveFolder', { folder });
+          });
         }
         for (const note of legacyNotes) {
-          await this.callWorker('saveNote', { note });
+          await migrateItem(`note:${note.id}`, async () => {
+            const current = await this.callWorker<NoteDocument | null>('loadNote', {
+              noteId: note.id,
+            });
+            const editedSince =
+              current &&
+              (current.updatedAt !== note.updatedAt ||
+                current.hlc?.ts !== note.hlc?.ts ||
+                current.hlc?.counter !== note.hlc?.counter);
+            if (editedSince) return;
+            await this.callWorker('saveNote', { note });
+          });
         }
         if (legacySettings) {
-          await this.callWorker('saveSettings', {
-            settings: normalizeLoadedSettings(legacySettings),
+          await migrateItem('settings', async () => {
+            if (await this.callWorker('loadSettings')) return;
+            await this.callWorker('saveSettings', {
+              settings: normalizeLoadedSettings(legacySettings),
+            });
           });
         }
         this.migratedFromV1 = true;
         logDiagnostic(
-          'info',
+          failed > 0 ? 'warn' : 'info',
           'storage.migration',
-          `Migrated ${legacyNotes.length} notes and ${legacyFolders.length} folders from quire-local-v1 to SQLite OPFS`
+          `Migrated ${legacyNotes.length} notes and ${legacyFolders.length} folders from quire-local-v1 to SQLite OPFS (${failed} items failed)`
         );
       }
 
+      // Leave the flag unset after a failure so the remaining items are retried next launch
+      if (failed > 0) return;
       await this.callWorker('setMeta', { key: 'migrated_v1', value: true });
     } catch (err) {
       logDiagnostic('warn', 'storage.migration', 'Legacy v1 migration skipped/failed', err);
