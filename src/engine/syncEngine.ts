@@ -23,6 +23,21 @@ export interface SyncMergeResult {
   conflictCopy: NoteDocument | null;
 }
 
+function collectContentIds(note: NoteDocument): Set<string> {
+  const ids = new Set<string>();
+  for (const { pageId } of note.pages) {
+    for (const s of note.strokesByPage[pageId] ?? []) ids.add(s.id);
+    for (const b of note.textBoxesByPage[pageId] ?? []) ids.add(b.id);
+    for (const i of note.imagesByPage[pageId] ?? []) ids.add(i.id);
+  }
+  return ids;
+}
+
+function hasContentMissingFrom(note: NoteDocument, other: NoteDocument): boolean {
+  const otherIds = collectContentIds(other);
+  return [...collectContentIds(note)].some((id) => !otherIds.has(id));
+}
+
 export function mergeNoteVersions(local: NoteDocument, remote: NoteDocument): SyncMergeResult {
   // Identical HLC -> no-op
   if (
@@ -33,32 +48,17 @@ export function mergeNoteVersions(local: NoteDocument, remote: NoteDocument): Sy
     return { merged: local, conflictCopy: null };
   }
 
-  // Same device or strict linear progression with identical page stroke counts -> fast-forward newer
-  const localPageIds = new Set(local.pages.map((p) => p.pageId));
-  const remotePageIds = new Set(remote.pages.map((p) => p.pageId));
-  const sharedPages = [...localPageIds].filter((id) => remotePageIds.has(id));
+  // Take the newer version, unless that would silently drop ink, text or images: either content
+  // stored on this device, or content that only the other device's older version has.
+  const remoteIsNewer =
+    remote.hlc.ts > local.hlc.ts ||
+    (remote.hlc.ts === local.hlc.ts && remote.hlc.counter > local.hlc.counter);
+  const losesContent = remoteIsNewer
+    ? hasContentMissingFrom(local, remote)
+    : local.hlc.deviceId !== remote.hlc.deviceId && hasContentMissingFrom(remote, local);
 
-  let hasConcurrentPageConflict = false;
-  for (const pid of sharedPages) {
-    const localStrokes = local.strokesByPage[pid] ?? [];
-    const remoteStrokes = remote.strokesByPage[pid] ?? [];
-    const localIds = new Set(localStrokes.map((s) => s.id));
-    const remoteIds = new Set(remoteStrokes.map((s) => s.id));
-    const localOnly = localStrokes.some((s) => !remoteIds.has(s.id));
-    const remoteOnly = remoteStrokes.some((s) => !localIds.has(s.id));
-    if (localOnly && remoteOnly && local.hlc.deviceId !== remote.hlc.deviceId) {
-      hasConcurrentPageConflict = true;
-      break;
-    }
-  }
-
-  if (!hasConcurrentPageConflict) {
-    const winner =
-      remote.hlc.ts > local.hlc.ts ||
-      (remote.hlc.ts === local.hlc.ts && remote.hlc.counter > local.hlc.counter)
-        ? remote
-        : local;
-    return { merged: winner, conflictCopy: null };
+  if (!losesContent) {
+    return { merged: remoteIsNewer ? remote : local, conflictCopy: null };
   }
 
   // Non-destructive conflict copy creation (CUJ 6)

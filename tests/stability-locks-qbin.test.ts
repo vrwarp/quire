@@ -234,4 +234,37 @@ describe('mergeNoteVersions never drops ink', () => {
     const moved = copy.strokesByPage[copy.pages[0].pageId];
     expect(moved.map((s) => [s.id, s.pageId])).toEqual([['b', copy.pages[0].pageId]]);
   });
+
+  it('detects divergence across different pages and in text boxes', () => {
+    const local = version({}, { [p1]: ['shared', 'a'] });
+    const remote = version({ ts: 2000, deviceId: 'dev_mac' }, { [p1]: ['shared'], pg_second: ['b'] });
+    const pages = mergeNoteVersions(local, remote);
+    expect(pages.merged).toBe(local);
+    expect(pages.conflictCopy?.strokesByPage.pg_second[0].id).toBe('b');
+
+    const typed = version({}, { [p1]: ['shared'] });
+    typed.textBoxesByPage[p1] = [{ id: 'txt_local', pageId: p1 } as never];
+    expect(mergeNoteVersions(typed, remote).conflictCopy).not.toBeNull();
+  });
+
+  it('keeps local-only ink when the newer version only changed something else', () => {
+    const local = version({ ts: 1000 }, { [p1]: ['shared', 'a'] });
+    const renamed = version({ ts: 2000, deviceId: 'dev_mac' }, { [p1]: ['shared'] });
+    const incoming = mergeNoteVersions(local, renamed);
+    expect(incoming.merged).toBe(local);
+    expect(incoming.conflictCopy).not.toBeNull();
+    // The mirror image: this device only renamed, the other one drew.
+    const drawn = mergeNoteVersions(renamed, local);
+    expect(drawn.conflictCopy?.strokesByPage[p1].map((s) => s.id)).toEqual(['shared', 'a']);
+  });
+
+  it('still fast-forwards when nothing would be lost', () => {
+    const older = version({}, { [p1]: ['a'] });
+    const newer = version({ ts: 2000, deviceId: 'dev_mac' }, { [p1]: ['a', 'b'] });
+    expect(mergeNoteVersions(older, newer)).toEqual({ merged: newer, conflictCopy: null });
+    expect(mergeNoteVersions(newer, older)).toEqual({ merged: newer, conflictCopy: null });
+    // Same device, strokes erased since the backup: not a conflict.
+    const erased = version({ ts: 3000 }, { [p1]: [] });
+    expect(mergeNoteVersions(erased, older)).toEqual({ merged: erased, conflictCopy: null });
+  });
 });
