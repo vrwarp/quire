@@ -1379,20 +1379,14 @@ select:focus-visible {
 /* Paper Templates (Canonical Vector SVG — zero tile-wrap seam & zero subpixel beat aliasing) */
 .paper-theme-light {
   background-color: #ffffff;
-  --paper-rule: rgba(148, 163, 184, 0.34);
-  --paper-margin: rgba(239, 68, 68, 0.28);
 }
 
 .paper-theme-cream {
   background-color: #faf6ee;
-  --paper-rule: rgba(168, 152, 128, 0.32);
-  --paper-margin: rgba(200, 90, 50, 0.26);
 }
 
 .paper-theme-dark {
   background-color: #181b21;
-  --paper-rule: rgba(240, 236, 228, 0.12);
-  --paper-margin: rgba(224, 120, 80, 0.24);
 }
 
 .pdf-night-canvas {
