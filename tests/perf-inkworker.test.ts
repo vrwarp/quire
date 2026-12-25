@@ -1,4 +1,6 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { ProMotionGovernor } from '../src/engine/promotion';
+import type { VectorStroke } from '../src/types';
 import type { InkWorkerMessage } from '../src/workers/ink.worker';
 
 type Op = [string, ...unknown[]];
@@ -76,5 +78,70 @@ describe('ink worker telemetry', () => {
     const count = posted.filter((m) => m.type === 'telemetry').length;
     expect(count).toBeGreaterThanOrEqual(frames / 12 - 1);
     expect(count).toBeLessThanOrEqual(frames / 12 + 1);
+  });
+});
+
+describe('ink worker replay frames', () => {
+  it('leaves a blank surface untouched while no stroke is being replayed', () => {
+    const idle: InkWorkerMessage = {
+      type: 'replay-frame',
+      ...cam,
+      paperTheme: 'cream',
+      activeStrokes: [],
+    };
+    send(idle);
+    expect(surface.ops).toEqual([]);
+
+    const stroke = {
+      id: 's',
+      pageId: 'p',
+      tool: 'pen' as const,
+      color: '#18181b',
+      width: 2.8,
+      points: [pt(10, 10), pt(20, 12, 8), pt(30, 20, 16)],
+      bbox: { minX: 0, minY: 0, maxX: 40, maxY: 30 },
+    } as unknown as VectorStroke;
+    send({ ...idle, activeStrokes: [{ stroke, elapsedDtMs: 20 }] } as InkWorkerMessage);
+    expect(surface.ops.some(([op]) => op === 'fill')).toBe(true);
+
+    surface.ops.length = 0;
+    send(idle);
+    expect(surface.ops.map(([op]) => op)).toEqual(['clearRect']);
+    surface.ops.length = 0;
+    send(idle);
+    expect(surface.ops).toEqual([]);
+  });
+});
+
+describe('ProMotion governor hold', () => {
+  it('keeps one pending timer across a burst of wakes and still parks holdMs after the last', () => {
+    vi.useFakeTimers();
+    try {
+      const host = document.createElement('div');
+      const gov = new ProMotionGovernor(host, { holdMs: 500 });
+      gov.wake();
+      const timers = vi.spyOn(window, 'setTimeout');
+      for (let i = 0; i < 100; i++) {
+        vi.advanceTimersByTime(8);
+        gov.wake();
+      }
+      expect(timers.mock.calls.length).toBeLessThanOrEqual(2);
+      vi.advanceTimersByTime(490);
+      expect(gov.isActive).toBe(true);
+      vi.advanceTimersByTime(20);
+      expect(gov.isActive).toBe(false);
+
+      gov.setPinned(true);
+      vi.advanceTimersByTime(5000);
+      expect(gov.isActive).toBe(true);
+      gov.setPinned(false);
+      vi.advanceTimersByTime(490);
+      expect(gov.isActive).toBe(true);
+      vi.advanceTimersByTime(20);
+      expect(gov.isActive).toBe(false);
+      gov.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

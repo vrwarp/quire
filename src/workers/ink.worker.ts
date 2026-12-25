@@ -419,6 +419,12 @@ self.onmessage = (event: MessageEvent<InkWorkerMessage>) => {
   }
 
   if (msg.type === 'replay-frame') {
+    // Most of a recording has no stroke in progress: leave a blank surface alone so playback
+    // does not re-present (and re-composite) an empty layer ~120 times a second.
+    if (msg.activeStrokes.length === 0) {
+      clearPreviousDirty();
+      return;
+    }
     const t0 = performance.now();
     clearPreviousDirty();
     fullSurfaceDirty = true;
