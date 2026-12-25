@@ -3,6 +3,7 @@ import { drawPaperTemplateCanvas } from './paperTemplate';
 import { renderDryHighlighterLayer, renderDryPenLayer, resolveStrokeColor } from './canvasRenderer';
 import { pdfEngine } from './pdfEngine';
 import { quireStorage } from './storage';
+import { logDiagnostic } from './diagnostics';
 
 /**
  * Background Page Thumbnail Generator & OPFS Cache (320px wide).
@@ -10,6 +11,8 @@ import { quireStorage } from './storage';
  */
 
 const memoryThumbUrls = new Map<string, string>();
+/** One superseded URL per page, kept alive because mounted views may still reference it. */
+const retiredThumbUrls = new Map<string, string>();
 const inFlightThumbs = new Map<string, Promise<string | null>>();
 
 export function getCachedThumbUrl(pageId: string): string | null {
@@ -111,12 +114,22 @@ export async function generateAndCacheThumbnail(
   });
   if (!blob) return null;
 
-  const bytes = new Uint8Array(await blob.arrayBuffer());
-  await quireStorage.saveThumbnail(page.pageId, bytes);
-
+  // Publish the preview before storing it: it is valid even when the disk cache cannot be written
   const prevUrl = memoryThumbUrls.get(page.pageId);
-  if (prevUrl) URL.revokeObjectURL(prevUrl);
+  if (prevUrl) {
+    // The library or page manager may still be showing prevUrl, so only free the one before it
+    const retired = retiredThumbUrls.get(page.pageId);
+    if (retired) URL.revokeObjectURL(retired);
+    retiredThumbUrls.set(page.pageId, prevUrl);
+  }
   const nextUrl = URL.createObjectURL(blob);
   memoryThumbUrls.set(page.pageId, nextUrl);
+
+  try {
+    await quireStorage.saveThumbnail(page.pageId, new Uint8Array(await blob.arrayBuffer()));
+  } catch (err) {
+    // Regenerable cache: the page itself is saved separately, so report but do not reject
+    logDiagnostic('warn', 'thumbnails', 'Could not store page thumbnail', err);
+  }
   return nextUrl;
 }

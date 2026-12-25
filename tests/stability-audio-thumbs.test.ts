@@ -1,6 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { AudioSyncRecorder } from '../src/engine/audio';
 import { quireStorage } from '../src/engine/storage';
+import {
+  generateAndCacheThumbnail,
+  getCachedThumbUrl,
+  loadThumbUrl,
+} from '../src/engine/thumbnails';
+import type { PageDescriptor } from '../src/types';
 
 class FakeTrack {
   readyState: 'live' | 'ended' = 'live';
@@ -289,5 +295,56 @@ describe('AudioSyncRecorder pause events', () => {
     expect(rec.recordingState).toBe('paused');
     expect(onInterruption).toHaveBeenCalledTimes(1);
     await rec.stop();
+  });
+});
+
+describe('thumbnails', () => {
+  let live: Set<string>;
+  let created: { width: number; height: number }[];
+
+  const page = (pageId: string, widthPt = 600, heightPt = 800): PageDescriptor => ({
+    pageId,
+    orderKey: 'a0',
+    widthPt,
+    heightPt,
+    source: { kind: 'template', template: 'blank', theme: 'light' },
+  });
+
+  beforeEach(() => {
+    live = new Set();
+    created = [];
+    let n = 0;
+    URL.createObjectURL = () => {
+      const url = `blob:${++n}`;
+      live.add(url);
+      return url;
+    };
+    URL.revokeObjectURL = (url) => void live.delete(url);
+    const ctx = new Proxy({}, { get: () => () => {}, set: () => true });
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(ctx as never);
+    vi.spyOn(HTMLCanvasElement.prototype, 'toBlob').mockImplementation(function (
+      this: HTMLCanvasElement,
+      cb
+    ) {
+      created.push({ width: this.width, height: this.height });
+      cb({ arrayBuffer: async () => new ArrayBuffer(4) } as Blob);
+    });
+    vi.spyOn(quireStorage, 'saveThumbnail').mockImplementation(async () => {});
+  });
+
+  it('does not reject and still shows the new preview when storing it fails', async () => {
+    vi.mocked(quireStorage.saveThumbnail).mockRejectedValue(new Error('QuotaExceeded'));
+    const url = await generateAndCacheThumbnail(page('t1'), [], []);
+    expect(url).not.toBeNull();
+    expect(getCachedThumbUrl('t1')).toBe(url);
+  });
+
+  it('keeps the URL a mounted view may still show, without accumulating old ones', async () => {
+    const first = (await generateAndCacheThumbnail(page('t2'), [], []))!;
+    await generateAndCacheThumbnail(page('t2'), [], []);
+    expect(live.has(first)).toBe(true);
+    await generateAndCacheThumbnail(page('t2'), [], []);
+    expect(live.has(first)).toBe(false);
+    expect(live.size).toBe(2);
   });
 });
