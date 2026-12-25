@@ -28,12 +28,31 @@ cleanupOutdatedCaches();
 precacheAndRoute(precacheEntries);
 clientsClaim();
 
-async function cacheTier2(href: string): Promise<void> {
-  const cache = await caches.open(TIER2_CACHE);
-  if (await cache.match(href)) return;
-  const resp = await fetch(href);
-  if (!resp.ok) throw new Error(`Tier-2 fetch failed (${resp.status}): ${href}`);
-  await cache.put(href, resp);
+// Tier-2 downloads in progress. The warm-up and the PDF workers can ask for the same 4.6 MB file at
+// once; late callers wait for the first download and then read it from the cache.
+const tier2InFlight = new Map<string, Promise<unknown>>();
+
+function trackTier2(href: string, download: Promise<unknown>): void {
+  const settled = download
+    .catch(() => undefined)
+    .then(() => {
+      if (tier2InFlight.get(href) === settled) tier2InFlight.delete(href);
+    });
+  tier2InFlight.set(href, settled);
+}
+
+function cacheTier2(href: string): Promise<void> {
+  const inFlight = tier2InFlight.get(href);
+  const download = (async () => {
+    await inFlight;
+    const cache = await caches.open(TIER2_CACHE);
+    if (await cache.match(href)) return;
+    const resp = await fetch(href);
+    if (!resp.ok) throw new Error(`Tier-2 fetch failed (${resp.status}): ${href}`);
+    await cache.put(href, resp);
+  })();
+  trackTier2(href, download);
+  return download;
 }
 
 // An update may be applied right before going offline, so it only installs once its export chunks
@@ -51,7 +70,13 @@ registerRoute(
     (url.pathname.endsWith('.wasm') ||
       url.pathname.includes('/fonts/') ||
       exportChunkUrls.includes(url.href)),
-  tier2Strategy
+  async (options) => {
+    const href = options.url.href;
+    await tier2InFlight.get(href);
+    const [response, done] = tier2Strategy.handleAll(options);
+    trackTier2(href, done);
+    return response;
+  }
 );
 
 // Same-origin assets fallback (stale-while-revalidate)

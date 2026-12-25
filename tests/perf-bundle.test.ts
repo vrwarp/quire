@@ -54,6 +54,7 @@ describe('Tier-2 warm-up scheduling', () => {
 });
 
 type SwListener = (event: Record<string, unknown>) => void;
+type RouteHandler = (options: { url: URL; request: object }) => Promise<Response>;
 
 describe('Service worker caching tiers', () => {
   const origin = 'https://app.test';
@@ -79,7 +80,24 @@ describe('Service worker caching tiers', () => {
       cleanupOutdatedCaches: vi.fn(),
       precacheAndRoute: (entries: Array<{ url: string }>) => precached.push(...entries),
     }));
-    vi.doMock('workbox-routing', () => ({ registerRoute: vi.fn() }));
+    const routes: Array<{ match: (o: { url: URL; request: object }) => boolean; handler: RouteHandler }> = [];
+    vi.doMock('workbox-routing', () => ({
+      registerRoute: (match: (o: { url: URL; request: object }) => boolean, handler: RouteHandler) =>
+        routes.push({ match, handler }),
+    }));
+    vi.doMock('workbox-strategies', () => ({
+      StaleWhileRevalidate: class {},
+      CacheFirst: class {
+        handleAll({ url }: { url: URL }) {
+          const response = (async () => {
+            const resp = store.get(url.href) ?? (await fetchMock());
+            store.set(url.href, resp);
+            return resp;
+          })();
+          return [response, response];
+        }
+      },
+    }));
     vi.stubGlobal('fetch', fetchMock);
     vi.stubGlobal('caches', {
       open: async () => ({
@@ -102,7 +120,11 @@ describe('Service worker caching tiers', () => {
       }
       await Promise.all(pending);
     };
-    return { precached, store, fetchMock, emit };
+    const request = (href: string) => {
+      const options = { url: new URL(href), request: { method: 'GET' } };
+      return routes.find((r) => r.match(options))!.handler(options);
+    };
+    return { precached, store, fetchMock, emit, request };
   }
 
   afterEach(() => {
@@ -110,6 +132,7 @@ describe('Service worker caching tiers', () => {
     vi.doUnmock('workbox-core');
     vi.doUnmock('workbox-precaching');
     vi.doUnmock('workbox-routing');
+    vi.doUnmock('workbox-strategies');
     vi.resetModules();
   });
 
@@ -132,5 +155,17 @@ describe('Service worker caching tiers', () => {
     const sw = await loadServiceWorker({});
     await sw.emit('install');
     expect([...sw.store.keys()].sort()).toEqual([...exportUrls].sort());
+  });
+
+  it('downloads a Tier-2 file once when the warm-up and the PDF workers want it together', async () => {
+    const sw = await loadServiceWorker(null);
+    const pdfium = `${origin}/quire/assets/pdfium-1.wasm`;
+    await sw.emit('message', { data: { type: 'WARM_TIER2', urls: [] } });
+    sw.fetchMock.mockClear();
+
+    const warm = sw.emit('message', { data: { type: 'WARM_TIER2', urls: [pdfium] } });
+    await vi.waitFor(() => expect(sw.fetchMock).toHaveBeenCalled());
+    await Promise.all([warm, sw.request(pdfium), sw.request(pdfium)]);
+    expect(sw.fetchMock).toHaveBeenCalledTimes(1);
   });
 });
