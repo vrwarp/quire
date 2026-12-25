@@ -161,6 +161,9 @@ function resizeBackingStore(w: number, h: number, nextDpr: number) {
   canvas.height = pxH;
   lastDirtyRect = null;
   fullSurfaceDirty = false;
+  // Resizing wiped the surface. The main thread only posts again on the next pointer event, and
+  // strokes lifted by the lasso are not drawn anywhere else, so bring the content back now.
+  if (wetVisible || overlay || replay) paintScene();
 }
 
 function clearPreviousDirty() {

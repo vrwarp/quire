@@ -182,4 +182,17 @@ describe('ink worker stability', () => {
     expect(canvas.visible()).toContain(LIFTED);
     expect(canvas.visible()).not.toContain(INK);
   });
+
+  it('repaints the wet stroke and the lifted selection after a resize wiped the surface', () => {
+    send(wetStart(1));
+    send({ type: 'resize', width: 200, height: 160, dpr: 2 });
+    expect(canvas.visible()).toContain(INK);
+    send({ type: 'clear', seq: 1 });
+    send(lassoOverlay());
+    send({ type: 'resize', width: 200, height: 100, dpr: 2 });
+    expect(canvas.visible()).toContain(LIFTED);
+    send({ type: 'clear' });
+    send({ type: 'resize', width: 200, height: 160, dpr: 2 });
+    expect(canvas.visible()).toEqual([]);
+  });
 });
