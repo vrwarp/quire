@@ -232,4 +232,23 @@ describe('LibrarySidebar folders', () => {
     root.querySelector('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
     expect(onCreate).toHaveBeenCalledWith('New', null, expect.any(String));
   });
+
+  it('lists orphaned, cyclic and over-nested folders exactly once', () => {
+    const root = document.body.appendChild(document.createElement('div'));
+    const chain = ['1', '2', '3', '4', '5', '6'].map((id, i) => folder(id, i ? String(i) : null));
+    mount(root, [
+      ...chain,
+      folder('orphan', 'gone'),
+      folder('kid', 'orphan'),
+      folder('x', 'y'),
+      folder('y', 'x'),
+      folder('self', 'self'),
+    ]);
+    const names = [...root.querySelectorAll('[role="button"]')].map(
+      (el) => el.querySelector('span:not(.folder-dot)')!.textContent
+    );
+    expect(names.sort()).toEqual(
+      ['1', '2', '3', '4', '5', '6', 'kid', 'orphan', 'self', 'x', 'y'].map((id) => `Folder ${id}`)
+    );
+  });
 });

@@ -47,6 +47,38 @@ interface LibrarySidebarProps {
 
 const FOLDER_COLORS = ['#c85a32', '#2563eb', '#15803d', '#b45309', '#475569'];
 
+/**
+ * Groups live folders by the parent they are listed under, so that each one appears exactly once.
+ * Folders whose parent is missing (interrupted delete, partial restore), that form a parent cycle,
+ * or that are nested deeper than 5 levels are listed at top level instead of vanishing.
+ */
+function buildFolderTree(folders: Folder[]): Map<string | null, Folder[]> {
+  const live = folders.filter((f) => !f.deletedAt);
+  const liveIds = new Set(live.map((f) => f.id));
+  const roots: Folder[] = [];
+  const tree = new Map<string | null, Folder[]>([[null, roots]]);
+  const placed = new Set<string>();
+  const placeAtTop = (root: Folder) => {
+    if (placed.has(root.id)) return;
+    placed.add(root.id);
+    roots.push(root);
+    let level = [root];
+    for (let depth = 1; depth < 5 && level.length > 0; depth++) {
+      const next: Folder[] = [];
+      for (const parent of level) {
+        const children = live.filter((f) => f.parentId === parent.id && !placed.has(f.id));
+        children.forEach((c) => placed.add(c.id));
+        tree.set(parent.id, children);
+        next.push(...children);
+      }
+      level = next;
+    }
+  };
+  live.filter((f) => !f.parentId || !liveIds.has(f.parentId)).forEach(placeAtTop);
+  live.forEach(placeAtTop);
+  return tree;
+}
+
 export function LibrarySidebar({
   collapsed,
   notes,
@@ -92,8 +124,10 @@ export function LibrarySidebar({
     setCreatingFolder(false);
   };
 
+  const folderTree = buildFolderTree(folders);
+
   const renderFolderTree = (parentId: string | null, depth: number) => {
-    const children = folders.filter((f) => !f.deletedAt && f.parentId === parentId);
+    const children = folderTree.get(parentId) ?? [];
     return children.map((folder) => {
       const count = activeNotes.filter((n) => n.folderId === folder.id).length;
       const isActive = filter.kind === 'folder' && filter.folderId === folder.id;
