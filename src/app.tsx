@@ -637,20 +637,41 @@ export function App() {
     async (file: File) => {
       const bytes = new Uint8Array(await file.arrayBuffer());
       if (file.name.toLowerCase().endsWith('.quire')) {
-        try {
-          const { importQuireArchive } = await import('./engine/exportEngine');
-          const summary = await importQuireArchive(bytes);
+        // Re-reads what the archive changed on disk, including the open note: its in-memory copy
+        // would otherwise overwrite the restored version on the next edit.
+        const reloadFromStorage = async () => {
+          flushPendingSaves();
           const [loadedSummaries, loadedFolders] = await Promise.all([
             quireStorage.loadNoteSummaries(),
             quireStorage.loadAllFolders(),
           ]);
           setNoteSummaries(loadedSummaries);
           setFolders(loadedFolders);
+          const openId = activeNoteRef.current?.id;
+          if (!openId) return;
+          const refreshed = await quireStorage.loadNote(openId);
+          if (refreshed && activeNoteRef.current?.id === openId && !pendingSavesRef.current.has(openId)) {
+            setActiveNote(refreshed);
+          }
+        };
+        try {
+          const { importQuireArchive } = await import('./engine/exportEngine');
+          // Merge against the latest edits, not against what was on disk before the save debounce
+          flushPendingSaves();
+          const summary = await importQuireArchive(bytes);
           const first = summary.importedNotes[0];
+          if (summary.kind === 'single-note' && first?.deletedAt) {
+            // The merge can keep a local copy that sits in Recently Deleted: bring it back
+            await quireStorage.saveNoteMetadata({
+              ...noteToSummary(first),
+              deletedAt: null,
+              updatedAt: Date.now(),
+              hlc: tickHLC(first.hlc),
+            });
+          }
+          await reloadFromStorage();
           if (summary.kind === 'single-note' && first) {
-            setActiveNoteId(first.id);
-            setActiveNote(first);
-            setSidebarCollapsed(true);
+            await openNoteById(first.id);
           }
           const conflictMsg =
             summary.conflictCopies.length > 0
@@ -667,6 +688,8 @@ export function App() {
         } catch (err) {
           logDiagnostic('error', 'import', 'Failed to import .quire archive', err);
           showToast(`Failed to import .quire: ${(err as Error).message}`);
+          // Notes restored before the failure are already on disk
+          await reloadFromStorage().catch(() => {});
         }
         return;
       }
@@ -683,7 +706,7 @@ export function App() {
         }
       }
     },
-    [finalizePdfImport, showToast, refreshStorageHealth]
+    [finalizePdfImport, flushPendingSaves, openNoteById, showToast, refreshStorageHealth]
   );
 
   // Attach OS `launchQueue` (`file_handlers`) & SW `POST ?share-target=1` handlers once hydrated

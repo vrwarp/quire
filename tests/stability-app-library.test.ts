@@ -117,4 +117,37 @@ describe('App library stability', () => {
     await settle();
     expect(pwa.apply).toHaveBeenCalledTimes(1);
   });
+
+  it('shows the restored version of the open note after a .quire import', async () => {
+    const note = makeNote('Before');
+    await mount();
+    (root.querySelector('.note-card') as HTMLElement).click();
+    await settle();
+    editor.props!.onUpdateNote({ ...editor.props!.note, title: 'Edited' }, [note.pages[0].pageId]);
+    archive.importQuireArchive.mockImplementationOnce(async () => {
+      expect(db.get(note.id)!.title).toBe('Edited'); // the merge must see the latest edits
+      const merged = { ...db.get(note.id)!, title: 'Restored' };
+      db.set(note.id, merged);
+      return { kind: 'full-library', importedNotes: [merged], conflictCopies: [], importedFolders: [] };
+    });
+    pick(fileOf('backup.quire'));
+    await settle(60);
+    expect(editor.props!.note.title).toBe('Restored');
+  });
+
+  it('brings a trashed note back when its .quire copy is restored', async () => {
+    const note = makeNote('Gone');
+    db.set(note.id, { ...note, deletedAt: Date.now() });
+    await mount();
+    archive.importQuireArchive.mockImplementationOnce(async () => ({
+      kind: 'single-note',
+      importedNotes: [db.get(note.id)!],
+      conflictCopies: [],
+      importedFolders: [],
+    }));
+    pick(fileOf('note.quire'));
+    await settle(60);
+    expect(db.get(note.id)!.deletedAt).toBeNull();
+    expect(editor.props?.note.id).toBe(note.id);
+  });
 });
