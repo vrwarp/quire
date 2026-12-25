@@ -1190,6 +1190,7 @@ export function SettingsModal({
                   type="button"
                   class="btn-primary"
                   style={{ fontSize: '12px', padding: '5px 10px', flex: 1 }}
+                  disabled={busy} // applying reloads the page and would cut a backup/restore short
                   onClick={onApplyPwaUpdate}
                 >
                   <RefreshCw size={13} /> Update Quire Now

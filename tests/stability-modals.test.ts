@@ -143,6 +143,8 @@ describe('SettingsModal restore', () => {
 
     expect(byId<HTMLInputElement>('input-import-backup').disabled).toBe(true);
     expect(byId<HTMLButtonElement>('btn-export-full-backup').disabled).toBe(true);
+    // Applying an update reloads the page, which would abort the restore half way.
+    expect(byId<HTMLButtonElement>('btn-settings-apply-update').disabled).toBe(true);
     pick();
     expect(onImport).toHaveBeenCalledTimes(1);
 
