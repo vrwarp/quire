@@ -251,6 +251,103 @@ function fillPenGeometry(ctx: CanvasRenderingContext2D, geom: PenGeometry): void
   ctx.fill();
 }
 
+/** Integer device-pixel rectangle. */
+interface PxRect {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+/** What a dry canvas currently shows, so the next render can repaint only what changed. */
+interface DryLayerState {
+  strokes: VectorStroke[];
+  /** Per-stroke opacity, parallel to `strokes`; null when every stroke is opaque. */
+  alphas: number[] | null;
+  scale: number;
+  paperTheme: PaperTheme;
+}
+
+const dryLayerStates = new WeakMap<HTMLCanvasElement, DryLayerState>();
+
+/**
+ * Strokes whose pixels differ between two renders of a layer, or null when strokes kept by both
+ * changed their relative order (which matters wherever they overlap).
+ */
+function changedStrokes(prev: DryLayerState, next: DryLayerState): VectorStroke[] | null {
+  const a = prev.strokes;
+  const b = next.strokes;
+  const alphaOf = (state: DryLayerState, i: number) => (state.alphas ? state.alphas[i] : 1);
+  let start = 0;
+  const shared = Math.min(a.length, b.length);
+  while (start < shared && a[start] === b[start] && alphaOf(prev, start) === alphaOf(next, start)) {
+    start++;
+  }
+  let endA = a.length;
+  let endB = b.length;
+  while (
+    endA > start &&
+    endB > start &&
+    a[endA - 1] === b[endB - 1] &&
+    alphaOf(prev, endA - 1) === alphaOf(next, endB - 1)
+  ) {
+    endA--;
+    endB--;
+  }
+
+  const inB = new Set<VectorStroke>();
+  for (let j = start; j < endB; j++) inB.add(b[j]);
+  const changed: VectorStroke[] = [];
+  let j = start;
+  for (let i = start; i < endA; i++) {
+    if (!inB.has(a[i])) {
+      changed.push(a[i]);
+      continue;
+    }
+    while (j < endB && b[j] !== a[i]) changed.push(b[j++]);
+    if (j >= endB) return null;
+    if (alphaOf(prev, i) !== alphaOf(next, j)) changed.push(b[j]);
+    j++;
+  }
+  while (j < endB) changed.push(b[j++]);
+  return changed;
+}
+
+/** Page-point bounds to device pixels, with room for antialiasing, clamped to the canvas. */
+function toPxRect(b: PxBounds, scale: number, pxW: number, pxH: number): PxRect | null {
+  const x0 = Math.max(0, Math.floor(b.minX * scale) - 2);
+  const y0 = Math.max(0, Math.floor(b.minY * scale) - 2);
+  const x1 = Math.min(pxW, Math.ceil(b.maxX * scale) + 2);
+  const y1 = Math.min(pxH, Math.ceil(b.maxY * scale) + 2);
+  return x1 > x0 && y1 > y0 ? { x: x0, y: y0, w: x1 - x0, h: y1 - y0 } : null;
+}
+
+function rectsOverlap(a: PxRect, b: PxRect): boolean {
+  return a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h;
+}
+
+function unionBounds(
+  strokes: VectorStroke[],
+  boundsOf: (stroke: VectorStroke) => PxBounds
+): PxBounds {
+  const out = { minX: Infinity, minY: Infinity, maxX: -Infinity, maxY: -Infinity };
+  for (const stroke of strokes) {
+    if (stroke.points.length === 0) continue;
+    const b = boundsOf(stroke);
+    if (b.minX < out.minX) out.minX = b.minX;
+    if (b.minY < out.minY) out.minY = b.minY;
+    if (b.maxX > out.maxX) out.maxX = b.maxX;
+    if (b.maxY > out.maxY) out.maxY = b.maxY;
+  }
+  return out;
+}
+
+function clipToRect(ctx: CanvasRenderingContext2D, r: PxRect): void {
+  ctx.beginPath();
+  ctx.rect(r.x, r.y, r.w, r.h);
+  ctx.clip();
+}
+
 let sharedHighlighterScratch: HTMLCanvasElement | null = null;
 
 function getHighlighterScratch(pxW: number, pxH: number): HTMLCanvasElement {
@@ -359,6 +456,7 @@ export function appendDryPenStroke(
   paperTheme: PaperTheme
 ): boolean {
   if (stroke.tool !== 'pen') return false;
+  const state = dryLayerStates.get(canvas);
   const pxW = Math.max(1, Math.round(widthPt * scale));
   const pxH = Math.max(1, Math.round(heightPt * scale));
   if (canvas.width !== pxW || canvas.height !== pxH) {
@@ -373,6 +471,12 @@ export function appendDryPenStroke(
     fillPenGeometry(ctx, getPenGeometry(stroke));
   }
   ctx.restore();
+  if (state && state.scale === scale && state.paperTheme === paperTheme) {
+    state.strokes.push(stroke);
+    state.alphas?.push(1);
+  } else {
+    dryLayerStates.delete(canvas);
+  }
   return true;
 }
 
@@ -415,6 +519,8 @@ export function renderDryPenLayer(
   const penStrokes = strokes.filter(
     (s) => s.tool === 'pen' && (!options?.hiddenIds || !options.hiddenIds.has(s.id))
   );
+  const prev = dryLayerStates.get(canvas);
+  dryLayerStates.delete(canvas);
   if (penStrokes.length === 0) {
     if (canvas.width !== 1 || canvas.height !== 1) {
       canvas.width = 1;
@@ -425,33 +531,59 @@ export function renderDryPenLayer(
     return;
   }
 
+  const next: DryLayerState = {
+    strokes: penStrokes,
+    alphas: options?.replaySessionId
+      ? penStrokes.map((s) => dryPenOpacity(s, options.replaySessionId, options.replayTimeMs))
+      : null,
+    scale,
+    paperTheme,
+  };
   const pxW = Math.max(1, Math.round(widthPt * scale));
   const pxH = Math.max(1, Math.round(heightPt * scale));
+  let region: PxRect | null = { x: 0, y: 0, w: pxW, h: pxH };
+  let partial = false;
   if (canvas.width !== pxW || canvas.height !== pxH) {
     canvas.width = pxW;
     canvas.height = pxH;
+  } else if (prev && prev.scale === scale && prev.paperTheme === paperTheme) {
+    // Undo, erase and replay ticks touch a few strokes: repaint only the area those cover
+    const changed = changedStrokes(prev, next);
+    if (changed) {
+      region = toPxRect(unionBounds(changed, getPenGeometry), scale, pxW, pxH);
+      partial = true;
+    }
   }
   const ctx = canvas.getContext('2d');
   if (!ctx) return;
-  ctx.clearRect(0, 0, pxW, pxH);
+  dryLayerStates.set(canvas, next);
+  if (!region) return;
+  ctx.clearRect(region.x, region.y, region.w, region.h);
 
   ctx.save();
+  if (partial) clipToRect(ctx, region);
   ctx.scale(scale, scale);
   // Canvas state only changes when the colour or opacity does, not once per stroke
   let color: string | null = null;
   let alpha = 1;
-  for (const stroke of penStrokes) {
+  for (let i = 0; i < penStrokes.length; i++) {
+    const stroke = penStrokes[i];
     if (stroke.points.length === 0) continue;
+    const geom = getPenGeometry(stroke);
+    if (partial) {
+      const r = toPxRect(geom, scale, pxW, pxH);
+      if (!r || !rectsOverlap(r, region)) continue;
+    }
     if (stroke.color !== color) {
       color = stroke.color;
       ctx.fillStyle = resolveStrokeColor(color, paperTheme, 'pen');
     }
-    const strokeAlpha = dryPenOpacity(stroke, options?.replaySessionId, options?.replayTimeMs);
+    const strokeAlpha = next.alphas ? next.alphas[i] : 1;
     if (strokeAlpha !== alpha) {
       alpha = strokeAlpha;
       ctx.globalAlpha = alpha;
     }
-    fillPenGeometry(ctx, getPenGeometry(stroke));
+    fillPenGeometry(ctx, geom);
   }
   ctx.restore();
 }
