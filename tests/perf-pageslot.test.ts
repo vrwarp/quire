@@ -31,6 +31,7 @@ vi.mock('../src/engine/canvasRenderer', async (importActual) => {
 const { PageSlot } = await import('../src/components/PageSlot');
 const { pdfEngine } = await import('../src/engine/pdfEngine');
 const { quireStorage } = await import('../src/engine/storage');
+const { buildStrokeOutline } = await import('../src/engine/inkMath');
 
 const page: PageDescriptor = {
   pageId: 'pg',
@@ -87,6 +88,7 @@ const base = {
 
 describe('PageSlot dry layer redraw bounds', () => {
   let host: HTMLDivElement;
+  let rects: number[][];
   const update = (props: Partial<typeof base>) => {
     calls.pen.length = 0;
     calls.append.length = 0;
@@ -95,7 +97,9 @@ describe('PageSlot dry layer redraw bounds', () => {
   };
 
   beforeEach(() => {
-    const ctx = new Proxy({} as Record<string, unknown>, {
+    rects = [];
+    const rect = (...r: number[]) => rects.push(r);
+    const ctx = new Proxy({ rect } as Record<string, unknown>, {
       get: (t, k: string) => t[k] ?? noop,
       set: (t, k: string, v) => ((t[k] = v), true),
     });
@@ -239,5 +243,64 @@ describe('PageSlot dry layer redraw bounds', () => {
     await settle();
     expect(tile).toHaveBeenCalledTimes(2);
     expect(links).toHaveBeenCalledTimes(1);
+  });
+
+  it('clips an erase repaint so that it covers every outline point of the erased stroke', () => {
+    let seed = 7;
+    const rand = () => (seed = (seed * 48271) % 2147483647) / 2147483647;
+    const keep = stroke('keep', 500, 700);
+    for (let n = 0; n < 200; n++) {
+      const width = 1 + rand() * 20;
+      const points = Array.from({ length: 2 + Math.floor(rand() * 8) }, (_, i) => ({
+        ...keep.points[0],
+        x: 100 + rand() * 300,
+        y: 100 + rand() * 300,
+        pressure: rand(),
+        dtMs: i * 8,
+      }));
+      update({ strokes: [keep, stroke(`s${n}`, 0, 0, { width, points })], zoom: 1.3 });
+      rects.length = 0;
+      update({ strokes: [keep], zoom: 1.3 });
+      expect(rects).toHaveLength(1);
+      const [x, y, w, h_] = rects[0];
+      const scale = 1.3 * Math.min(2, window.devicePixelRatio || 1);
+      const { left, right } = buildStrokeOutline(points, width, false);
+      for (const p of [...left, ...right]) {
+        expect(p.x * scale).toBeGreaterThanOrEqual(x);
+        expect(p.x * scale).toBeLessThanOrEqual(x + w);
+        expect(p.y * scale).toBeGreaterThanOrEqual(y);
+        expect(p.y * scale).toBeLessThanOrEqual(y + h_);
+      }
+    }
+  });
+
+  it('clips a PDF recomposite to the new highlight, but not when the theme hides highlighters', async () => {
+    const bitmap = { width: 1200, height: 1600, close: noop } as ImageBitmap;
+    vi.spyOn(pdfEngine, 'renderPageTile').mockResolvedValue(bitmap);
+    vi.spyOn(pdfEngine, 'getPageLinks').mockResolvedValue([]);
+    const settle = () => act(async () => void (await new Promise((r) => setTimeout(r, 0))));
+    const pdfPage = {
+      ...page,
+      source: { kind: 'pdf', blobKey: 'clip', pdfPageNumber: 1, rotation: 0, fileName: 'f' },
+    } as PageDescriptor;
+    const hl = (id: string, x: number, y: number) =>
+      stroke(id, x, y, { tool: 'highlighter', color: 'yellow', width: 10 });
+    const first = hl('first', 400, 600);
+    update({ page: pdfPage, strokes: [first] });
+    await settle();
+    rects.length = 0;
+    const strokes = [first, hl('second', 50, 50)];
+    update({ page: pdfPage, strokes });
+    // One clip for the highlighter layer, one (wider) for the composite on the 1200px tile
+    expect(rects).toHaveLength(2);
+    const [x, y, w, h_] = rects[1];
+    expect(x).toBeLessThanOrEqual(45 * 2);
+    expect(y).toBeLessThanOrEqual(45 * 2);
+    expect(x + w).toBeGreaterThanOrEqual(59 * 2);
+    expect(y + h_).toBeGreaterThanOrEqual(55 * 2);
+    expect(w).toBeLessThan(200);
+    rects.length = 0;
+    update({ page: pdfPage, strokes, invertPdf: true });
+    expect(rects).toEqual([]);
   });
 });
