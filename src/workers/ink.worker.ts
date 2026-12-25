@@ -212,6 +212,35 @@ function computeDirtyRect(
   return { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
 }
 
+/** Device-pixel bounds of the replayed strokes including their 8 px glow. */
+function computeReplayDirtyRect(
+  msg: Extract<InkWorkerMessage, { type: 'replay-frame' }>
+): DirtyRect | null {
+  if (!canvas) return null;
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  let maxWidth = 0;
+  for (const { stroke } of msg.activeStrokes) {
+    if (stroke.width > maxWidth) maxWidth = stroke.width;
+    for (let i = 0; i < stroke.points.length; i++) {
+      const p = stroke.points[i];
+      if (p.x < minX) minX = p.x;
+      if (p.y < minY) minY = p.y;
+      if (p.x > maxX) maxX = p.x;
+      if (p.y > maxY) maxY = p.y;
+    }
+  }
+  const pad = Math.ceil((maxWidth * msg.zoom + 24) * dpr);
+  const x0 = Math.max(0, Math.floor((msg.offsetX + minX * msg.zoom) * dpr) - pad);
+  const y0 = Math.max(0, Math.floor((msg.offsetY + minY * msg.zoom) * dpr) - pad);
+  const x1 = Math.min(canvas.width, Math.ceil((msg.offsetX + maxX * msg.zoom) * dpr) + pad);
+  const y1 = Math.min(canvas.height, Math.ceil((msg.offsetY + maxY * msg.zoom) * dpr) + pad);
+  if (!(x1 > x0) || !(y1 > y0)) return null;
+  return { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
+}
+
 /**
  * Pen outline cache for the active wet stroke: the same vertices as
  * `buildStrokeOutline(points, width, false)`, kept across appends. Appending a point only
@@ -687,7 +716,7 @@ self.onmessage = (event: MessageEvent<InkWorkerMessage>) => {
     }
     const t0 = performance.now();
     clearPreviousDirty();
-    fullSurfaceDirty = true;
+    lastDirtyRect = computeReplayDirtyRect(msg);
     ctx.save();
     ctx.scale(dpr, dpr);
     ctx.translate(msg.offsetX, msg.offsetY);

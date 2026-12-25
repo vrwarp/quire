@@ -108,6 +108,13 @@ describe('ink worker replay frames', () => {
     surface.ops.length = 0;
     send(idle);
     expect(surface.ops.map(([op]) => op)).toEqual(['clearRect']);
+    // Tight around the stroke (page 10..30 x 10..20) and its glow, not the whole 1600x1200 surface
+    const [, x, y, w, h] = surface.ops[0] as [string, number, number, number, number];
+    expect(x).toBeLessThanOrEqual((cam.offsetX + 10 * cam.zoom) * 2 - 24);
+    expect(y).toBeLessThanOrEqual((cam.offsetY + 10 * cam.zoom) * 2 - 24);
+    expect(x + w).toBeGreaterThanOrEqual((cam.offsetX + 30 * cam.zoom) * 2 + 24);
+    expect(y + h).toBeGreaterThanOrEqual((cam.offsetY + 20 * cam.zoom) * 2 + 24);
+    expect(w * h).toBeLessThan(1600 * 1200 * 0.1);
     surface.ops.length = 0;
     send(idle);
     expect(surface.ops).toEqual([]);
@@ -198,6 +205,9 @@ describe.each(['pen', 'highlighter'] as const)('ink worker incremental wet %s st
   };
 
   it('issues the same drawing calls as drawVectorStroke after every append', () => {
+    // A first, longer stroke must leave nothing behind in the outline cache
+    send(start);
+    send({ type: 'wet-append', seq: 1, ...cam, newPoints: all.slice(200).reverse(), predicted: [] });
     send(start);
     let n = 1;
     while (n < 200) {
