@@ -358,6 +358,7 @@ describe('storage pause for a window handoff', () => {
 
     await quireStorage.resumeAfterLockHandoff();
     await quireStorage.resumeAfterLockHandoff();
+    await quireStorage.resumeAfterLockHandoff();
     calls.length = 0;
     void quireStorage.saveNote(createNewNote(DEFAULT_SETTINGS, null, 'Last words'));
     await quireStorage.pauseForLockHandoff();

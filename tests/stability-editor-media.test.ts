@@ -384,6 +384,7 @@ describe('lasso selection', () => {
         new PointerEvent(type, { bubbles: true, pointerId: 1, pointerType: 'mouse', clientX: x, clientY: y, buttons: 1 })
       );
     fire('pointerdown', 5, 5);
+    await tick(); // Real input events are separated by a render
     fire('pointermove', 60, 5);
     fire('pointermove', 60, 60);
     fire('pointermove', 5, 60);

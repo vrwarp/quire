@@ -1263,6 +1263,7 @@ export function App() {
           showToast('Update postponed: your latest changes could not be saved yet.');
         }
       );
+  }, [pwaUpdate, recordingState, showToast, flushPendingSaves, saveQueue]);
 
   const handleCheckForUpdates = useCallback(async () => {
     const result = await checkForPwaUpdate();
