@@ -26,12 +26,13 @@
     function (event) {
       var target = event.target;
       if (!target || target.tagName !== 'SCRIPT' || target.type !== 'module') return;
-      var retried = true;
+      var retried;
       try {
         retried = Date.now() - Number(sessionStorage.getItem(RETRY_KEY)) < 60000;
         if (!retried) sessionStorage.setItem(RETRY_KEY, String(Date.now()));
       } catch (e) {
         // Without storage a reload could loop forever, so go straight to the button
+        retried = true;
       }
       if (!retried) {
         window.location.reload();
