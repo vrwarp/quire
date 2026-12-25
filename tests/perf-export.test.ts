@@ -1,4 +1,4 @@
-import { unzipSync, strFromU8 } from 'fflate';
+import { unzipSync, zipSync, strToU8, strFromU8 } from 'fflate';
 import { PDFDocument, StandardFonts } from 'pdf-lib';
 import { beforeAll, describe, expect, it, vi } from 'vitest';
 import { buildVectorPdfBytes } from '../src/engine/pdfVectorBuilder';
@@ -51,6 +51,32 @@ describe('export performance paths', () => {
     expect(back.manifest).toEqual(JSON.parse(JSON.stringify(manifest)));
     expect([...back.blobs.audio_1]).toEqual([...audio]);
     expect([...back.blobs.other]).toEqual([...other]);
+  });
+
+  it('reads by central directory, salvages truncated archives and rejects unsafe paths', async () => {
+    const manifest = { formatVersion: 2, kind: 'quire-note' };
+    // Stored media containing a local-header signature must not be cut at it.
+    const audio = new Uint8Array(2048).fill(9);
+    audio.set([0x1a, 0x45, 0xdf, 0xa3]);
+    audio.set([0x50, 0x4b, 0x03, 0x04], 1000);
+    const zipped = (await callWorker('packArchive', {
+      manifest,
+      blobs: { audio_1: audio.slice() },
+    })) as Uint8Array;
+    type Unpacked = { blobs: Record<string, Uint8Array> };
+    const back = (await callWorker('unpackArchive', { bytes: zipped })) as Unpacked;
+    expect([...back.blobs.audio_1]).toEqual([...audio]);
+
+    const plain = zipSync({
+      'manifest.json': strToU8(JSON.stringify(manifest)),
+      'blobs/a': new Uint8Array(64).fill(3),
+    });
+    const cut = plain.slice(0, plain.length - 30); // loses the central directory's tail
+    const salvaged = (await callWorker('unpackArchive', { bytes: cut })) as Unpacked;
+    expect([...salvaged.blobs.a]).toEqual(Array(64).fill(3));
+
+    const evil = zipSync({ '../x': new Uint8Array(1) });
+    await expect(callWorker('unpackArchive', { bytes: evil })).rejects.toThrow('Unsafe archive');
   });
 
   it('copies shared source PDF resources once and keeps repeated pages independent', async () => {

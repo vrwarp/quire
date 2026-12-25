@@ -1,5 +1,5 @@
 /// <reference lib="webworker" />
-import { Zip, ZipDeflate, ZipPassThrough, Unzip, UnzipInflate, strToU8, strFromU8 } from 'fflate';
+import { Zip, ZipDeflate, ZipPassThrough, Unzip, UnzipInflate, unzipSync, strToU8, strFromU8 } from 'fflate';
 import type { AppSettings, Folder, NoteDocument } from '../types';
 import { buildVectorPdfBytes } from '../engine/pdfVectorBuilder';
 
@@ -141,6 +141,41 @@ function streamZipFiles(
   });
 }
 
+function isUnsafeEntryPath(name: string): boolean {
+  return !name || name.includes('..') || name.includes('\\');
+}
+
+/**
+ * Reads entries at the sizes the central directory declares: one exact allocation each, with no
+ * byte-by-byte signature scan. Returns null when the directory is unusable (e.g. a truncated file).
+ */
+function readZipDirectory(bytes: Uint8Array): Record<string, Uint8Array> | null {
+  let declared = 0;
+  let rejected: Error | undefined;
+  try {
+    const entries = unzipSync(bytes, {
+      filter: (file) => {
+        // Stored entries are copied by `size`, deflated ones allocated by `originalSize`.
+        declared += Math.max(file.size, file.originalSize);
+        if (isUnsafeEntryPath(file.name.replace(/^\/+/, ''))) {
+          rejected = new Error(`Unsafe archive entry path: ${file.name}`);
+        } else if (declared > MAX_UNZIPPED_BYTES) {
+          rejected = new Error('Archive exceeds 512 MB safety limit');
+        }
+        if (rejected) throw rejected;
+        return true;
+      },
+    });
+    const files: Record<string, Uint8Array> = {};
+    for (const [name, data] of Object.entries(entries)) files[name.replace(/^\/+/, '')] = data;
+    return files['manifest.json'] ? files : null;
+  } catch {
+    if (rejected) throw rejected;
+    return null;
+  }
+}
+
+/** Salvages whole entries from the local headers when there is no central directory. */
 function streamUnzipBytes(
   bytes: Uint8Array,
   onProgress?: (pct: number, label: string) => void
@@ -152,7 +187,7 @@ function streamUnzipBytes(
 
     const unzip = new Unzip((file) => {
       const safeName = file.name.replace(/^\/+/, '');
-      if (!safeName || safeName.includes('..') || safeName.includes('\\')) {
+      if (isUnsafeEntryPath(safeName)) {
         failed = true;
         reject(new Error(`Unsafe archive entry path: ${file.name}`));
         return;
@@ -190,7 +225,6 @@ function streamUnzipBytes(
     });
 
     unzip.register(UnzipInflate);
-    onProgress?.(35, 'Decompressing .quire archive…');
     try {
       unzip.push(bytes, true);
       if (!failed) {
@@ -243,7 +277,10 @@ self.onmessage = async (ev: MessageEvent<ExportWorkerRequest>) => {
 
     if (method === 'unpackArchive') {
       const bytes = params.bytes as Uint8Array;
-      const entries = await streamUnzipBytes(bytes, emitProgress);
+      emitProgress(35, 'Decompressing .quire archive…');
+      let entries = readZipDirectory(bytes);
+      if (entries) emitProgress(100, 'Archive unpacked');
+      else entries = await streamUnzipBytes(bytes, emitProgress);
       const manifestBytes = entries['manifest.json'];
       if (!manifestBytes) {
         throw new Error('Invalid .quire archive: missing manifest.json');
