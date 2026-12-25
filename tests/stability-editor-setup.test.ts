@@ -314,4 +314,34 @@ describe('layout changes under the pen', () => {
     act(() => resizeCallbacks.forEach((cb) => cb()));
     expect(posted.at(-1)!.type).toBe('resize');
   });
+
+  it('drops a finger lasso drag when the second finger of a pinch lands', () => {
+    const pts = [10, 20, 30].map((v) => ({ x: v, y: v, pressure: 0.5, dtMs: v }));
+    note = makeNote([
+      {
+        id: 's1',
+        pageId: 'p',
+        tool: 'pen',
+        color: '#000',
+        width: 2,
+        points: pts,
+        bbox: { minX: 9, minY: 9, maxX: 31, maxY: 31 },
+      } as unknown as VectorStroke,
+    ]);
+    draw({ fingerDrawMode: true });
+    act(() => host.querySelector<HTMLElement>('#tool-lasso')!.click());
+    pointer('pointerdown', 1, 1, 'touch');
+    pointer('pointermove', 100, 1, 'touch');
+    pointer('pointermove', 100, 100, 'touch');
+    pointer('pointermove', 1, 100, 'touch');
+    pointer('pointerup', 1, 100, 'touch');
+
+    pointer('pointerdown', 10, 10, 'touch', 9);
+    pointer('pointermove', 20, 20, 'touch', 9);
+    touch('touchstart', [finger(1, 20, 20), finger(2, 200, 200)]);
+    pointer('pointermove', 90, 90, 'touch', 9);
+    pointer('pointerup', 90, 90, 'touch', 9);
+    expect(saves).toHaveLength(0);
+    expect(firstPageStrokes()[0].points[0].x).toBe(10);
+  });
 });

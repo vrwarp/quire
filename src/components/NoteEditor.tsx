@@ -989,6 +989,8 @@ export function NoteEditor({
         wetSeqRef.current += 1;
         sendToWetWorker({ type: 'clear' });
       }
+      // Same for a finger lasso: left live, it would go on dragging the selection with the pinch.
+      cancelLivePointer();
       const t0 = scoped[0];
       const t1 = scoped[1];
       pinch.touchId0 = t0.identifier;
