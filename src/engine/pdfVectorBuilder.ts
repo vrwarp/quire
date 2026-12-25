@@ -1,6 +1,9 @@
 import {
+  PDFArray,
+  PDFDict,
   PDFDocument,
   PDFName,
+  PDFObjectCopier,
   PDFPage,
   BlendMode,
   StandardFonts,
@@ -289,14 +292,47 @@ async function drawKnockoutHighlighterGroup(
  * PDFium (the viewer) opens damaged and owner-password PDFs that pdf-lib cannot. pdf-lib never
  * decrypts, so pages copied from an encrypted file would carry unreadable streams.
  */
-async function loadSourcePdf(bytes: Uint8Array | undefined): Promise<PDFDocument | null> {
+async function loadSourcePdf(
+  bytes: Uint8Array | undefined,
+  outPdf: PDFDocument
+): Promise<SourcePdf | null> {
   if (!bytes) return null;
   try {
     const doc = await PDFDocument.load(bytes, { ignoreEncryption: true });
-    return doc.isEncrypted ? null : doc;
+    if (doc.isEncrypted) return null;
+    return { pages: doc.getPages(), copier: PDFObjectCopier.for(doc.context, outPdf.context) };
   } catch {
     return null;
   }
+}
+
+interface SourcePdf {
+  pages: PDFPage[];
+  /** One copier per source: `copyPages()` makes a new one per call and re-copies shared objects. */
+  copier: PDFObjectCopier;
+}
+
+/**
+ * Copies one source page, sharing fonts/images/ICC profiles with the pages copied before it.
+ * The parts pdf-lib mutates while drawing are cloned so pages never see each other's ink.
+ */
+function copySourcePage(src: SourcePdf, pageIndex: number, outPdf: PDFDocument): PDFPage {
+  const ctx = outPdf.context;
+  const node = src.copier.copy(src.pages[pageIndex].node);
+  const contents = ctx.lookup(node.get(PDFName.of('Contents')));
+  if (contents instanceof PDFArray) {
+    node.set(PDFName.of('Contents'), contents.clone(ctx));
+  }
+  const resources = ctx.lookup(node.get(PDFName.of('Resources')));
+  if (resources instanceof PDFDict) {
+    const ownResources = resources.clone(ctx);
+    for (const key of ['Font', 'XObject', 'ExtGState']) {
+      const sub = ctx.lookup(resources.get(PDFName.of(key)));
+      if (sub instanceof PDFDict) ownResources.set(PDFName.of(key), sub.clone(ctx));
+    }
+    node.set(PDFName.of('Resources'), ownResources);
+  }
+  return PDFPage.of(node, ctx.register(node), outPdf);
 }
 
 export async function buildVectorPdfBytes(input: VectorPdfBuildInput): Promise<Uint8Array> {
@@ -321,7 +357,7 @@ export async function buildVectorPdfBytes(input: VectorPdfBuildInput): Promise<U
   const courier = await outPdf.embedFont(StandardFonts.Courier);
 
   // `null` marks a source PDF that is missing or that pdf-lib cannot read (corrupt / encrypted).
-  const loadedSourcePdfs = new Map<string, PDFDocument | null>();
+  const loadedSourcePdfs = new Map<string, SourcePdf | null>();
   const indices =
     pageIndices && pageIndices.length > 0
       ? pageIndices.filter((i) => i >= 0 && i < note.pages.length)
@@ -339,15 +375,15 @@ export async function buildVectorPdfBytes(input: VectorPdfBuildInput): Promise<U
 
     if (desc.source.kind === 'pdf') {
       const { blobKey, pdfPageNumber, rotation } = desc.source;
-      let srcDoc = loadedSourcePdfs.get(blobKey);
-      if (srcDoc === undefined) {
-        srcDoc = await loadSourcePdf(blobs[blobKey]);
-        loadedSourcePdfs.set(blobKey, srcDoc);
+      let src = loadedSourcePdfs.get(blobKey);
+      if (src === undefined) {
+        src = await loadSourcePdf(blobs[blobKey], outPdf);
+        loadedSourcePdfs.set(blobKey, src);
       }
       let copied: PDFPage | null = null;
-      if (srcDoc) {
+      if (src) {
         try {
-          [copied] = await outPdf.copyPages(srcDoc, [pdfPageNumber - 1]);
+          copied = copySourcePage(src, pdfPageNumber - 1, outPdf);
           if (rotation) {
             copied.setRotation(degrees(rotation));
           }

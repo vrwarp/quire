@@ -80,4 +80,23 @@ describe('pdfVectorBuilder stability', () => {
     expect(content).toContain('Tj');
     expect((await PDFDocument.load(out)).getPage(0).node.get(PDFName.of('Contents'))).toBeDefined();
   });
+
+  it('embeds resources shared by many source pages once, without leaking ink between copies', async () => {
+    const src = await PDFDocument.create();
+    const shared = src.context.register(
+      src.context.stream(crypto.getRandomValues(new Uint8Array(50_000)))
+    );
+    for (let i = 0; i < 12; i++) {
+      const page = src.addPage([200, 300]);
+      page.drawText(`page ${i}`);
+      page.node.set(PDFName.of('Shared'), shared);
+    }
+    const note = pdfNote([...Array.from({ length: 12 }, (_, i) => i + 1), 1]);
+    note.strokesByPage = { p12: [stroke([pt(10, 10), pt(50, 50), pt(90, 10)])] };
+    const out = await build(note, { src: await src.save() });
+    expect(out.byteLength).toBeLessThan(120_000);
+    // Pages 0 and 12 are copies of the same source page; only the second one has ink.
+    expect(await pageContent(out, 0)).not.toMatch(/ c\n/);
+    expect(await pageContent(out, 12)).toMatch(/ c\n/);
+  });
 });
