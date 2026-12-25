@@ -418,6 +418,10 @@ export function attachMultiFingerUndoRedo(
   };
 
   const onTouchStart = (e: TouchEvent) => {
+    // Every finger on the glass has just landed, so this is a new sequence. Leftover state means
+    // the last lift never reached `target`: a touch keeps firing on the element it began on, and
+    // a page's canvas is removed once that page has scrolled far enough away under the finger.
+    if (e.touches.length === e.changedTouches.length) resetState();
     const scoped = getScopedFingerTouches(e.touches, target);
     if (
       handlers.shouldSuppress?.() ||
@@ -431,9 +435,10 @@ export function attachMultiFingerUndoRedo(
     if (scoped.length === 0) return;
 
     if (maxTouches === 0) {
+      // `invalidated` is kept: a contact that already spoiled this sequence (the wrist landing
+      // during the pen cooldown) may still be down, and one more must not turn it into a tap.
       startAt = performance.now();
       maxMove = 0;
-      invalidated = false;
       startPositions.clear();
     }
 
