@@ -258,7 +258,7 @@ export function App() {
     let lockTurn = 0;
     const coordinator = new WindowLockCoordinator({
       onYieldLock: async () => {
-        lockTurn++;
+        const turn = ++lockTurn;
         if (mounted) setPausedByOtherTab(true);
         // Audio chunks cannot be written while paused: finish the recording while storage is ours
         await stopRecordingRef.current().catch((err: unknown) => {
@@ -266,6 +266,8 @@ export function App() {
         });
         // The worker rejects writes once paused, and the pause request would overtake un-awaited saves
         await flushPendingSaves();
+        // Resumed here again meanwhile: pausing now would stop saves with no overlay to say so
+        if (turn !== lockTurn) return;
         saveQueue.suspend();
         await quireStorage.pauseForLockHandoff();
       },
@@ -296,7 +298,11 @@ export function App() {
           setFolders(loadedFolders);
           setHydrated(true); // The launch sequence was cut short if this tab was paused during it
           if (activeNoteRef.current) {
-            const refreshed = await loadLatestNote(activeNoteRef.current.id);
+            const open = activeNoteRef.current;
+            const refreshed = await loadLatestNote(open.id).catch((err: unknown) => {
+              logDiagnostic('error', 'storage', `Failed to reload note ${open.id} after handoff`, err);
+              return open;
+            });
             if (!isCurrent()) return;
             const usable = refreshed && !refreshed.deletedAt ? refreshed : null;
             setActiveNote(usable);
@@ -612,7 +618,13 @@ export function App() {
 
       if (sid && nid) {
         const target =
-          activeNoteRef.current?.id === nid ? activeNoteRef.current : await loadLatestNote(nid);
+          activeNoteRef.current?.id === nid
+            ? activeNoteRef.current
+            : await loadLatestNote(nid).catch((err: unknown) => {
+                // The recorder's own checkpoint already stored duration and segments
+                logDiagnostic('error', 'audio', `Failed to reload recorded note ${nid}`, err);
+                return null;
+              });
         if (target) {
           persistNote(
             {
@@ -1251,7 +1263,6 @@ export function App() {
           showToast('Update postponed: your latest changes could not be saved yet.');
         }
       );
-  }, [pwaUpdate, recordingState, showToast, flushPendingSaves]);
 
   const handleCheckForUpdates = useCallback(async () => {
     const result = await checkForPwaUpdate();
