@@ -434,10 +434,14 @@ export function App() {
     const withHlc: NoteSummary = { ...summary, hlc: tickHLC(summary.hlc) };
     setNoteSummaries((prev) => prev.map((n) => (n.id === withHlc.id ? withHlc : n)));
     if (activeNoteRef.current?.id === withHlc.id) {
-      setActiveNote((prev) => (prev ? { ...prev, ...withHlc } : prev));
+      setActiveNote((prev) => (prev?.id === withHlc.id ? { ...prev, ...withHlc } : prev));
     }
-    void quireStorage.saveNoteMetadata(withHlc);
-  }, []);
+    saveQueue.patchMetadata(withHlc);
+    quireStorage.saveNoteMetadata(withHlc).catch((err: Error) => {
+      logDiagnostic('error', 'storage', 'Failed to save note details', err);
+      showToast(`Change not saved: ${err.message}`, 6000);
+    });
+  }, [saveQueue, showToast]);
 
   // App-level Audio Recording handlers (survive navigation across Library & other notes)
   const handleToggleRecording = useCallback(

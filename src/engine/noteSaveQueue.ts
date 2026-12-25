@@ -1,4 +1,4 @@
-import type { NoteDocument } from '../types';
+import type { NoteDocument, NoteSummary } from '../types';
 
 const SAVE_DEBOUNCE_MS = 180;
 const RETRY_BASE_MS = 2_000;
@@ -51,6 +51,14 @@ export class NoteSaveQueue {
     clearTimeout(this.pending.get(noteId)?.timer);
     this.pending.delete(noteId);
     this.inFlight.delete(noteId);
+  }
+
+  /** Applies a metadata-only change to documents not stored yet, so their write cannot undo it. */
+  patchMetadata(summary: NoteSummary): void {
+    const pending = this.pending.get(summary.id);
+    if (pending) pending.note = { ...pending.note, ...summary };
+    const slot = this.inFlight.get(summary.id);
+    if (slot) slot.note = { ...slot.note, ...summary };
   }
 
   /** The document still owed to storage, if any: it is newer than the stored copy. */

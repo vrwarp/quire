@@ -59,6 +59,19 @@ describe('NoteSaveQueue', () => {
     expect(queue.getPending(note.id)).toBeNull();
   });
 
+  it('does not undo a metadata change made while a failed write waits for its retry', async () => {
+    const { write, queue } = setup();
+    const note = makeNote();
+    write.mockRejectedValueOnce(new Error('QuotaExceededError'));
+    queue.enqueue(note, ['p1'], true);
+    await vi.advanceTimersByTimeAsync(0);
+    const { strokesByPage: _s, textBoxesByPage: _t, imagesByPage: _i, ...summary } = note;
+    queue.patchMetadata({ ...summary, deletedAt: 123 });
+    await queue.flush();
+    expect(write.mock.calls[1][0].deletedAt).toBe(123);
+    expect(write.mock.calls[1][0].strokesByPage).toBe(note.strokesByPage);
+  });
+
   it('does not write a note back after it was cancelled mid-write', async () => {
     const { write, queue } = setup();
     const note = makeNote();
