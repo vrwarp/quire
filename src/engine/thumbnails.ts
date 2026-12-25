@@ -30,6 +30,15 @@ let penLayer: {
   strokes: VectorStroke[];
 } | null = null;
 
+// Not worth keeping in the background, where iPadOS may also discard the pixels we would append to
+if (typeof document !== 'undefined') {
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState !== 'hidden' || !penLayer) return;
+    releaseCanvas(penLayer.canvas);
+    penLayer = null;
+  });
+}
+
 function drawPenLayer(
   page: PageDescriptor,
   strokes: VectorStroke[],

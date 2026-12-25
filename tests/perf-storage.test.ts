@@ -236,6 +236,13 @@ describe('thumbnail pen layer', () => {
       await generateAndCacheThumbnail({ ...page, pageId: 'other' }, [s1, s3], []);
       expect(renderDryPenLayer).toHaveBeenCalledTimes(3);
       expect(appendDryPenStroke).toHaveBeenCalledTimes(1);
+
+      // Backgrounding drops the retained layer, so the next refresh renders in full
+      Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' });
+      document.dispatchEvent(new Event('visibilitychange'));
+      Reflect.deleteProperty(document, 'visibilityState');
+      await generateAndCacheThumbnail({ ...page, pageId: 'other' }, [s1, s3], []);
+      expect(renderDryPenLayer).toHaveBeenCalledTimes(4);
     } finally {
       getContext.mockRestore();
       toBlob.mockRestore();
