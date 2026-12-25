@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { WindowLockCoordinator } from '../src/engine/windowLock';
-import { decodeLatestWalFrame, encodePageQbin, encodeWalFrame } from '../src/engine/qbin';
+import { decodeLatestWalFrame, decodePageQbin, encodePageQbin, encodeWalFrame } from '../src/engine/qbin';
 import { mergeNoteVersions, tickHLC, withFreshPageIds } from '../src/engine/syncEngine';
 import { DEFAULT_SETTINGS, createNewNote } from '../src/engine/storage';
 import type { HLC, NoteDocument, PagePayload, VectorStroke } from '../src/types';
@@ -227,6 +227,17 @@ describe('.wal replay after a torn append', () => {
       const wal = concat(frame('old'), frame('torn', 200).subarray(0, cut), frame('mid'), frame('new'));
       expect(decodeLatestWalFrame(wal)?.strokes[0].id).toBe('new');
     }
+  });
+
+  it('drops strokes whose points were cut off in a torn snapshot', () => {
+    const payload = page('kept');
+    payload.strokes.push(...page('partial', 100).strokes, ...page('lost', 100).strokes);
+    const bytes = encodePageQbin(payload);
+    const torn = decodePageQbin(bytes.subarray(0, bytes.byteLength - 150 * 16));
+    expect(torn.strokes.map((s) => [s.id, s.points.length])).toEqual([
+      ['kept', 3],
+      ['partial', 50],
+    ]);
   });
 
   it('skips a zero-filled hole and still ignores a torn tail', () => {

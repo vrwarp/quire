@@ -153,7 +153,9 @@ export function decodePageQbin(bytes: Uint8Array): PagePayload {
 
   return {
     pageId: meta.pageId,
-    strokes,
+    // A torn snapshot keeps its metadata but loses the tail of the point data. Strokes left with
+    // no points are invisible: drop them so the page does not look complete to a backup restore.
+    strokes: strokes.filter((s, i) => s.points.length > 0 || !meta.strokes[i].pointCount),
     textBoxes: meta.textBoxes ?? [],
     images: meta.images ?? [],
   };
