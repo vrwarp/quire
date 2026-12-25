@@ -1,5 +1,5 @@
-import { describe, expect, it } from 'vitest';
-import { PDFArray, PDFDocument, PDFName, PDFRawStream, decodePDFRawStream, degrees } from 'pdf-lib';
+import { describe, expect, it, vi } from 'vitest';
+import { PDFArray, PDFContentStream, PDFDocument, PDFName, PDFRawStream, decodePDFRawStream, degrees } from 'pdf-lib';
 import { buildVectorPdfBytes } from '../src/engine/pdfVectorBuilder';
 import { createNewNote, DEFAULT_SETTINGS } from '../src/engine/storage';
 import type { NoteDocument, StrokePoint, VectorStroke } from '../src/types';
@@ -127,5 +127,24 @@ describe('pdfVectorBuilder stability', () => {
     // Turned clockwise: the displayed top-left is the page's bottom-left.
     expect(await at(0)).toEqual([20, 10]);
     expect(await at(1)).toEqual([60, 340]);
+  });
+
+  it('does not hold the drawing operators of finished pages in memory until save', async () => {
+    const note = createNewNote({ ...DEFAULT_SETTINGS, defaultTemplate: 'dotted' }, null, 'T');
+    note.pages = [0, 1, 2].map((i) => ({ ...note.pages[0], pageId: `p${i}` }));
+    note.strokesByPage = { p1: [stroke([pt(10, 10), pt(50, 50), pt(90, 10)])] };
+    let liveStreams = -1;
+    const save = vi.spyOn(PDFDocument.prototype, 'save').mockImplementationOnce(function (
+      this: PDFDocument
+    ) {
+      liveStreams = this.context
+        .enumerateIndirectObjects()
+        .filter(([, o]) => o instanceof PDFContentStream).length;
+      save.mockRestore();
+      return this.save();
+    });
+    const out = await build(note);
+    expect(liveStreams).toBe(0);
+    expect(await pageContent(out, 1)).toMatch(/ c\n/);
   });
 });

@@ -1,10 +1,12 @@
 import {
   PDFArray,
+  PDFContentStream,
   PDFDict,
   PDFDocument,
   PDFName,
   PDFObjectCopier,
   PDFPage,
+  PDFRef,
   BlendMode,
   StandardFonts,
   concatTransformationMatrix,
@@ -373,6 +375,25 @@ function getDisplaySpace(page: PDFPage): DisplaySpace {
   return { width: w, height: h, matrix: [1, 0, 0, 1, x0, y0] };
 }
 
+/**
+ * pdf-lib keeps every drawing operator of every page as live objects until `save()`: hundreds of
+ * bytes per curve, i.e. gigabytes for a long handwritten note. Once a page is finished, replace
+ * its operator list with the compressed bytes `save()` would have written.
+ */
+function compactPageContent(page: PDFPage, outPdf: PDFDocument): void {
+  const ctx = outPdf.context;
+  const contents = page.node.Contents();
+  if (!(contents instanceof PDFArray)) return;
+  for (const ref of contents.asArray()) {
+    const stream = ctx.lookup(ref);
+    if (ref instanceof PDFRef && stream instanceof PDFContentStream) {
+      ctx.assign(ref, ctx.flateStream(stream.getUnencodedContents()));
+    }
+  }
+  // The page object itself also caches the stream it was appending to.
+  (page as unknown as { contentStream?: PDFContentStream }).contentStream = undefined;
+}
+
 export async function buildVectorPdfBytes(input: VectorPdfBuildInput): Promise<Uint8Array> {
   const { note, blobs, includeBackground, pageIndices, unicodeFontBytes, onProgress } = input;
   const outPdf = await PDFDocument.create();
@@ -646,6 +667,7 @@ export async function buildVectorPdfBytes(input: VectorPdfBuildInput): Promise<U
     }
 
     if (displaySpace) pdfPage.pushOperators(popGraphicsState());
+    compactPageContent(pdfPage, outPdf);
   }
 
   onProgress?.(96, 'Finalizing PDF stream…');
