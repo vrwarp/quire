@@ -2215,6 +2215,56 @@ export function NoteEditor({
     sendToWetWorker({ type: 'clear' });
   };
 
+  // Selected strokes are hidden on the page and exist only on the wet overlay, which is wiped by
+  // the replay effect above (zoom, page change, playback) and by a resize, and does not scroll.
+  // Lift them again from the note after any of these, and after undo/redo changed them; let go
+  // of the selection when they are gone or a replay needs the overlay.
+  const lassoStrokes = lassoPageId ? note.strokesByPage[lassoPageId] : undefined;
+  useEffect(() => {
+    if (!lassoPageId || lassoStrokeIds.length === 0) return;
+    const wrapper = stageWrapperRef.current;
+    const scroller = scrollerRef.current;
+    const page = noteRef.current.pages.find((p) => p.pageId === lassoPageId);
+    const lifted = (lassoStrokes ?? []).filter((s) => hiddenStrokeIds.has(s.id));
+    if (isPlaying || !page || !wrapper || !scroller || lifted.length === 0) {
+      clearLasso();
+      return;
+    }
+    const lift = () => {
+      if (lassoDragRef.current.active) return;
+      const pageEl = scroller.querySelector<HTMLDivElement>(`[data-page-id="${page.pageId}"]`);
+      if (!pageEl) return;
+      const box = computeBBox(lifted.flatMap((s) => s.points), 0);
+      lassoBBoxRef.current = box;
+      lassoDragRef.current.anchorX = (box.minX + box.maxX) / 2;
+      lassoDragRef.current.anchorY = (box.minY + box.maxY) / 2;
+      const { offsetX, offsetY } = getPageOffsets(pageEl);
+      sendToWetWorker({
+        type: 'lasso-overlay',
+        offsetX,
+        offsetY,
+        zoom: zoomRef.current,
+        paperTheme: getEffectivePaperTheme(page),
+        polygon: [],
+        bbox: box,
+        liftedStrokes: lifted,
+        dx: 0,
+        dy: 0,
+        scale: 1,
+        anchorX: lassoDragRef.current.anchorX,
+        anchorY: lassoDragRef.current.anchorY,
+      });
+    };
+    lift();
+    scroller.addEventListener('scroll', lift, { passive: true });
+    const resizeObs = new ResizeObserver(lift);
+    resizeObs.observe(wrapper);
+    return () => {
+      scroller.removeEventListener('scroll', lift);
+      resizeObs.disconnect();
+    };
+  }, [lassoPageId, lassoStrokeIds, lassoStrokes, isPlaying, activePageIndex, zoom]);
+
   const recolorLasso = (newColor: string) => {
     if (!lassoPageId || lassoStrokeIds.length === 0) return;
     const idSet = new Set(lassoStrokeIds);
