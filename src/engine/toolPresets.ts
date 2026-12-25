@@ -78,7 +78,8 @@ export function sanitizeToolPresets(raw: unknown): ToolPreset[] {
     const tool = obj.tool === 'highlighter' ? 'highlighter' : obj.tool === 'pen' ? 'pen' : null;
     if (!tool) continue;
     const rawId = typeof obj.id === 'string' && obj.id.trim().length > 0 ? obj.id.trim() : `preset-${tool}-${i + 1}`;
-    const id = seenIds.has(rawId) ? `${rawId}-${i + 1}` : rawId;
+    let id = rawId;
+    for (let n = i + 1; seenIds.has(id); n++) id = `${rawId}-${n}`;
     seenIds.add(id);
 
     const rawColor = typeof obj.color === 'string' ? obj.color.trim() : '';
