@@ -406,6 +406,38 @@ describe('fallback session recovery', () => {
   });
 });
 
+describe('fallback session recovery retry', () => {
+  it('rewrites a note whose import failed after its metadata was saved', async () => {
+    const idb = new FakeIdb();
+    vi.stubGlobal('indexedDB', idb);
+    const { meta, notes } = useCatalog();
+    meta.set('migrated_v1', true);
+    const online = FakeWorker.handler;
+
+    FakeWorker.handler = () => {
+      throw new Error('UnknownError');
+    };
+    await (await freshStorage()).quireStorage.saveNote(makeNote('n', 'offline'));
+
+    let fail = true;
+    let writes = 0;
+    FakeWorker.handler = (method, params, worker) => {
+      const result = online(method, params, worker);
+      if (method === 'saveNote') {
+        writes++;
+        if (fail) throw new Error('QuotaExceededError');
+      }
+      return result;
+    };
+    await (await freshStorage()).quireStorage.init();
+    fail = false;
+    await (await freshStorage()).quireStorage.init();
+    expect(writes).toBe(2);
+    expect([...notes.keys()]).toEqual(['n']);
+    expect(idb.stores.meta.size).toBe(0);
+  });
+});
+
 describe('normalizeLoadedSettings', () => {
   it('replaces null or mistyped values the editor reads on every render', async () => {
     const { normalizeLoadedSettings, DEFAULT_SETTINGS } = await freshStorage();

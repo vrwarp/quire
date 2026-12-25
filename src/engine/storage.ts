@@ -677,14 +677,13 @@ class QuireStorage {
             const current = note
               ? await this.callWorker<NoteDocument | null>('loadNote', { noteId: id })
               : null;
-            if (note && !current) {
+            const sameVersion =
+              current?.hlc?.ts === note?.hlc?.ts && current?.hlc?.counter === note?.hlc?.counter;
+            // saveNote writes metadata before pages, so an equal version may be a half-finished
+            // import from a failed attempt: write it again
+            if (note && (!current || (sameVersion && current.updatedAt === note.updatedAt))) {
               await this.callWorker('saveNote', { note });
-            } else if (
-              note &&
-              current &&
-              !note.deletedAt &&
-              (current.hlc?.ts !== note.hlc?.ts || current.hlc?.counter !== note.hlc?.counter)
-            ) {
+            } else if (note && current && !note.deletedAt && !sameVersion) {
               await this.callWorker('saveNote', { note: copyRecoveredNote(note) });
             }
           }
