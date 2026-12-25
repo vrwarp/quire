@@ -11,17 +11,47 @@ declare const self: ServiceWorkerGlobalScope & {
 const TIER2_CACHE = 'quire-tier2-assets-v1';
 const SHARE_STAGING_CACHE = 'quire-share-staging-v1';
 
+// The pdf-lib + fontkit export chunks (~2.3 MB) are Tier-2: a first install must not pull them in
+// next to the app shell. Unknown chunk names simply stay in the Tier-1 precache.
+const EXPORT_CHUNK_RE = /\/(?:exportEngine|export\.worker|pdfVectorBuilder)-[^/]+\.js$/;
+
+const precacheEntries: Array<PrecacheEntry | string> = [];
+const exportChunkUrls: string[] = [];
+for (const entry of self.__WB_MANIFEST) {
+  const href = new URL(typeof entry === 'string' ? entry : entry.url, self.location.href).href;
+  if (EXPORT_CHUNK_RE.test(href)) exportChunkUrls.push(href);
+  else precacheEntries.push(entry);
+}
+
 // Tier-1 eager precache (App Shell, InkWorker, StorageWorker, sqlite3.wasm, icons)
 cleanupOutdatedCaches();
-precacheAndRoute(self.__WB_MANIFEST);
+precacheAndRoute(precacheEntries);
 clientsClaim();
 
-// Tier-2 runtime cache for PDFium-WASM and Unicode export fonts (warmed in requestIdleCallback)
+async function cacheTier2(href: string): Promise<void> {
+  const cache = await caches.open(TIER2_CACHE);
+  if (await cache.match(href)) return;
+  const resp = await fetch(href);
+  if (!resp.ok) throw new Error(`Tier-2 fetch failed (${resp.status}): ${href}`);
+  await cache.put(href, resp);
+}
+
+// An update may be applied right before going offline, so it only installs once its export chunks
+// are cached too (content-hashed: unchanged chunks are not downloaded again).
+self.addEventListener('install', (event) => {
+  if (!self.registration.active) return;
+  event.waitUntil(Promise.all(exportChunkUrls.map(cacheTier2)));
+});
+
+// Tier-2 runtime cache for PDFium-WASM, export chunks and Unicode export fonts (warmed in requestIdleCallback)
+const tier2Strategy = new CacheFirst({ cacheName: TIER2_CACHE });
 registerRoute(
   ({ url }) =>
     url.origin === self.location.origin &&
-    (url.pathname.endsWith('.wasm') || url.pathname.includes('/fonts/')),
-  new CacheFirst({ cacheName: TIER2_CACHE })
+    (url.pathname.endsWith('.wasm') ||
+      url.pathname.includes('/fonts/') ||
+      exportChunkUrls.includes(url.href)),
+  tier2Strategy
 );
 
 // Same-origin assets fallback (stale-while-revalidate)
@@ -76,14 +106,9 @@ self.addEventListener('message', (event) => {
   if (data.type === 'WARM_TIER2' && Array.isArray(data.urls)) {
     event.waitUntil(
       (async () => {
-        const cache = await caches.open(TIER2_CACHE);
-        for (const u of data.urls!) {
+        for (const u of [...exportChunkUrls, ...data.urls!]) {
           try {
-            const existing = await cache.match(u);
-            if (!existing) {
-              const resp = await fetch(u);
-              if (resp.ok) await cache.put(u, resp);
-            }
+            await cacheTier2(u);
           } catch {
             // Retry next online session
           }

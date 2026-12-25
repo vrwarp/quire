@@ -52,3 +52,85 @@ describe('Tier-2 warm-up scheduling', () => {
     expect(msg.urls.some((u) => u.endsWith('fonts/DejaVuSans.ttf'))).toBe(true);
   });
 });
+
+type SwListener = (event: Record<string, unknown>) => void;
+
+describe('Service worker caching tiers', () => {
+  const origin = 'https://app.test';
+  const manifest = [
+    { url: 'index.html', revision: '1' },
+    { url: 'assets/index-abc.js', revision: null },
+    { url: 'assets/exportEngine-AX7-H7R-.js', revision: null },
+    { url: 'assets/export.worker-BoadN95z.js', revision: null },
+  ];
+  const exportUrls = [
+    `${origin}/quire/assets/exportEngine-AX7-H7R-.js`,
+    `${origin}/quire/assets/export.worker-BoadN95z.js`,
+  ];
+
+  async function loadServiceWorker(active: object | null) {
+    vi.resetModules();
+    const precached: Array<{ url: string }> = [];
+    const listeners = new Map<string, SwListener[]>();
+    const store = new Map<string, Response>();
+    const fetchMock = vi.fn(async () => new Response('x'));
+    vi.doMock('workbox-core', () => ({ clientsClaim: vi.fn() }));
+    vi.doMock('workbox-precaching', () => ({
+      cleanupOutdatedCaches: vi.fn(),
+      precacheAndRoute: (entries: Array<{ url: string }>) => precached.push(...entries),
+    }));
+    vi.doMock('workbox-routing', () => ({ registerRoute: vi.fn() }));
+    vi.stubGlobal('fetch', fetchMock);
+    vi.stubGlobal('caches', {
+      open: async () => ({
+        match: async (u: string) => store.get(u),
+        put: async (u: string, r: Response) => void store.set(u, r),
+      }),
+    });
+    vi.stubGlobal('self', {
+      __WB_MANIFEST: manifest,
+      location: new URL(`${origin}/quire/sw.js`),
+      registration: { active, scope: `${origin}/quire/` },
+      addEventListener: (type: string, cb: SwListener) =>
+        listeners.set(type, [...(listeners.get(type) ?? []), cb]),
+    });
+    await import('../src/sw');
+    const emit = async (type: string, event: Record<string, unknown> = {}) => {
+      const pending: unknown[] = [];
+      for (const cb of listeners.get(type) ?? []) {
+        cb({ ...event, waitUntil: (p: unknown) => pending.push(p) });
+      }
+      await Promise.all(pending);
+    };
+    return { precached, store, fetchMock, emit };
+  }
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.doUnmock('workbox-core');
+    vi.doUnmock('workbox-precaching');
+    vi.doUnmock('workbox-routing');
+    vi.resetModules();
+  });
+
+  it('defers the export chunks on first install and still caches them on warm-up', async () => {
+    const sw = await loadServiceWorker(null);
+    expect(sw.precached.map((e) => e.url)).toEqual(['index.html', 'assets/index-abc.js']);
+
+    await sw.emit('install');
+    expect(sw.fetchMock).not.toHaveBeenCalled();
+
+    const pdfium = `${origin}/quire/assets/pdfium-1.wasm`;
+    await sw.emit('message', { data: { type: 'WARM_TIER2', urls: [pdfium] } });
+    expect([...sw.store.keys()].sort()).toEqual([...exportUrls, pdfium].sort());
+
+    await sw.emit('message', { data: { type: 'WARM_TIER2', urls: [pdfium] } });
+    expect(sw.fetchMock).toHaveBeenCalledTimes(3);
+  });
+
+  it('caches the export chunks before an update can take over', async () => {
+    const sw = await loadServiceWorker({});
+    await sw.emit('install');
+    expect([...sw.store.keys()].sort()).toEqual([...exportUrls].sort());
+  });
+});
