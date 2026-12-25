@@ -258,7 +258,7 @@ export function App() {
     let lockTurn = 0;
     const coordinator = new WindowLockCoordinator({
       onYieldLock: async () => {
-        lockTurn++;
+        const turn = ++lockTurn;
         if (mounted) setPausedByOtherTab(true);
         // Audio chunks cannot be written while paused: finish the recording while storage is ours
         await stopRecordingRef.current().catch((err: unknown) => {
@@ -266,6 +266,8 @@ export function App() {
         });
         // The worker rejects writes once paused, and the pause request would overtake un-awaited saves
         await flushPendingSaves();
+        // Resumed here again meanwhile: pausing now would stop saves with no overlay to say so
+        if (turn !== lockTurn) return;
         saveQueue.suspend();
         await quireStorage.pauseForLockHandoff();
       },
@@ -294,7 +296,11 @@ export function App() {
           setNoteSummaries(loadedSummaries);
           setFolders(loadedFolders);
           if (activeNoteRef.current) {
-            const refreshed = await loadLatestNote(activeNoteRef.current.id);
+            const open = activeNoteRef.current;
+            const refreshed = await loadLatestNote(open.id).catch((err: unknown) => {
+              logDiagnostic('error', 'storage', `Failed to reload note ${open.id} after handoff`, err);
+              return open;
+            });
             if (!isCurrent()) return;
             const usable = refreshed && !refreshed.deletedAt ? refreshed : null;
             setActiveNote(usable);
