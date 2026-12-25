@@ -296,6 +296,13 @@ export class AudioSyncRecorder {
       queueMicrotask(() => this.onInterruption?.(CAPTURE_LOST_MESSAGE));
       return;
     }
+    if (track?.muted) {
+      // `mute` does not fire again, so resuming now would silently record nothing
+      queueMicrotask(() =>
+        this.onInterruption?.('The microphone is in use elsewhere. Resume when it is free again.')
+      );
+      return;
+    }
     this.segmentStartPerf = performance.now();
     if (this.mediaRecorder.state === 'paused') {
       this.mediaRecorder.resume();

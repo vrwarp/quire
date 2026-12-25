@@ -11,6 +11,7 @@ import type { PageDescriptor, PaperTheme } from '../src/types';
 
 class FakeTrack {
   readyState: 'live' | 'ended' = 'live';
+  muted = false;
   onmute: (() => void) | null = null;
   onended: (() => void) | null = null;
   stop = vi.fn(() => {
@@ -237,6 +238,25 @@ describe('AudioSyncRecorder start()', () => {
     await first.stop();
     await second.start(0, 'n1');
     await second.stop();
+  });
+});
+
+describe('AudioSyncRecorder resume()', () => {
+  it('stays paused and says so while the system still mutes the microphone', async () => {
+    const onInterruption = vi.fn();
+    const rec = new AudioSyncRecorder({ onInterruption });
+    await rec.start(0, 'n1');
+    tracks[0].muted = true;
+    tracks[0].onmute?.();
+    expect(rec.recordingState).toBe('paused');
+    rec.resume();
+    await wait(1);
+    expect(rec.recordingState).toBe('paused');
+    expect(onInterruption).toHaveBeenCalledTimes(2);
+    tracks[0].muted = false;
+    rec.resume();
+    expect(rec.recordingState).toBe('recording');
+    await rec.stop();
   });
 });
 
