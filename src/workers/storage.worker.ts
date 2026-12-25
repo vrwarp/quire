@@ -940,10 +940,20 @@ async function handleRpc(method: string, params: Record<string, unknown> = {}): 
 }
 
 let rpcQueue: Promise<void> = Promise.resolve();
+// The library asks for thumbnails in bursts. Those reads may overlap each other but nothing
+// else; one lane per page id keeps two reads of a file off its exclusive access handle.
+let thumbLanes: Array<Promise<void> | undefined> = [];
+
+function thumbLaneOf(pageId: string): number {
+  const key = sanitizeFileKey(pageId);
+  let hash = 0;
+  for (let i = 0; i < key.length; i++) hash = (Math.imul(hash, 31) + key.charCodeAt(i)) >>> 0;
+  return hash % OPFS_CONCURRENCY;
+}
 
 self.onmessage = (ev: MessageEvent<StorageRpcRequest>) => {
   const { id, method, params } = ev.data;
-  rpcQueue = rpcQueue.then(async () => {
+  const run = async () => {
     try {
       const result = await handleRpc(method, params);
       const transfer: Transferable[] = [];
@@ -958,5 +968,12 @@ self.onmessage = (ev: MessageEvent<StorageRpcRequest>) => {
         error: err instanceof Error ? err.message : String(err),
       } satisfies StorageRpcResponse);
     }
-  });
+  };
+  if (method === 'loadThumbnail') {
+    const lane = thumbLaneOf(String(params?.pageId));
+    thumbLanes[lane] = (thumbLanes[lane] ?? rpcQueue).then(run);
+  } else {
+    rpcQueue = Promise.all([rpcQueue, ...thumbLanes]).then(run);
+    thumbLanes = [];
+  }
 };

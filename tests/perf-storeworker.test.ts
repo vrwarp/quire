@@ -375,3 +375,32 @@ describe('storage worker deletes and folders', () => {
     expect(await rpc('searchNoteIds', { query: 'chemistry' })).toEqual([]);
   });
 });
+
+describe('storage worker thumbnail bursts', () => {
+  const save = (pageId: string, byte: number) =>
+    rpc('saveThumbnail', { pageId, data: new Uint8Array([byte]) });
+  const load = (pageId: string) => rpc<Uint8Array | null>('loadThumbnail', { pageId });
+
+  it('overlaps reads of different pages but never drops a repeated read', async () => {
+    const ids = Array.from({ length: 40 }, (_, i) => `burst${i}`);
+    await Promise.all(ids.map((id, i) => save(id, i)));
+    opfs.maxOpen = 0;
+    const got = await Promise.all([...ids, ...ids].map(load));
+    expect(got.map((b) => b?.[0])).toEqual([...ids, ...ids].map((_, i) => i % 40));
+    expect(opfs.maxOpen).toBeGreaterThan(1);
+    expect(opfs.maxOpen).toBeLessThanOrEqual(8);
+  });
+
+  it('keeps reads ordered against writes issued before and after them', async () => {
+    const results = await Promise.all([
+      save('order', 1),
+      load('order'),
+      save('order', 2),
+      load('order'),
+      load('order'),
+      save('order', 3),
+    ]);
+    expect([results[1], results[3], results[4]].map((b) => (b as Uint8Array)[0])).toEqual([1, 2, 2]);
+    expect((await load('order'))?.[0]).toBe(3);
+  });
+});
