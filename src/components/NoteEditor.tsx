@@ -2148,14 +2148,27 @@ export function NoteEditor({
     });
   };
 
+  const liveStrokesRef = useRef<{ list: VectorStroke[]; set: Set<VectorStroke> } | null>(null);
+
   const applyEraserAt = (pageId: string, xPt: number, yPt: number) => {
     const radius = getEraserRadiusPt();
     const strokes = noteRef.current.strokesByPage[pageId] ?? [];
     if (strokes.length === 0) return;
 
     // O(1) spatial hash lookup so 5,000+ stroke pages erase at 120 FPS (<0.15ms)
-    const candidates = getSpatialIndex(pageId, strokes).queryPoint(xPt, yPt, radius);
+    let candidates = getSpatialIndex(pageId, strokes).queryPoint(xPt, yPt, radius);
     if (candidates.length === 0) return;
+    // The index's append shortcut can keep objects that were since replaced (recolor or move,
+    // then write): rebuild it rather than clip stale geometry. The set is built once per edit.
+    let live = liveStrokesRef.current;
+    if (live?.list !== strokes) {
+      liveStrokesRef.current = live = { list: strokes, set: new Set(strokes) };
+    }
+    const { set } = live;
+    if (candidates.some((c) => !set.has(c))) {
+      spatialIndexMapRef.current.delete(pageId);
+      candidates = getSpatialIndex(pageId, strokes).queryPoint(xPt, yPt, radius);
+    }
 
     if (settingsRef.current.eraserMode === 'stroke') {
       const hitIds = new Set<string>();
