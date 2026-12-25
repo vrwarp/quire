@@ -1854,8 +1854,9 @@ export function NoteEditor({
     lastMove.x = e.clientX;
     lastMove.y = e.clientY;
 
-    // Active Lasso marquee, move, or corner resize
-    if (tool === 'lasso') {
+    // Active Lasso marquee, move, or corner resize. A stroke that was already down when the tool
+    // was switched to Lasso keeps ownership of its pointer until it lifts.
+    if (tool === 'lasso' && activeStrokeRef.current?.pointerId !== e.pointerId) {
       const { offsetX, offsetY, pRect } = getPageOffsets(pageEl);
       const pt = { x: (e.clientX - pRect.left) / zoom, y: (e.clientY - pRect.top) / zoom };
       const paperTheme: PaperTheme = getEffectivePaperTheme(page);
@@ -2014,8 +2015,9 @@ export function NoteEditor({
       palmGuardRef.current.notePenUp();
     }
 
-    // Finish Lasso selection or commit Lasso move/resize
-    if (tool === 'lasso') {
+    // Finish Lasso selection or commit Lasso move/resize (never swallow the pointerup of a stroke
+    // that was already down when the tool was switched to Lasso: its ink would be lost)
+    if (tool === 'lasso' && activeStrokeRef.current?.pointerId !== e.pointerId) {
       if (lassoDragRef.current.active) {
         if (lassoDragRef.current.pointerId !== e.pointerId) return;
         const { dx, dy, scale, anchorX, anchorY } = lassoDragRef.current;
