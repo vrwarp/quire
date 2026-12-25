@@ -234,6 +234,10 @@ async function handleRequest(
         if (!unlockedBytes) {
           throw new Error('This protected PDF could not be unlocked for offline use.');
         }
+      } else if (mod.EPDF_IsEncrypted(docPtr)) {
+        // Owner-restricted PDF: PDFium opens it without a password, but the pdf-lib export copies
+        // its still-encrypted streams verbatim, so store a decrypted copy when possible.
+        unlockedBytes = saveUnlockedCopy(mod, docPtr);
       }
 
       const transfer: Transferable[] = [];
