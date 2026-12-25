@@ -5,6 +5,8 @@ import {
   countRevealed,
   createActiveStrokeLookup,
 } from '../src/engine/replayTimeline';
+import { captureNearbyZoomAnchor } from '../src/engine/nearbyZoomAnchor';
+import { captureZoomAnchor } from '../src/engine/zoomAnchor';
 import type { VectorStroke } from '../src/types';
 
 function stroke(id: number, session: string | undefined, start?: number, end?: number) {
@@ -81,5 +83,40 @@ describe('replay timeline', () => {
       if (mine.some((s) => isSolid(s, ms) !== isSolid(s, prev))) missed.push(ms);
     }
     expect(missed).toEqual([]);
+  });
+});
+
+describe('captureNearbyZoomAnchor', () => {
+  it('matches measuring every page, for few measurements', () => {
+    let seed = 11;
+    const rand = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+    const wrong: unknown[] = [];
+    let maxMeasured = 0;
+    for (const horizontal of [false, true]) {
+      let cursor = -60000;
+      const rects = Array.from({ length: 300 }, () => {
+        const main = 200 + rand() * 900;
+        const cross = 200 + rand() * 900;
+        const at = cursor;
+        cursor += main + 24;
+        const side = 600 - cross / 2;
+        return horizontal
+          ? { left: at, top: side, width: main, height: cross }
+          : { left: side, top: at, width: cross, height: main };
+      });
+      for (let i = 0; i < 400; i++) {
+        const along = -61000 + rand() * (cursor + 62000);
+        const across = rand() * 1200;
+        const [x, y] = horizontal ? [along, across] : [across, along];
+        let measured = 0;
+        const rectAt = (n: number) => (measured++, rects[n]);
+        const got = captureNearbyZoomAnchor(rects.length, rectAt, horizontal, x, y);
+        const want = captureZoomAnchor(rects, x, y);
+        if (JSON.stringify(got) !== JSON.stringify(want)) wrong.push({ x, y, got, want });
+        if (along > -60000 && along < cursor) maxMeasured = Math.max(maxMeasured, measured);
+      }
+    }
+    expect(wrong).toEqual([]);
+    expect(maxMeasured).toBeLessThan(20);
   });
 });

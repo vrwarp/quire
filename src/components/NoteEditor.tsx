@@ -59,7 +59,8 @@ import {
   isPalmSizedTouch,
   unpackPointerSamples,
 } from '../engine/inputRouter';
-import { captureZoomAnchor, zoomAnchorOffset, type ZoomAnchor } from '../engine/zoomAnchor';
+import { captureNearbyZoomAnchor } from '../engine/nearbyZoomAnchor';
+import { zoomAnchorOffset, type ZoomAnchor } from '../engine/zoomAnchor';
 import { inputTraceRecorder } from '../engine/inputRecorder';
 import {
   ArbitrationDecision,
@@ -225,8 +226,9 @@ export function NoteEditor({
   const captureViewAnchor = useCallback((clientX: number, clientY: number) => {
     const track = pagesTrackRef.current;
     if (!track) return null;
-    const rects = Array.from(track.children, (el) => el.getBoundingClientRect());
-    return captureZoomAnchor(rects, clientX, clientY);
+    const horizontal = noteRef.current.scrollDirection !== 'vertical';
+    const rectAt = (i: number) => track.children[i].getBoundingClientRect();
+    return captureNearbyZoomAnchor(track.children.length, rectAt, horizontal, clientX, clientY);
   }, []);
 
   /**
