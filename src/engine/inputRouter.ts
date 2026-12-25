@@ -70,16 +70,10 @@ export function filterCoalescedReplayPoints<T extends { point: StrokePoint }>(
       if (stepDist < 0.15) {
         continue;
       }
-      const forwardProj = stepX * dirX + stepY * dirY;
       // Stay in skippingReplay while re-tracing the already-committed wake behind `prev`;
-      // resume immediately once a sample advances forward past the tip!
-      if (forwardProj > 0.2 && !isOnCommittedWake(p.x, p.y, committedPoints.length)) {
-        skippingReplay = false;
-      } else if (isOnCommittedWake(p.x, p.y, committedPoints.length)) {
-        continue;
-      } else {
-        skippingReplay = false;
-      }
+      // resume immediately once a sample advances off it (one wake scan per sample).
+      if (isOnCommittedWake(p.x, p.y, committedPoints.length)) continue;
+      skippingReplay = false;
     } else if (stepDist > 10.0 && dirLen > 1e-4) {
       const dot = (stepX / stepDist) * dirX + (stepY / stepDist) * dirY;
       // Abrupt >10 pt backward jump directly onto our own recent wake = WebKit coalesced overlap!
