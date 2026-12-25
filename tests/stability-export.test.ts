@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { strToU8, zipSync } from 'fflate';
+import { strFromU8, strToU8, unzipSync, zipSync } from 'fflate';
 import type { Folder, NoteDocument, NoteSummary, PagePayload, VectorStroke } from '../src/types';
 
 /**
@@ -12,6 +12,7 @@ const fake = vi.hoisted(() => ({
   blobs: new Map<string, Uint8Array>(),
   folders: new Map<string, unknown>(),
   unreadableNotes: new Set<string>(),
+  unreadableBlobs: new Set<string>(),
   saveNoteCalls: [] as string[],
 }));
 
@@ -62,6 +63,7 @@ vi.mock('../src/engine/storage', async (importOriginal) => {
     saveFolder: async (f: Folder) => void fake.folders.set(f.id, structuredClone(f)),
     loadSettings: async () => structuredClone(original.DEFAULT_SETTINGS),
     loadBlob: async (key: string) => {
+      if (fake.unreadableBlobs.has(key)) throw new Error('I/O error');
       const b = fake.blobs.get(key);
       return b ? new Uint8Array(b) : null;
     },
@@ -70,7 +72,12 @@ vi.mock('../src/engine/storage', async (importOriginal) => {
   return { ...original, quireStorage };
 });
 
-import { exportNoteToQuireBundle, importQuireArchive } from '../src/engine/exportEngine';
+import {
+  exportFullLibraryBackup,
+  exportNoteToQuireBundle,
+  getSkippedBackupNotes,
+  importQuireArchive,
+} from '../src/engine/exportEngine';
 import { DEFAULT_SETTINGS, createNewNote, quireStorage } from '../src/engine/storage';
 
 function stroke(id: string, pageId: string): VectorStroke {
@@ -105,6 +112,7 @@ beforeEach(() => {
   fake.blobs.clear();
   fake.folders.clear();
   fake.unreadableNotes.clear();
+  fake.unreadableBlobs.clear();
   fake.saveNoteCalls.length = 0;
 });
 
@@ -256,5 +264,32 @@ describe('ExportWorker failure', () => {
     } finally {
       vi.unstubAllGlobals();
     }
+  });
+});
+
+describe('Full-library backup', () => {
+  it('still backs up healthy notes when one note or attachment is unreadable', async () => {
+    const good = createNewNote(DEFAULT_SETTINGS, null, 'Good');
+    const pid = good.pages[0].pageId;
+    const image = { id: 'i', pageId: pid, x: 0, y: 0, width: 1, height: 1, rotation: 0, crop: { x: 0, y: 0, w: 1, h: 1 } };
+    good.imagesByPage[pid] = [
+      { ...image, blobKey: 'gone' },
+      { ...image, id: 'j', blobKey: 'kept' },
+    ];
+    const corrupt = createNewNote(DEFAULT_SETTINGS, null, 'Corrupt');
+    await quireStorage.saveNote(good);
+    await quireStorage.saveNote(corrupt);
+    fake.unreadableNotes.add(corrupt.id);
+    fake.unreadableBlobs.add('gone');
+    fake.blobs.set('kept', new Uint8Array([1, 2]));
+
+    const entries = unzipSync(await exportFullLibraryBackup());
+    const manifest = JSON.parse(strFromU8(entries['manifest.json']));
+    expect(manifest.notes.map((n: NoteDocument) => n.title)).toEqual(['Good']);
+    expect(entries['blobs/kept']).toEqual(new Uint8Array([1, 2]));
+    expect(getSkippedBackupNotes()).toEqual(['Corrupt']);
+
+    fake.unreadableNotes.add(good.id);
+    await expect(exportFullLibraryBackup()).rejects.toThrow(/Corrupt .qbin/);
   });
 });

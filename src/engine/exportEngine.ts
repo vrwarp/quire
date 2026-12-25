@@ -130,11 +130,54 @@ async function collectBlobsForNotes(notes: NoteDocument[]): Promise<Record<strin
   }
 
   const blobs: Record<string, Uint8Array> = {};
+  const missing: string[] = [];
   for (const key of blobKeys) {
-    const data = await quireStorage.loadBlob(key);
-    if (data) blobs[key] = data;
+    try {
+      const data = await quireStorage.loadBlob(key);
+      if (data) blobs[key] = data;
+      else missing.push(key);
+    } catch (err) {
+      // One unreadable attachment must not stop everything else from being exported
+      missing.push(`${key} (${(err as Error)?.message ?? err})`);
+    }
+  }
+  if (missing.length > 0) {
+    logDiagnostic('error', 'export', `${missing.length} attachment(s) could not be read`, missing.join(', '));
   }
   return blobs;
+}
+
+let skippedBackupNotes: string[] = [];
+
+/** Titles of notes the most recent full-library backup had to leave out because they are unreadable. */
+export function getSkippedBackupNotes(): string[] {
+  return skippedBackupNotes;
+}
+
+/**
+ * Loads every note for a backup. If the bulk read fails (e.g. one corrupt page file), falls back
+ * to reading notes one by one so the healthy ones can still be saved off the device.
+ */
+async function loadNotesForBackup(): Promise<NoteDocument[]> {
+  skippedBackupNotes = [];
+  try {
+    return await quireStorage.loadAllNotes();
+  } catch (bulkErr) {
+    const notes: NoteDocument[] = [];
+    const skipped: string[] = [];
+    for (const summary of await quireStorage.loadNoteSummaries()) {
+      try {
+        const note = await quireStorage.loadNote(summary.id);
+        if (note) notes.push(note);
+      } catch (err) {
+        skipped.push(summary.title);
+        logDiagnostic('error', 'backup', `Note ${summary.id} is unreadable and was left out of the backup`, err);
+      }
+    }
+    if (notes.length === 0) throw bulkErr;
+    skippedBackupNotes = skipped;
+    return notes;
+  }
 }
 
 /**
@@ -350,7 +393,7 @@ export async function exportFullLibraryBackup(
 ): Promise<Uint8Array> {
   onProgress?.(5, 'Reading library catalog…');
   const [notes, folders, settings] = await Promise.all([
-    quireStorage.loadAllNotes(),
+    loadNotesForBackup(),
     quireStorage.loadAllFolders(),
     quireStorage.loadSettings(),
   ]);

@@ -874,6 +874,7 @@ export function App() {
       flushPendingSaves();
       const {
         exportFullLibraryBackup,
+        getSkippedBackupNotes,
         shareOrDownloadFile,
         writeBytesToDirectoryHandle,
       } = await import('./engine/exportEngine');
@@ -900,7 +901,12 @@ export function App() {
         ...settingsRef.current,
         backup: { ...settingsRef.current.backup, lastBackupAt: Date.now() },
       });
-      showToast(`Exported Full-Library Backup (${(bytes.byteLength / 1024).toFixed(1)} KB)`);
+      const skipped = getSkippedBackupNotes();
+      showToast(
+        skipped.length > 0
+          ? `Backup exported WITHOUT ${skipped.length} unreadable note(s): ${skipped.join(', ')}`
+          : `Exported Full-Library Backup (${(bytes.byteLength / 1024).toFixed(1)} KB)`
+      );
     } catch (err) {
       logDiagnostic('error', 'backup', 'Full-library backup failed', err);
       showToast(`Backup failed: ${(err as Error).message}`);
