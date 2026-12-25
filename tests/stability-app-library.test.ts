@@ -1,0 +1,120 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { h, render } from 'preact';
+import type { NoteDocument } from '../src/types';
+
+const { storage, pdf, archive, pwa, editor } = vi.hoisted(() => ({
+  storage: {} as Record<string, ReturnType<typeof vi.fn>>,
+  pdf: { importPdfBytes: vi.fn() },
+  archive: { importQuireArchive: vi.fn(), exportFullLibraryBackup: vi.fn(), shareOrDownloadFile: vi.fn() },
+  pwa: { apply: vi.fn(), notify: null as null | ((c: { applyUpdate: () => void }) => void) },
+  editor: { props: null as null | Record<string, any> },
+}));
+
+vi.mock('../src/engine/storage', async (orig) => ({
+  ...(await orig<typeof import('../src/engine/storage')>()),
+  quireStorage: storage,
+}));
+vi.mock('../src/engine/pdfEngine', () => ({ pdfEngine: pdf }));
+vi.mock('../src/engine/exportEngine', () => archive);
+vi.mock('../src/engine/pwa', () => ({
+  attachOsFileHandlers: vi.fn(),
+  checkForPwaUpdate: vi.fn(),
+  registerQuireServiceWorker: (cb: (c: { applyUpdate: () => void }) => void) => {
+    pwa.notify = cb;
+    return () => {};
+  },
+}));
+vi.mock('../src/components/NoteEditor', () => ({
+  NoteEditor: (props: Record<string, unknown>) => {
+    editor.props = props;
+    return h('div', { id: 'editor-stub' });
+  },
+}));
+
+import { App } from '../src/app';
+import { DEFAULT_SETTINGS, createBlankPage, createNewNote, noteToSummary } from '../src/engine/storage';
+
+let root: HTMLElement;
+let db: Map<string, NoteDocument>;
+const folder = { id: 'fld_1', name: 'Work', parentId: null, color: '#000', createdAt: 1, deletedAt: null };
+
+function deferred<T>() {
+  let resolve!: (v: T) => void;
+  let reject!: (e: Error) => void;
+  const promise = new Promise<T>((a, b) => ((resolve = a), (reject = b)));
+  return { promise, resolve, reject };
+}
+const settle = async (ms = 20) => {
+  await new Promise((r) => setTimeout(r, ms));
+};
+const button = (text: string) =>
+  [...root.querySelectorAll('button')].find(
+    (b) => b.textContent?.includes(text) || b.getAttribute('aria-label')?.includes(text)
+  ) as HTMLButtonElement;
+const pick = (file: File) => {
+  const input = root.querySelector('#input-import-pdf') as HTMLInputElement;
+  Object.defineProperty(input, 'files', { configurable: true, value: [file] });
+  input.dispatchEvent(new Event('change', { bubbles: true }));
+};
+const fileOf = (name: string) =>
+  Object.assign(new File(['x'], name), { arrayBuffer: async () => new ArrayBuffer(1) }) as File;
+const makeNote = (title: string, pages = 1) => {
+  const n = createNewNote(DEFAULT_SETTINGS, null, title);
+  while (n.pages.length < pages) n.pages.push(createBlankPage('lined', 'cream'));
+  db.set(n.id, n);
+  return n;
+};
+async function mount() {
+  root = document.createElement('div');
+  document.body.appendChild(root);
+  render(h(App, null), root);
+  await vi.waitFor(() => expect(root.querySelector('main')).toBeTruthy(), { timeout: 2000 });
+  await settle();
+}
+
+beforeEach(() => {
+  window.history.replaceState(null, '', '/');
+  db = new Map();
+  editor.props = null;
+  vi.clearAllMocks();
+  Object.assign(storage, {
+    init: vi.fn(async () => {}),
+    pauseForLockHandoff: vi.fn(async () => {}),
+    resumeAfterLockHandoff: vi.fn(async () => {}),
+    loadSettings: vi.fn(async () => ({ ...DEFAULT_SETTINGS, hasCompletedOnboarding: true })),
+    saveSettings: vi.fn(async () => {}),
+    loadNoteSummaries: vi.fn(async () => [...db.values()].map(noteToSummary)),
+    loadAllFolders: vi.fn(async () => [folder]),
+    getStorageHealth: vi.fn(async () => null),
+    loadNote: vi.fn(async (id: string) => db.get(id) ?? null),
+    saveNote: vi.fn(async (n: NoteDocument) => void db.set(n.id, n)),
+    saveNoteMetadata: vi.fn(async (n: NoteDocument) => void db.set(n.id, { ...db.get(n.id)!, ...n })),
+    hardDeleteNote: vi.fn(async (id: string) => void db.delete(id)),
+    saveFolder: vi.fn(async () => {}),
+    deleteFolder: vi.fn(async () => {}),
+    deleteBlob: vi.fn(async () => {}),
+    loadThumbnail: vi.fn(async () => null),
+    searchNoteIds: vi.fn(async () => null),
+  });
+});
+
+afterEach(() => {
+  render(null, root);
+  root.remove();
+});
+
+describe('App library stability', () => {
+  it('waits for queued saves to reach disk before applying a PWA update', async () => {
+    await mount();
+    pwa.notify!({ applyUpdate: pwa.apply });
+    await settle();
+    const barrier = deferred<typeof DEFAULT_SETTINGS>();
+    storage.loadSettings.mockReturnValueOnce(barrier.promise);
+    button('Update Now').click();
+    await settle();
+    expect(pwa.apply).not.toHaveBeenCalled();
+    barrier.resolve(DEFAULT_SETTINGS);
+    await settle();
+    expect(pwa.apply).toHaveBeenCalledTimes(1);
+  });
+});

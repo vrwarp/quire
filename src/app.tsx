@@ -995,7 +995,16 @@ export function App() {
       return;
     }
     flushPendingSaves();
-    pwaUpdate.applyUpdate();
+    // The update reloads the page and kills the storage worker. Worker RPCs run strictly in
+    // order, so once this read settles every save queued above has reached disk.
+    showToast('Saving notes before updating…');
+    void quireStorage.loadSettings().then(
+      () => pwaUpdate.applyUpdate(),
+      (err) => {
+        logDiagnostic('error', 'pwa', 'Update postponed: storage did not confirm saves', err);
+        showToast('Update postponed: your latest changes could not be saved yet.');
+      }
+    );
   }, [pwaUpdate, recordingState, showToast, flushPendingSaves]);
 
   const handleCheckForUpdates = useCallback(async () => {
