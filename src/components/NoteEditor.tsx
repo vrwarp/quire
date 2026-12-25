@@ -1528,6 +1528,25 @@ export function NoteEditor({
     sendToWetWorker({ type: 'clear' });
   };
 
+  // Suspending or leaving the note mid-stroke: iPadOS may never deliver the pointerup, so settle the
+  // stroke now. Window capture runs ahead of App's own hidden/pagehide listeners, which flush saves.
+  const settleInterruptedStrokeRef = useRef(settleInterruptedStroke);
+  settleInterruptedStrokeRef.current = settleInterruptedStroke;
+  useEffect(() => {
+    const onHidden = (e: Event) => {
+      if (e.type === 'pagehide' || document.visibilityState === 'hidden') {
+        settleInterruptedStrokeRef.current();
+      }
+    };
+    window.addEventListener('visibilitychange', onHidden, true);
+    window.addEventListener('pagehide', onHidden, true);
+    return () => {
+      window.removeEventListener('visibilitychange', onHidden, true);
+      window.removeEventListener('pagehide', onHidden, true);
+      settleInterruptedStrokeRef.current();
+    };
+  }, []);
+
   /* ============================================================================
      Pointer Input Handling (240 Hz Coalesced + Predicted + Palm Rejection)
      ============================================================================ */

@@ -138,4 +138,33 @@ describe('ink stroke lifecycle', () => {
     // The first line is split in two by the eraser, the recovered stroke survives.
     expect(strokesOf(pageId)).toHaveLength(3);
   });
+
+  it('commits the stroke when the app is backgrounded before the pen lifts', () => {
+    const pageId = mount();
+    fire(slot(), 'pointerdown', 10, 10);
+    fire(slot(), 'pointermove', 40, 40);
+    // Stands in for App's own flush listener: the stroke must already be in the note here.
+    let seenAtFlush = -1;
+    const flush = () => {
+      seenAtFlush = strokesOf(pageId).length;
+    };
+    const hidden = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden');
+    document.addEventListener('visibilitychange', flush);
+    act(() => {
+      document.dispatchEvent(new Event('visibilitychange', { bubbles: true }));
+    });
+    document.removeEventListener('visibilitychange', flush);
+    hidden.mockRestore();
+    expect(seenAtFlush).toBe(1);
+    fire(slot(), 'pointerup', 40, 40);
+    expect(strokesOf(pageId)).toHaveLength(1);
+  });
+
+  it('commits the stroke when the note is closed before the pen lifts', () => {
+    const pageId = mount();
+    fire(slot(), 'pointerdown', 10, 10);
+    fire(slot(), 'pointermove', 40, 40);
+    act(() => render(null, host));
+    expect(strokesOf(pageId)).toHaveLength(1);
+  });
 });
