@@ -55,6 +55,9 @@ let sahPool: any = null;
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 let db: any = null;
 let paused = false;
+// note_id -> notes_fts rowid. `note_id` is UNINDEXED in FTS5, so filtering on it scans every
+// indexed note. Built on first use; dropped with the connection since another tab may write.
+let ftsRowids: Map<string, number> | null = null;
 
 let quireRootDir: FileSystemDirectoryHandle | null = null;
 let pagesDir: FileSystemDirectoryHandle | null = null;
@@ -220,6 +223,25 @@ function closeAllStreamingHandles(): void {
   openAudioHandles.clear();
 }
 
+function getFtsRowids(): Map<string, number> {
+  if (!ftsRowids) {
+    ftsRowids = new Map();
+    const rows: Array<{ rowid: number; note_id: string }> = db.selectObjects(
+      'SELECT rowid, note_id FROM notes_fts'
+    );
+    for (const r of rows) ftsRowids.set(r.note_id, r.rowid);
+  }
+  return ftsRowids;
+}
+
+function deleteNoteFts(noteId: string): void {
+  const rowids = getFtsRowids();
+  const rowid = rowids.get(noteId);
+  if (rowid === undefined) return;
+  db.exec({ sql: 'DELETE FROM notes_fts WHERE rowid = ?', bind: [rowid] });
+  rowids.delete(noteId);
+}
+
 function rebuildNoteFts(noteId: string): void {
   const row = db.selectObject(
     `SELECT n.title, n.tags_json, n.folder_id, f.name AS folder_name
@@ -228,8 +250,10 @@ function rebuildNoteFts(noteId: string): void {
      WHERE n.id = ?`,
     [noteId]
   );
-  db.exec({ sql: 'DELETE FROM notes_fts WHERE note_id = ?', bind: [noteId] });
-  if (!row) return;
+  if (!row) {
+    deleteNoteFts(noteId);
+    return;
+  }
 
   const textRows: Array<{ plain_text: string }> = db.selectObjects(
     'SELECT plain_text FROM page_index WHERE note_id = ?',
@@ -246,10 +270,31 @@ function rebuildNoteFts(noteId: string): void {
     tagsStr = '';
   }
 
+  const title = row.title ?? '';
+  const folderName = row.folder_name ?? '';
+  const rowid = getFtsRowids().get(noteId);
+  if (rowid !== undefined) {
+    // Ink-only autosaves leave the indexed text unchanged: skip the FTS write (and its fsync)
+    const current = db.selectObject(
+      'SELECT title, folder_name, tags, body_text FROM notes_fts WHERE rowid = ?',
+      [rowid]
+    );
+    if (
+      current &&
+      current.title === title &&
+      current.folder_name === folderName &&
+      current.tags === tagsStr &&
+      current.body_text === bodyText
+    ) {
+      return;
+    }
+    deleteNoteFts(noteId);
+  }
   db.exec({
     sql: 'INSERT INTO notes_fts(note_id, title, folder_name, tags, body_text) VALUES (?, ?, ?, ?, ?)',
-    bind: [noteId, row.title ?? '', row.folder_name ?? '', tagsStr, bodyText],
+    bind: [noteId, title, folderName, tagsStr, bodyText],
   });
+  getFtsRowids().set(noteId, Number(db.selectValue('SELECT last_insert_rowid()')));
 }
 
 function rowToSummary(row: Record<string, unknown>): NoteSummary {
@@ -413,6 +458,7 @@ async function handleRpc(method: string, params: Record<string, unknown> = {}): 
       if (db) {
         db.close();
         db = null;
+        ftsRowids = null;
       }
       if (sahPool) {
         sahPool.pauseVfs();
@@ -668,7 +714,7 @@ async function handleRpc(method: string, params: Record<string, unknown> = {}): 
         await deleteOpfsFile(thumbsDir!, `${p.page_id}.webp`);
       }
       db.exec({ sql: 'DELETE FROM page_index WHERE note_id = ?', bind: [noteId] });
-      db.exec({ sql: 'DELETE FROM notes_fts WHERE note_id = ?', bind: [noteId] });
+      deleteNoteFts(noteId);
       db.exec({ sql: 'DELETE FROM notes WHERE id = ?', bind: [noteId] });
       if (!skipGc) {
         await runBlobGc();

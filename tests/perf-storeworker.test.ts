@@ -1,0 +1,234 @@
+// @vitest-environment node
+import { beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { NoteDocument, VectorStroke } from '../src/types';
+
+/**
+ * Drives the real storage worker against real SQLite (in memory) and an in-memory OPFS whose
+ * sync access handles are exclusive per file, like the browser's.
+ */
+const sqlLog: string[] = [];
+let sqlite: { selectObjects: (sql: string, bind?: unknown[]) => Array<Record<string, unknown>> };
+
+vi.mock('@sqlite.org/sqlite-wasm/sqlite3.wasm?url', () => ({ default: 'sqlite3.wasm' }));
+vi.mock('@sqlite.org/sqlite-wasm', async (importOriginal) => {
+  const mod = (await importOriginal()) as { default: () => Promise<{ oo1: { DB: new (f: string) => object } }> };
+  return {
+    default: async () => {
+      const real = await mod.default();
+      class MemoryDb extends real.oo1.DB {
+        constructor() {
+          super(':memory:');
+          sqlite = this as never;
+        }
+        exec(...args: unknown[]) {
+          const a = args[0] as string | { sql: string };
+          sqlLog.push(typeof a === 'string' ? a : a.sql);
+          return (super['exec' as never] as (...x: unknown[]) => unknown).apply(this, args);
+        }
+      }
+      return {
+        installOpfsSAHPoolVfs: async () => ({
+          OpfsSAHPoolDb: MemoryDb,
+          pauseVfs: () => undefined,
+          unpauseVfs: async () => undefined,
+        }),
+      };
+    },
+  };
+});
+
+const opfs = { bytesRead: 0, handlesOpened: 0, maxOpen: 0, open: 0 };
+
+class FakeFile {
+  data = new Uint8Array(0);
+  locked = false;
+  kind = 'file';
+  async createSyncAccessHandle() {
+    await Promise.resolve();
+    if (this.locked) throw new DOMException('locked', 'NoModificationAllowedError');
+    this.locked = true;
+    opfs.handlesOpened++;
+    opfs.maxOpen = Math.max(opfs.maxOpen, ++opfs.open);
+    return {
+      getSize: () => this.data.byteLength,
+      read: (buf: Uint8Array, o?: { at?: number }) => {
+        const part = this.data.subarray(o?.at ?? 0, (o?.at ?? 0) + buf.byteLength);
+        buf.set(part);
+        opfs.bytesRead += part.byteLength;
+        return part.byteLength;
+      },
+      write: (buf: Uint8Array, o?: { at?: number }) => {
+        const at = o?.at ?? 0;
+        const next = new Uint8Array(Math.max(this.data.byteLength, at + buf.byteLength));
+        next.set(this.data);
+        next.set(buf, at);
+        this.data = next;
+        return buf.byteLength;
+      },
+      truncate: (n: number) => {
+        this.data = this.data.slice(0, n);
+      },
+      flush: () => undefined,
+      close: () => {
+        this.locked = false;
+        opfs.open--;
+      },
+    };
+  }
+}
+
+class FakeDir {
+  entries = new Map<string, FakeFile | FakeDir>();
+  async getDirectoryHandle(name: string) {
+    if (!this.entries.has(name)) this.entries.set(name, new FakeDir());
+    return this.entries.get(name) as FakeDir;
+  }
+  async getFileHandle(name: string, o?: { create?: boolean }) {
+    if (!this.entries.has(name)) {
+      if (!o?.create) throw new DOMException('missing', 'NotFoundError');
+      this.entries.set(name, new FakeFile());
+    }
+    return this.entries.get(name) as FakeFile;
+  }
+  async removeEntry(name: string) {
+    if (!this.entries.delete(name)) throw new DOMException('missing', 'NotFoundError');
+  }
+}
+
+const root = new FakeDir();
+const dir = (name: string) => (root.entries.get('quire-v2') as FakeDir).entries.get(name) as FakeDir;
+
+type Rpc = { id: number; ok: boolean; result?: unknown; error?: string };
+const pending = new Map<number, (r: Rpc) => void>();
+let nextId = 0;
+const scope = globalThis as unknown as {
+  self: unknown;
+  onmessage: (ev: { data: unknown }) => void;
+  postMessage: (r: Rpc) => void;
+};
+
+function rpc<T>(method: string, params?: Record<string, unknown>): Promise<T> {
+  const id = ++nextId;
+  return new Promise((resolve, reject) => {
+    pending.set(id, (r) => (r.ok ? resolve(structuredClone(r.result) as T) : reject(new Error(r.error))));
+    scope.onmessage({ data: { id, method, params } });
+  });
+}
+
+function stroke(id: string, pageId: string, points = 4): VectorStroke {
+  return {
+    id,
+    pageId,
+    tool: 'pen',
+    color: '#000000',
+    width: 2,
+    points: Array.from({ length: points }, (_, i) => ({
+      x: i,
+      y: i * 2,
+      pressure: 1,
+      dtMs: i,
+      altitude: 1,
+      azimuth: 0,
+    })),
+    bbox: { minX: 0, minY: 0, maxX: points, maxY: points * 2 },
+  } as VectorStroke;
+}
+
+function makeNote(id: string, pageCount: number, over: Partial<NoteDocument> = {}): NoteDocument {
+  const pages = Array.from({ length: pageCount }, (_, i) => ({
+    pageId: `${id}_p${i}`,
+    orderKey: String(1000 + i),
+    widthPt: 612,
+    heightPt: 792,
+    source: { kind: 'template', template: 'lined', theme: 'cream' },
+  })) as NoteDocument['pages'];
+  const note = {
+    id,
+    title: `Title ${id}`,
+    folderId: null,
+    tags: ['physics'],
+    isFavorite: false,
+    scrollDirection: 'vertical',
+    createdAt: 1,
+    updatedAt: 1,
+    deletedAt: null,
+    pages,
+    strokesByPage: {},
+    textBoxesByPage: {},
+    imagesByPage: {},
+    audioSessions: [],
+    hlc: { ts: 1, counter: 0, deviceId: 'd' },
+  } as NoteDocument;
+  for (const p of pages) {
+    note.strokesByPage[p.pageId] = [stroke(`s_${p.pageId}`, p.pageId)];
+    note.textBoxesByPage[p.pageId] = [
+      { id: `t_${p.pageId}`, pageId: p.pageId, plainText: `text${p.pageId.replace(/_/g, '')}` },
+    ] as never;
+    note.imagesByPage[p.pageId] = [];
+  }
+  return { ...note, ...over };
+}
+
+const ftsWrites = () => sqlLog.filter((q) => /(INSERT INTO|DELETE FROM) notes_fts/.test(q)).length;
+
+beforeAll(async () => {
+  scope.self = globalThis;
+  scope.postMessage = (r) => {
+    pending.get(r.id)?.(r);
+    pending.delete(r.id);
+  };
+  Object.defineProperty(globalThis, 'navigator', {
+    value: { storage: { getDirectory: async () => root } },
+    configurable: true,
+  });
+  await import('../src/workers/storage.worker');
+  await rpc('init');
+});
+
+beforeEach(async () => {
+  for (const { id } of sqlite.selectObjects('SELECT id FROM notes')) {
+    await rpc('hardDeleteNote', { noteId: id });
+  }
+  sqlLog.length = 0;
+  Object.assign(opfs, { bytesRead: 0, handlesOpened: 0, maxOpen: 0, open: 0 });
+});
+
+describe('storage worker full-text index', () => {
+  it('does not rewrite the index on ink-only autosaves', async () => {
+    const note = makeNote('ink', 3);
+    await rpc('saveNote', { note });
+    expect(await rpc('searchNoteIds', { query: 'textinkp1' })).toEqual(['ink']);
+    sqlLog.length = 0;
+
+    const pageId = note.pages[1].pageId;
+    note.strokesByPage[pageId].push(stroke('extra', pageId));
+    await rpc('saveNote', { note: { ...note, updatedAt: 2 }, dirtyPageIds: [pageId] });
+    expect(ftsWrites()).toBe(0);
+    const loaded = await rpc<NoteDocument>('loadNote', { noteId: 'ink' });
+    expect(loaded.strokesByPage[pageId]).toHaveLength(2);
+    expect(loaded.updatedAt).toBe(2);
+  });
+
+  it('keeps exactly one row per note through edits, renames, deletes and a pause', async () => {
+    await rpc('saveNote', { note: makeNote('a', 2) });
+    await rpc('saveNote', { note: makeNote('b', 2) });
+    await rpc('saveNoteMetadata', { summary: { ...makeNote('a', 2), title: 'Renamed' } });
+    expect(await rpc('searchNoteIds', { query: 'renamed' })).toEqual(['a']);
+    expect(await rpc('searchNoteIds', { query: 'textap1' })).toEqual(['a']);
+    expect(await rpc('searchNoteIds', { query: 'title' })).toEqual(['b']);
+
+    const b = makeNote('b', 2);
+    b.textBoxesByPage.b_p0[0].plainText = 'entropy';
+    await rpc('saveNote', { note: b, dirtyPageIds: ['b_p0'] });
+    expect(await rpc('searchNoteIds', { query: 'entropy' })).toEqual(['b']);
+    expect(await rpc('searchNoteIds', { query: 'textbp0' })).toEqual([]);
+    const count = 'SELECT note_id, COUNT(*) AS c FROM notes_fts GROUP BY note_id ORDER BY note_id';
+    expect(sqlite.selectObjects(count)).toEqual([
+      { note_id: 'a', c: 1 },
+      { note_id: 'b', c: 1 },
+    ]);
+
+    await rpc('hardDeleteNote', { noteId: 'a' });
+    expect(sqlite.selectObjects(count)).toEqual([{ note_id: 'b', c: 1 }]);
+  });
+});
