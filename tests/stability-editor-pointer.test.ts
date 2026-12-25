@@ -317,6 +317,35 @@ describe('lasso gesture lifecycle', () => {
     expect(errors).toEqual([]);
   });
 
+  it('draws a new marquee on another page after a drag lost its pointerup', () => {
+    mount();
+    const line = (index: number) => {
+      fire(slot(index), 'pointerdown', 50, 50);
+      fire(slot(index), 'pointermove', 60, 50);
+      fire(slot(index), 'pointerup', 60, 50);
+    };
+    const lasso = (index: number, pointerId: number) => {
+      fire(slot(index), 'pointerdown', 40, 40, { pointerId });
+      fire(slot(index), 'pointermove', 80, 40, { pointerId });
+      fire(slot(index), 'pointermove', 80, 70, { pointerId });
+      fire(slot(index), 'pointermove', 40, 70, { pointerId });
+      fire(slot(index), 'pointerup', 40, 70, { pointerId });
+    };
+    line(0);
+    line(1);
+    click('[aria-label="Lasso Tool"]');
+    lasso(0, 21);
+    fire(slot(0), 'pointerdown', 55, 50, { pointerId: 22 }); // grabs the selection, never lifts
+    lasso(1, 23);
+    const second = current.pages[1].pageId;
+    const x = strokesOf(second)[0].points[0].x;
+    fire(slot(1), 'pointerdown', 55, 50, { pointerId: 24 });
+    fire(slot(1), 'pointermove', 105, 50, { pointerId: 24 });
+    fire(slot(1), 'pointerup', 105, 50, { pointerId: 24 });
+    // The selection on the second page exists and follows the pen (grabbed by a corner handle).
+    expect(strokesOf(second)[0].points[0].x).not.toBe(x);
+  });
+
   it('does not move the selection when a pinch starts on top of it', () => {
     const pageId = mount({ fingerDrawMode: true });
     fire(slot(), 'pointerdown', 50, 50);

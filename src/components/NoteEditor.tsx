@@ -2203,6 +2203,8 @@ export function NoteEditor({
       }
       lassoWindowCleanupRef.current?.();
       lassoWindowCleanupRef.current = null;
+      // A drag that lost its pointerup on another page would otherwise swallow this marquee.
+      lassoDragRef.current.active = false;
       setLassoPageId(page.pageId);
       setLassoStrokeIds([]);
       lassoPolygonRef.current = [{ x: xPt, y: yPt }];
