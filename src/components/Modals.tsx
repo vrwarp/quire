@@ -1,4 +1,5 @@
-import { useEffect, useState } from 'preact/hooks';
+import { memo } from 'preact/compat';
+import { useEffect, useRef, useState } from 'preact/hooks';
 import {
   ArrowDown,
   ArrowUp,
@@ -22,6 +23,7 @@ import type {
   AppSettings,
   NightCanvasMode,
   NoteDocument,
+  PageDescriptor,
   PaperTemplate,
   PaperTheme,
   ScrollDirection,
@@ -145,6 +147,134 @@ export function WelcomeSheet({
 /* ============================================================================
    2. Page Manager Modal (CUJ 3 / FR-PDF-04 / FR-INK-07) with Cached Thumbnails
    ============================================================================ */
+interface PageCardActions {
+  onClose: () => void;
+  onJumpToPage: (index: number) => void;
+  onDuplicatePage: (index: number) => void;
+  onMovePage: (fromIndex: number, toIndex: number) => void;
+  onDeletePage: (index: number) => void;
+}
+
+/**
+ * Memoized so a page operation, toolbar select or parent re-render only touches the cards that
+ * changed. Handlers are read through a ref because the parent recreates them on every render.
+ */
+const PageThumbCard = memo(function PageThumbCard({
+  page,
+  index,
+  isActive,
+  isLast,
+  canDelete,
+  strokeCount,
+  thumbUrl,
+  actionsRef,
+}: {
+  page: PageDescriptor;
+  index: number;
+  isActive: boolean;
+  isLast: boolean;
+  canDelete: boolean;
+  strokeCount: number;
+  thumbUrl: string | undefined;
+  actionsRef: { readonly current: PageCardActions };
+}) {
+  const { source } = page;
+  const previewCls =
+    source.kind === 'template'
+      ? `paper-theme-${source.theme} paper-tpl-${source.template}`
+      : 'paper-theme-light';
+  const previewBg =
+    !thumbUrl && source.kind === 'template' && source.template !== 'blank'
+      ? getPaperTemplateSvgDataUri(source.template, source.theme, page.widthPt, page.heightPt)
+      : undefined;
+  return (
+    <div class={`page-thumb-card ${isActive ? 'active' : ''}`}>
+      <div
+        class={`page-thumb-preview ${previewCls}`}
+        style={{ cursor: 'pointer', backgroundImage: previewBg, position: 'relative', overflow: 'hidden' }}
+        onClick={() => {
+          actionsRef.current.onJumpToPage(index);
+          actionsRef.current.onClose();
+        }}
+      >
+        {thumbUrl && (
+          <img
+            src={thumbUrl}
+            alt={`Page ${index + 1} preview`}
+            style={{
+              position: 'absolute',
+              inset: 0,
+              width: '100%',
+              height: '100%',
+              objectFit: 'cover',
+            }}
+          />
+        )}
+        <span style={{ position: 'relative', zIndex: 1 }}>
+          {source.kind === 'pdf' ? `PDF p.${source.pdfPageNumber}` : `${source.template}`}
+          {strokeCount > 0 ? ` · ${strokeCount} ink` : ''}
+        </span>
+      </div>
+      <div
+        style={{
+          display: 'flex',
+          alignItems: 'center',
+          justifyContent: 'space-between',
+          fontSize: '12px',
+          fontWeight: 600,
+        }}
+      >
+        <span>Page {index + 1}</span>
+        <div style={{ display: 'flex', gap: '2px' }}>
+          <button
+            type="button"
+            class="btn-icon"
+            style={{ width: '24px', height: '24px' }}
+            disabled={index === 0}
+            title="Move earlier"
+            aria-label={`Move page ${index + 1} earlier`}
+            onClick={() => actionsRef.current.onMovePage(index, index - 1)}
+          >
+            <ArrowUp size={13} />
+          </button>
+          <button
+            type="button"
+            class="btn-icon"
+            style={{ width: '24px', height: '24px' }}
+            disabled={isLast}
+            title="Move later"
+            aria-label={`Move page ${index + 1} later`}
+            onClick={() => actionsRef.current.onMovePage(index, index + 1)}
+          >
+            <ArrowDown size={13} />
+          </button>
+          <button
+            type="button"
+            class="btn-icon"
+            style={{ width: '24px', height: '24px' }}
+            title="Duplicate page"
+            aria-label={`Duplicate page ${index + 1}`}
+            onClick={() => actionsRef.current.onDuplicatePage(index)}
+          >
+            <Copy size={13} />
+          </button>
+          <button
+            type="button"
+            class="btn-icon"
+            style={{ width: '24px', height: '24px', color: 'var(--danger)' }}
+            disabled={!canDelete}
+            title="Delete page"
+            aria-label={`Delete page ${index + 1}`}
+            onClick={() => actionsRef.current.onDeletePage(index)}
+          >
+            <Trash2 size={13} />
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+});
+
 export function PageManagerModal({
   note,
   activePageIndex,
@@ -174,6 +304,15 @@ export function PageManagerModal({
   const [newTpl, setNewTpl] = useState<PaperTemplate>('lined');
   const [newTheme, setNewTheme] = useState<PaperTheme>('cream');
   const [thumbUrls, setThumbUrls] = useState<Record<string, string>>({});
+  const actions: PageCardActions = {
+    onClose,
+    onJumpToPage,
+    onDuplicatePage,
+    onMovePage,
+    onDeletePage,
+  };
+  const actionsRef = useRef(actions);
+  actionsRef.current = actions;
 
   useEffect(() => {
     let active = true;
@@ -277,109 +416,19 @@ export function PageManagerModal({
         </div>
 
         <div class="page-manager-grid">
-          {note.pages.map((p, idx) => {
-            const strokeCount = note.strokesByPage[p.pageId]?.length ?? 0;
-            const thumbUrl = thumbUrls[p.pageId];
-            const previewCls =
-              p.source.kind === 'template'
-                ? `paper-theme-${p.source.theme} paper-tpl-${p.source.template}`
-                : 'paper-theme-light';
-            const previewBg =
-              !thumbUrl && p.source.kind === 'template' && p.source.template !== 'blank'
-                ? getPaperTemplateSvgDataUri(p.source.template, p.source.theme, p.widthPt, p.heightPt)
-                : undefined;
-            return (
-              <div
-                key={p.pageId}
-                class={`page-thumb-card ${idx === activePageIndex ? 'active' : ''}`}
-              >
-                <div
-                  class={`page-thumb-preview ${previewCls}`}
-                  style={{ cursor: 'pointer', backgroundImage: previewBg, position: 'relative', overflow: 'hidden' }}
-                  onClick={() => {
-                    onJumpToPage(idx);
-                    onClose();
-                  }}
-                >
-                  {thumbUrl && (
-                    <img
-                      src={thumbUrl}
-                      alt={`Page ${idx + 1} preview`}
-                      style={{
-                        position: 'absolute',
-                        inset: 0,
-                        width: '100%',
-                        height: '100%',
-                        objectFit: 'cover',
-                      }}
-                    />
-                  )}
-                  <span style={{ position: 'relative', zIndex: 1 }}>
-                    {p.source.kind === 'pdf'
-                      ? `PDF p.${p.source.pdfPageNumber}`
-                      : `${p.source.template}`}
-                    {strokeCount > 0 ? ` · ${strokeCount} ink` : ''}
-                  </span>
-                </div>
-                <div
-                  style={{
-                    display: 'flex',
-                    alignItems: 'center',
-                    justifyContent: 'space-between',
-                    fontSize: '12px',
-                    fontWeight: 600,
-                  }}
-                >
-                  <span>Page {idx + 1}</span>
-                  <div style={{ display: 'flex', gap: '2px' }}>
-                    <button
-                      type="button"
-                      class="btn-icon"
-                      style={{ width: '24px', height: '24px' }}
-                      disabled={idx === 0}
-                      title="Move earlier"
-                      aria-label={`Move page ${idx + 1} earlier`}
-                      onClick={() => onMovePage(idx, idx - 1)}
-                    >
-                      <ArrowUp size={13} />
-                    </button>
-                    <button
-                      type="button"
-                      class="btn-icon"
-                      style={{ width: '24px', height: '24px' }}
-                      disabled={idx === note.pages.length - 1}
-                      title="Move later"
-                      aria-label={`Move page ${idx + 1} later`}
-                      onClick={() => onMovePage(idx, idx + 1)}
-                    >
-                      <ArrowDown size={13} />
-                    </button>
-                    <button
-                      type="button"
-                      class="btn-icon"
-                      style={{ width: '24px', height: '24px' }}
-                      title="Duplicate page"
-                      aria-label={`Duplicate page ${idx + 1}`}
-                      onClick={() => onDuplicatePage(idx)}
-                    >
-                      <Copy size={13} />
-                    </button>
-                    <button
-                      type="button"
-                      class="btn-icon"
-                      style={{ width: '24px', height: '24px', color: 'var(--danger)' }}
-                      disabled={note.pages.length <= 1}
-                      title="Delete page"
-                      aria-label={`Delete page ${idx + 1}`}
-                      onClick={() => onDeletePage(idx)}
-                    >
-                      <Trash2 size={13} />
-                    </button>
-                  </div>
-                </div>
-              </div>
-            );
-          })}
+          {note.pages.map((p, idx) => (
+            <PageThumbCard
+              key={p.pageId}
+              page={p}
+              index={idx}
+              isActive={idx === activePageIndex}
+              isLast={idx === note.pages.length - 1}
+              canDelete={note.pages.length > 1}
+              strokeCount={note.strokesByPage[p.pageId]?.length ?? 0}
+              thumbUrl={thumbUrls[p.pageId]}
+              actionsRef={actionsRef}
+            />
+          ))}
         </div>
       </div>
     </div>
