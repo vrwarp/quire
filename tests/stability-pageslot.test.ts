@@ -221,3 +221,13 @@ describe('PageSlot high-zoom sub-tile', () => {
     expect(subCanvas().style.display).toBe('none');
   });
 });
+
+describe('PageSlot canvas memory', () => {
+  it('releases every canvas backing store when the page scrolls out of the window', async () => {
+    await show({ strokes: [stroke('h1'), stroke('p1', 'pen')] });
+    const canvases = [...host.querySelectorAll('canvas')];
+    expect(canvases.filter((c) => c.width > 100)).toHaveLength(3);
+    await show({ strokes: [stroke('h1'), stroke('p1', 'pen')], isVisible: false });
+    expect(canvases.map((c) => c.width * c.height)).toEqual([0, 0, 0, 0]);
+  });
+});

@@ -349,6 +349,26 @@ export function PageSlot({
     compositeSubTileWithHighlighters,
   ]);
 
+  // WebKit frees a detached canvas' backing store only when it is garbage collected. Paging through
+  // a long note would pile up ~36 MB per page until Safari's canvas memory limit is hit and
+  // getContext() starts returning null (blank ink), so release the pixels as the page leaves.
+  useLayoutEffect(() => {
+    if (!isVisible) return;
+    const canvases = [
+      pdfCanvasRef.current,
+      pdfSubTileCanvasRef.current,
+      hlCanvasRef.current,
+      penCanvasRef.current,
+    ];
+    return () => {
+      for (const canvas of canvases) {
+        if (!canvas) continue;
+        canvas.width = 0;
+        canvas.height = 0;
+      }
+    };
+  }, [isVisible]);
+
   // Synchronously commit Dry Highlighter + Dry Pen updates BEFORE the next browser paint frame
   // (avoids Preact useEffect's rAF + setTimeout 2-frame blink and skips untouched layers in O(1))
   useLayoutEffect(() => {
