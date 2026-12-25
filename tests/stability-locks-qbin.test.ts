@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { WindowLockCoordinator } from '../src/engine/windowLock';
 import { decodeLatestWalFrame, encodePageQbin, encodeWalFrame } from '../src/engine/qbin';
-import { mergeNoteVersions, withFreshPageIds } from '../src/engine/syncEngine';
+import { mergeNoteVersions, tickHLC, withFreshPageIds } from '../src/engine/syncEngine';
 import { DEFAULT_SETTINGS, createNewNote } from '../src/engine/storage';
 import type { HLC, NoteDocument, PagePayload, VectorStroke } from '../src/types';
 
@@ -266,5 +266,16 @@ describe('mergeNoteVersions never drops ink', () => {
     // Same device, strokes erased since the backup: not a conflict.
     const erased = version({ ts: 3000 }, { [p1]: [] });
     expect(mergeNoteVersions(erased, older)).toEqual({ merged: erased, conflictCopy: null });
+  });
+
+  it('survives missing or malformed clocks and page maps from an archive', () => {
+    for (const bad of [undefined, null, {}, { ts: 'x', counter: null }]) {
+      expect(tickHLC(bad as never, 500)).toMatchObject({ ts: 500, counter: 0 });
+    }
+    const local = version({}, { [p1]: ['a'] });
+    const broken = { ...version({}, { [p1]: ['b'] }), hlc: undefined } as unknown as NoteDocument;
+    expect(mergeNoteVersions(local, broken).conflictCopy?.strokesByPage[p1][0].id).toBe('b');
+    const bare = { ...local, strokesByPage: undefined, hlc: null } as unknown as NoteDocument;
+    expect(mergeNoteVersions(local, bare)).toEqual({ merged: local, conflictCopy: null });
   });
 });
