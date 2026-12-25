@@ -311,7 +311,8 @@ const PageSlotBody = memo(function PageSlotBody({
   } | null>(null);
 
   const [pdfLinks, setPdfLinks] = useState<PdfLinkAnnotation[]>([]);
-  const [imageUrls, setImageUrls] = useState<Record<string, string>>({});
+  const imageUrlsRef = useRef(new Map<string, string>());
+  const [, setImageUrlsEpoch] = useState(0);
 
   const paperTheme: PaperTheme = effectivePaperTheme;
   const paperClass =
@@ -622,30 +623,43 @@ const PageSlotBody = memo(function PageSlotBody({
     compositePdfWithHighlighters,
   ]);
 
-  // Load object URLs for embedded images
+  // Load object URLs for embedded images, once per blob: cropping or adding an image must not re-read
+  // and re-decode the others
   useEffect(() => {
-    if (!isVisible || images.length === 0) return;
+    const urls = imageUrlsRef.current;
+    const wanted = new Set(isVisible ? images.map((img) => img.blobKey) : []);
+    for (const [key, url] of urls) {
+      if (!wanted.has(key)) {
+        URL.revokeObjectURL(url);
+        urls.delete(key);
+      }
+    }
+    const missing = [...wanted].filter((key) => !urls.has(key));
+    if (missing.length === 0) return;
     let active = true;
-    const created: string[] = [];
 
     void (async () => {
-      const next: Record<string, string> = {};
-      for (const img of images) {
-        const bytes = await quireStorage.loadBlob(img.blobKey);
-        if (bytes && active) {
-          const url = URL.createObjectURL(new Blob([new Uint8Array(bytes)]));
-          created.push(url);
-          next[img.id] = url;
-        }
+      for (const key of missing) {
+        const bytes = await quireStorage.loadBlob(key);
+        if (!active) return;
+        if (!bytes) continue;
+        urls.set(key, URL.createObjectURL(new Blob([bytes as Uint8Array<ArrayBuffer>])));
+        setImageUrlsEpoch((n) => n + 1);
       }
-      if (active) setImageUrls(next);
     })();
 
     return () => {
       active = false;
-      created.forEach((u) => URL.revokeObjectURL(u));
     };
   }, [isVisible, images]);
+
+  useEffect(() => {
+    const urls = imageUrlsRef.current;
+    return () => {
+      urls.forEach((url) => URL.revokeObjectURL(url));
+      urls.clear();
+    };
+  }, []);
 
   const drawingActive = activeTool !== 'pan' && activeTool !== 'text' && fingerDrawMode;
 
@@ -723,7 +737,7 @@ const PageSlotBody = memo(function PageSlotBody({
 
           {/* Embedded Croppable Images (FR-PDF-03) */}
           {images.map((img) => {
-            const url = imageUrls[img.id];
+            const url = imageUrlsRef.current.get(img.blobKey);
             const isSel = selectedImageId === img.id;
             const cropW = Math.max(0.1, img.crop.w);
             const cropH = Math.max(0.1, img.crop.h);

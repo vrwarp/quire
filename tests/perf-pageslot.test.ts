@@ -1,7 +1,7 @@
 import { h, render } from 'preact';
 import { act } from 'preact/test-utils';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { PageDescriptor, VectorStroke } from '../src/types';
+import type { ImageItem, PageDescriptor, VectorStroke } from '../src/types';
 
 const calls = vi.hoisted(() => ({
   pen: [] as string[][],
@@ -29,6 +29,7 @@ vi.mock('../src/engine/canvasRenderer', async (importActual) => {
 });
 
 const { PageSlot } = await import('../src/components/PageSlot');
+const { quireStorage } = await import('../src/engine/storage');
 
 const page: PageDescriptor = {
   pageId: 'pg',
@@ -64,7 +65,7 @@ const base = {
   fingerDrawMode: false,
   strokes: [] as VectorStroke[],
   textBoxes: [],
-  images: [],
+  images: [] as ImageItem[],
   hiddenStrokeIds: new Set<string>(),
   selectedTextBoxId: null,
   selectedImageId: null,
@@ -162,5 +163,29 @@ describe('PageSlot dry layer redraw bounds', () => {
     expect(calls.pen).toEqual([['s1']]);
     update({ strokes, replaySessionId: 'rec', replayTimeMs: 500 });
     expect(calls.pen).toEqual([['s1']]);
+  });
+
+  it('loads each embedded image blob once across crop edits and revokes its URL when hidden', async () => {
+    const load = vi.spyOn(quireStorage, 'loadBlob').mockResolvedValue(new Uint8Array([1, 2, 3]));
+    let n = 0;
+    URL.createObjectURL = vi.fn(() => `blob:${++n}`);
+    URL.revokeObjectURL = vi.fn();
+    const img = (id: string, w: number): ImageItem =>
+      ({ id, blobKey: `blob_${id}`, x: 0, y: 0, width: 10, height: 10, crop: { x: 0, y: 0, w, h: 1 } }) as ImageItem;
+    const srcs = () => [...host.querySelectorAll('img')].map((el) => el.getAttribute('src'));
+    const settle = () => act(async () => void (await new Promise((r) => setTimeout(r, 0))));
+
+    update({ images: [img('a', 1)] });
+    await settle();
+    expect(srcs()).toEqual(['blob:1']);
+    update({ images: [img('a', 0.76), img('b', 1)] });
+    await settle();
+    expect(srcs()).toEqual(['blob:1', 'blob:2']);
+    expect(load).toHaveBeenCalledTimes(2);
+    expect(URL.revokeObjectURL).not.toHaveBeenCalled();
+    update({ images: [img('b', 1)] });
+    expect(URL.revokeObjectURL).toHaveBeenCalledWith('blob:1');
+    update({ images: [img('b', 1)], isVisible: false });
+    expect(URL.revokeObjectURL).toHaveBeenCalledWith('blob:2');
   });
 });
