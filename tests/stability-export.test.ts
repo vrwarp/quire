@@ -70,7 +70,7 @@ vi.mock('../src/engine/storage', async (importOriginal) => {
   return { ...original, quireStorage };
 });
 
-import { importQuireArchive } from '../src/engine/exportEngine';
+import { exportNoteToQuireBundle, importQuireArchive } from '../src/engine/exportEngine';
 import { DEFAULT_SETTINGS, createNewNote, quireStorage } from '../src/engine/storage';
 
 function stroke(id: string, pageId: string): VectorStroke {
@@ -165,5 +165,31 @@ describe('ExportWorker archive round-trip', () => {
     expect(() => unzipArchive(good.subarray(0, good.length - 30))).toThrow(/damaged or incomplete/);
     expect(() => unzipArchive(new Uint8Array(0))).toThrow(/damaged or incomplete/);
     expect(() => unzipArchive(zipSync({ '../evil': strToU8('x') }))).toThrow(/Unsafe archive entry/);
+  });
+});
+
+describe('ExportWorker failure', () => {
+  it('rejects the pending export when the worker dies and starts a new worker next time', async () => {
+    const workers: Array<{ onerror?: (ev: { message: string }) => void; terminate: () => void }> = [];
+    class DeadWorker {
+      onerror?: (ev: { message: string }) => void;
+      terminate = vi.fn();
+      constructor() {
+        workers.push(this);
+      }
+      postMessage(): void {
+        setTimeout(() => this.onerror?.({ message: 'Failed to load script' }), 0);
+      }
+    }
+    vi.stubGlobal('Worker', DeadWorker);
+    try {
+      const note = createNewNote(DEFAULT_SETTINGS, null, 'N');
+      await expect(exportNoteToQuireBundle(note)).rejects.toThrow(/Export worker failed/);
+      await expect(exportNoteToQuireBundle(note)).rejects.toThrow(/Export worker failed/);
+      expect(workers).toHaveLength(2);
+      expect(workers[0].terminate).toHaveBeenCalled();
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 });

@@ -37,11 +37,12 @@ const pendingExportRpc = new Map<
 function getExportWorker(): Worker | null {
   if (typeof Worker === 'undefined') return null;
   if (!exportWorker) {
-    exportWorker = new Worker(new URL('../workers/export.worker.ts', import.meta.url), {
+    const worker = new Worker(new URL('../workers/export.worker.ts', import.meta.url), {
       type: 'module',
       name: 'quire-export-worker',
     });
-    exportWorker.onmessage = (ev: MessageEvent<ExportWorkerResponse>) => {
+    exportWorker = worker;
+    worker.onmessage = (ev: MessageEvent<ExportWorkerResponse>) => {
       const { id, ok, progress, result, error } = ev.data;
       const entry = pendingExportRpc.get(id);
       if (!entry) return;
@@ -53,9 +54,20 @@ function getExportWorker(): Worker | null {
       if (ok) entry.resolve(result);
       else entry.reject(new Error(error || 'ExportWorker error'));
     };
-    exportWorker.onerror = (ev) => {
-      logDiagnostic('error', 'export.worker', 'ExportWorker runtime error', ev.message);
+    const failWorker = (detail: string): void => {
+      logDiagnostic('error', 'export.worker', 'ExportWorker runtime error', detail);
+      if (exportWorker !== worker) return;
+      // The failed worker will never answer: settle its callers and start fresh next time
+      exportWorker = null;
+      worker.terminate();
+      const stranded = [...pendingExportRpc.values()];
+      pendingExportRpc.clear();
+      for (const entry of stranded) {
+        entry.reject(new Error(`Export worker failed: ${detail || 'could not start'}`));
+      }
     };
+    worker.onerror = (ev) => failWorker(ev.message);
+    worker.onmessageerror = () => failWorker('unreadable response');
   }
   return exportWorker;
 }
@@ -77,7 +89,12 @@ function callExportWorker<T>(
       reject,
       onProgress,
     });
-    worker.postMessage({ id, method, params } satisfies ExportWorkerRequest, transfer);
+    try {
+      worker.postMessage({ id, method, params } satisfies ExportWorkerRequest, transfer);
+    } catch (err) {
+      pendingExportRpc.delete(id);
+      reject(err as Error);
+    }
   });
 }
 
