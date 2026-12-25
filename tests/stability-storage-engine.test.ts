@@ -405,3 +405,19 @@ describe('fallback session recovery', () => {
     expect(idb.stores.meta.size).toBe(0);
   });
 });
+
+describe('normalizeLoadedSettings', () => {
+  it('replaces null or mistyped values the editor reads on every render', async () => {
+    const { normalizeLoadedSettings, DEFAULT_SETTINGS } = await freshStorage();
+    const out = normalizeLoadedSettings({
+      penColorPresets: null,
+      highlighterColorPresets: 'yellow',
+      audioPreRollMs: null,
+      predictionLookaheadMs: 'x',
+    });
+    expect(out.penColorPresets).toEqual(DEFAULT_SETTINGS.penColorPresets);
+    expect(out.highlighterColorPresets).toEqual(DEFAULT_SETTINGS.highlighterColorPresets);
+    expect(out.audioPreRollMs).toBe(DEFAULT_SETTINGS.audioPreRollMs);
+    expect(out.predictionLookaheadMs).toBe(DEFAULT_SETTINGS.predictionLookaheadMs);
+  });
+});

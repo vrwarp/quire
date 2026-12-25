@@ -157,7 +157,7 @@ export function noteToSummary(note: NoteDocument): NoteSummary {
 }
 
 export function normalizeLoadedSettings(stored: Record<string, unknown> | null | undefined): AppSettings {
-  if (!stored) {
+  if (!stored || typeof stored !== 'object') {
     return {
       ...DEFAULT_SETTINGS,
       toolPresets: cloneDefaultToolPresets(),
@@ -199,6 +199,14 @@ export function normalizeLoadedSettings(stored: Record<string, unknown> | null |
       ? cleanStored.tapGestureTiming
       : DEFAULT_SETTINGS.tapGestureTiming;
 
+  // The editor slices these lists on every render, so a null or mistyped value would crash it
+  const colorList = (value: unknown, fallback: readonly string[]): string[] => {
+    const colors = Array.isArray(value) ? value.filter((c) => typeof c === 'string') : [];
+    return colors.length > 0 ? colors : [...fallback];
+  };
+  const finite = (value: unknown, fallback: number): number =>
+    typeof value === 'number' && Number.isFinite(value) ? value : fallback;
+
   const rawBackup = (stored.backup as Record<string, unknown> | undefined) ?? {};
   return {
     ...DEFAULT_SETTINGS,
@@ -209,6 +217,16 @@ export function normalizeLoadedSettings(stored: Record<string, unknown> | null |
     tapGestureTiming,
     toolPresets,
     activePresetId: activePreset.id,
+    penColorPresets: colorList(cleanStored.penColorPresets, CURATED_PEN_COLORS),
+    highlighterColorPresets: colorList(
+      cleanStored.highlighterColorPresets,
+      CURATED_HIGHLIGHTER_COLORS
+    ),
+    predictionLookaheadMs: finite(
+      cleanStored.predictionLookaheadMs,
+      DEFAULT_SETTINGS.predictionLookaheadMs
+    ),
+    audioPreRollMs: finite(cleanStored.audioPreRollMs, DEFAULT_SETTINGS.audioPreRollMs),
     showTelemetryHud:
       typeof cleanStored.showTelemetryHud === 'boolean' ? cleanStored.showTelemetryHud : false,
     recordInputTrace:
