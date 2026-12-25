@@ -4,7 +4,9 @@ import {
   buildStrokeOutlineCoords,
   computeBBox,
   densifyStrokePoints,
+  hitTestStroke,
   pointInPolygon,
+  pointToSegmentDistSq,
   strokeHalfWidth,
   strokeInLasso,
 } from '../src/engine/inkMath';
@@ -320,5 +322,36 @@ describe('inkMath performance rewrites stay equivalent', () => {
       }
     }
     expect(selected).toBeGreaterThan(200);
+  });
+
+  it('hit-tests the same strokes when segments are rejected by the probe box first', () => {
+    const rnd = makeRandom(31);
+    let hits = 0;
+    for (let k = 0; k < 8000; k++) {
+      // Integer coordinates make exact tangents (distance === radius) common
+      const pts = randomStroke(rnd, 1 + (k % 25), STEPS[k % 4], true).map((p) => ({
+        ...p,
+        x: k % 2 === 0 ? p.x / 4 : Math.round(p.x / 4),
+        y: k % 2 === 0 ? p.y / 4 : Math.round(p.y / 4),
+      }));
+      const stroke = makeStroke(pts, 2 + (k % 6));
+      const x = Math.round(rnd() * 150);
+      const y = Math.round(rnd() * 200);
+      const radius = 2 + (k % 20);
+      const r = radius + stroke.width * 0.5;
+      const { minX, minY, maxX, maxY } = stroke.bbox;
+      const want =
+        x >= minX - r &&
+        x <= maxX + r &&
+        y >= minY - r &&
+        y <= maxY + r &&
+        pts.some((a, i) => {
+          const b = pts[i + 1] ?? (pts.length === 1 ? a : null);
+          return b !== null && pointToSegmentDistSq(x, y, a.x, a.y, b.x, b.y) <= r * r;
+        });
+      expect(hitTestStroke(stroke, x, y, radius)).toBe(want);
+      if (want) hits++;
+    }
+    expect(hits).toBeGreaterThan(200);
   });
 });

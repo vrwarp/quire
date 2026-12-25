@@ -416,6 +416,9 @@ export function buildStrokeOutline(
   return { left, right };
 }
 
+/** Keeps the bounding-box rejects below conservative against rounding in the exact circle tests. */
+const PROBE_SLACK = 1e-6;
+
 /**
  * Hit-tests a stroke against a circular probe (eraser or audio tap-to-seek).
  */
@@ -436,10 +439,29 @@ export function hitTestStroke(stroke: VectorStroke, x: number, y: number, radius
     const dy = y - pts[0].y;
     return dx * dx + dy * dy <= rSq;
   }
-  for (let i = 0; i < pts.length - 1; i++) {
-    if (pointToSegmentDistSq(x, y, pts[i].x, pts[i].y, pts[i + 1].x, pts[i + 1].y) <= rSq) {
-      return true;
+  if (pts.length === 0) return false;
+  // Most segments of a stroke under the eraser lie wholly beyond one side of the probe's box
+  const x0 = x - r - PROBE_SLACK;
+  const x1 = x + r + PROBE_SLACK;
+  const y0 = y - r - PROBE_SLACK;
+  const y1 = y + r + PROBE_SLACK;
+  let a = pts[0];
+  let ax = a.x;
+  for (let i = 1; i < pts.length; i++) {
+    const b = pts[i];
+    const bx = b.x;
+    if (!((ax < x0 && bx < x0) || (ax > x1 && bx > x1))) {
+      const ay = a.y;
+      const by = b.y;
+      if (
+        !((ay < y0 && by < y0) || (ay > y1 && by > y1)) &&
+        pointToSegmentDistSq(x, y, ax, ay, bx, by) <= rSq
+      ) {
+        return true;
+      }
     }
+    a = b;
+    ax = bx;
   }
   return false;
 }
