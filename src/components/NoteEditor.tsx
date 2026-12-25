@@ -1328,6 +1328,8 @@ export function NoteEditor({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [performUndo, performRedo]);
 
+  const thumbPendingRef = useRef(new Map<string, () => void>());
+
   // Built outside mutatePageStrokes on purpose: closures sharing a scope share their captured
   // variables, so an inline version would pin `before`/`after` on the Add stroke entries too.
   const snapshotCommand = (
@@ -1395,6 +1397,14 @@ export function NoteEditor({
         const targetPageDesc = nextPages.find((p) => p.pageId === pageId);
         if (targetPageDesc) {
           window.clearTimeout(thumbTimerRef.current);
+          // Kept per page: a deferred refresh must survive a later edit on another page.
+          thumbPendingRef.current.set(pageId, () => {
+            void generateAndCacheThumbnail(
+              targetPageDesc,
+              nextStrokesByPage[pageId] ?? [],
+              nextTextBoxesByPage[pageId] ?? []
+            );
+          });
           const refreshThumb = () => {
             // Redrawing a dense page here would drop frames under a stroke, erase or lasso still
             // in contact: wait for a quiet moment.
@@ -1406,11 +1416,8 @@ export function NoteEditor({
               thumbTimerRef.current = window.setTimeout(refreshThumb, 900);
               return;
             }
-            void generateAndCacheThumbnail(
-              targetPageDesc,
-              nextStrokesByPage[pageId] ?? [],
-              nextTextBoxesByPage[pageId] ?? []
-            );
+            thumbPendingRef.current.forEach((run) => run());
+            thumbPendingRef.current.clear();
           };
           thumbTimerRef.current = window.setTimeout(refreshThumb, 900);
         }
