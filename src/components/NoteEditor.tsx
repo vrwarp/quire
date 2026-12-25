@@ -107,6 +107,8 @@ const DOUBLE_TAP_PEN_QUIET_MS = 1000;
 const ZOOM_SETTLE_MS = 200;
 /** How often playback refreshes the timeline UI; the ink replay itself runs every tick. */
 const PLAYBACK_UI_INTERVAL_MS = 100;
+/** Pages whose stroke index is kept: the visible ones plus a few to come back to. */
+const MAX_SPATIAL_INDEXES = 8;
 /** Minimum time between updates of the live ink latency badge. */
 const TELEMETRY_BADGE_INTERVAL_MS = 250;
 
@@ -319,11 +321,14 @@ export function NoteEditor({
   layoutOffsetsRef.current = layoutOffsets;
 
   const getSpatialIndex = useCallback((pageId: string, strokes: VectorStroke[]) => {
-    let idx = spatialIndexMapRef.current.get(pageId);
-    if (!idx) {
-      idx = new PageSpatialIndex(48);
-      spatialIndexMapRef.current.set(pageId, idx);
-    }
+    // Most recently used last. Each index pins a page's whole stroke array, so pages that are
+    // no longer being edited (or were deleted) must not keep theirs for the editor's lifetime.
+    const map = spatialIndexMapRef.current;
+    let idx = map.get(pageId);
+    if (idx) map.delete(pageId);
+    else idx = new PageSpatialIndex(48);
+    map.set(pageId, idx);
+    if (map.size > MAX_SPATIAL_INDEXES) map.delete(map.keys().next().value!);
     idx.sync(strokes);
     return idx;
   }, []);
