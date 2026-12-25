@@ -1,6 +1,20 @@
-import { describe, expect, it } from 'vitest';
+import { h, render } from 'preact';
+import { act } from 'preact/test-utils';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { NoteEditor } from '../src/components/NoteEditor';
 import { ReplayTimeTracker } from '../src/engine/replayTime';
-import type { VectorStroke } from '../src/types';
+import { DEFAULT_SETTINGS, createBlankPage } from '../src/engine/storage';
+import type { NoteDocument, TextBoxItem, VectorStroke } from '../src/types';
+
+const slotRenders: string[] = [];
+let slotProps: Record<string, Record<string, unknown>> = {};
+vi.mock('../src/components/PageSlot', () => ({
+  PageSlot: (props: { page: { pageId: string } } & Record<string, unknown>) => {
+    slotRenders.push(props.page.pageId);
+    slotProps[props.page.pageId] = props;
+    return null;
+  },
+}));
 
 const stroke = (
   id: string,
@@ -67,5 +81,110 @@ describe('ReplayTimeTracker', () => {
     expect(Object.keys(live)).toEqual(['p1']);
     expect(tracker.resolve(['p1'], { p1: strokes }, null, 50)).toEqual({});
     expect(tracker.resolve(['p1'], { p1: strokes }, 'aud', 60).p1).toBe(60);
+  });
+});
+
+describe('NoteEditor page list', () => {
+  const pages = Array.from({ length: 40 }, () => createBlankPage('lined', 'light'));
+  const ids = pages.map((p) => p.pageId);
+  const box = { id: 'box', pageId: ids[1], plainText: '' } as TextBoxItem;
+  const note = {
+    id: 'n1',
+    title: 'T',
+    folderId: null,
+    tags: [],
+    isFavorite: false,
+    scrollDirection: 'vertical',
+    createdAt: 0,
+    updatedAt: 0,
+    deletedAt: null,
+    pages,
+    audioSessions: [],
+    strokesByPage: {},
+    textBoxesByPage: { [ids[1]]: [box] },
+    imagesByPage: {},
+  } as unknown as NoteDocument;
+  let host: HTMLDivElement;
+  const updates: Array<{ note: NoteDocument; dirty?: string[] }> = [];
+
+  const mount = (over: Record<string, unknown> = {}) =>
+    act(() => {
+      render(
+        h(NoteEditor, {
+          note,
+          settings: DEFAULT_SETTINGS,
+          resolvedTheme: 'light',
+          sidebarCollapsed: true,
+          recordingState: 'idle',
+          recordingNoteId: null,
+          recordingSessionId: null,
+          recordingElapsedMs: 0,
+          getRecordingElapsedMs: () => 0,
+          onToggleRecording: async () => null,
+          onStopRecording: async () => {},
+          onToggleSidebar: () => {},
+          onBackToLibrary: () => {},
+          onUpdateNote: (updated: NoteDocument, dirty?: string[]) => {
+            updates.push({ note: updated, dirty });
+          },
+          onUpdateSettings: () => {},
+          onOpenPageManager: () => {},
+          onOpenExport: () => {},
+          onToast: () => {},
+          jumpToPageRequest: null,
+          onClearJumpRequest: () => {},
+          ...over,
+        }),
+        host
+      );
+    });
+
+  beforeEach(() => {
+    vi.stubGlobal(
+      'ResizeObserver',
+      class {
+        observe() {}
+        disconnect() {}
+      }
+    );
+    HTMLCanvasElement.prototype.getContext = (() => null) as never;
+    host = document.createElement('div');
+    document.body.appendChild(host);
+    slotProps = {};
+    updates.length = 0;
+  });
+  afterEach(() => {
+    act(() => render(null, host));
+    host.remove();
+    vi.unstubAllGlobals();
+  });
+
+  it('renders no page when only the title or the recording clock changes', () => {
+    mount();
+    slotRenders.length = 0;
+    mount({ note: { ...note, title: 'Typed', updatedAt: 5 } });
+    mount({ note: { ...note, title: 'Typed', updatedAt: 5 }, recordingElapsedMs: 1000 });
+    expect(slotRenders).toEqual([]);
+  });
+
+  it('keeps page callbacks stable but never stale', () => {
+    mount();
+    const before = slotProps[ids[1]];
+    const edited = { ...note, title: 'Later', strokesByPage: { [ids[0]]: [] } };
+    mount({ note: edited });
+    const after = slotProps[ids[1]];
+    for (const key of Object.keys(before).filter((k) => k.startsWith('on'))) {
+      expect(after[key], key).toBe(before[key]);
+    }
+    act(() =>
+      (before.onUpdateTextBox as (pid: string, b: TextBoxItem) => void)(ids[1], {
+        ...box,
+        plainText: 'hi',
+      })
+    );
+    const last = updates[updates.length - 1];
+    expect(last.note.title).toBe('Later');
+    expect(last.note.textBoxesByPage[ids[1]][0].plainText).toBe('hi');
+    expect(last.dirty).toEqual([ids[1]]);
   });
 });

@@ -2594,6 +2594,84 @@ export function NoteEditor({
     playbackTimeMs
   );
 
+  // Pages outside the window use the tool only to decide whether a finger draws or scrolls, so
+  // switching between ink tools (or the eraser's auto-return) need not touch all 300 of them.
+  const { fingerDrawMode, nightCanvasMode } = settings;
+  const offWindowTool: ToolKind =
+    fingerDrawMode && tool !== 'pan' && tool !== 'text' ? 'pen' : 'pan';
+
+  // Same vnodes, no diff: playback and recording ticks, title/tag typing, popovers and audio-bar
+  // state re-render this component without changing anything a page shows.
+  const { pages, strokesByPage, textBoxesByPage, imagesByPage } = note;
+  const pageSlots = useMemo(
+    () => (
+      <>
+        {pages.map((page, idx) => {
+          const isVisible = Math.abs(idx - activePageIndex) <= PAGE_WINDOW;
+          const textBoxes = textBoxesByPage[page.pageId] ?? EMPTY_TEXTBOXES;
+          const images = imagesByPage[page.pageId] ?? EMPTY_IMAGES;
+          const effectivePaperTheme = getEffectivePaperTheme(page);
+          const invertPdf = shouldInvertPdfCanvas(page.source, resolvedTheme, nightCanvasMode);
+          return (
+            <PageSlot
+              key={page.pageId}
+              page={page}
+              pageIndex={idx}
+              zoom={zoom}
+              isVisible={isVisible}
+              effectivePaperTheme={effectivePaperTheme}
+              invertPdf={invertPdf}
+              activeTool={isVisible ? tool : offWindowTool}
+              fingerDrawMode={fingerDrawMode}
+              strokes={strokesByPage[page.pageId] ?? EMPTY_STROKES}
+              textBoxes={textBoxes}
+              images={images}
+              hiddenStrokeIds={page.pageId === lassoPageId ? hiddenStrokeIds : EMPTY_HIDDEN_IDS}
+              selectedTextBoxId={
+                textBoxes.some((b) => b.id === selectedTextBoxId) ? selectedTextBoxId : null
+              }
+              selectedImageId={images.some((i) => i.id === selectedImageId) ? selectedImageId : null}
+              replaySessionId={replayTimes[page.pageId] !== undefined ? playbackSessionId : null}
+              replayTimeMs={replayTimes[page.pageId] ?? 0}
+              onPointerDown={stable.pointerDown}
+              onPointerMove={stable.pointerMove}
+              onPointerUp={stable.pointerUp}
+              onSelectTextBox={setSelectedTextBoxId}
+              onUpdateTextBox={stable.updateTextBox}
+              onDeleteTextBox={stable.deleteTextBox}
+              onSelectImage={setSelectedImageId}
+              onUpdateImage={stable.updateImage}
+              onDeleteImage={stable.deleteImage}
+              onJumpToPdfPage={stable.jumpToPdfPage}
+              onDropFile={stable.dropFile}
+            />
+          );
+        })}
+      </>
+    ),
+    [
+      pages,
+      strokesByPage,
+      textBoxesByPage,
+      imagesByPage,
+      zoom,
+      activePageIndex,
+      resolvedTheme,
+      nightCanvasMode,
+      getEffectivePaperTheme,
+      tool,
+      offWindowTool,
+      fingerDrawMode,
+      lassoPageId,
+      hiddenStrokeIds,
+      selectedTextBoxId,
+      selectedImageId,
+      playbackSessionId,
+      replayTimes,
+      stable,
+    ]
+  );
+
   return (
     <div ref={editorShellRef} class="editor-shell">
       {/* Top Editor Header */}
@@ -2898,47 +2976,7 @@ export function NoteEditor({
               !fitWidthMode && zoom > computeFitWidthZoom() * 1.03 ? 'is-zoomed-in' : ''
             }`}
           >
-            {note.pages.map((page, idx) => {
-              const isVisible = Math.abs(idx - activePageIndex) <= PAGE_WINDOW;
-              const effectivePaperTheme = getEffectivePaperTheme(page);
-              const invertPdf = shouldInvertPdfCanvas(
-                page.source,
-                resolvedTheme,
-                settings.nightCanvasMode
-              );
-              return (
-                <PageSlot
-                  key={page.pageId}
-                  page={page}
-                  pageIndex={idx}
-                  zoom={zoom}
-                  isVisible={isVisible}
-                  effectivePaperTheme={effectivePaperTheme}
-                  invertPdf={invertPdf}
-                  activeTool={tool}
-                  fingerDrawMode={settings.fingerDrawMode}
-                  strokes={note.strokesByPage[page.pageId] ?? EMPTY_STROKES}
-                  textBoxes={note.textBoxesByPage[page.pageId] ?? EMPTY_TEXTBOXES}
-                  images={note.imagesByPage[page.pageId] ?? EMPTY_IMAGES}
-                  hiddenStrokeIds={page.pageId === lassoPageId ? hiddenStrokeIds : EMPTY_HIDDEN_IDS}
-                  selectedTextBoxId={selectedTextBoxId}
-                  selectedImageId={selectedImageId}
-                  replaySessionId={replayTimes[page.pageId] !== undefined ? playbackSessionId : null}
-                  replayTimeMs={replayTimes[page.pageId] ?? 0}
-                  onPointerDown={stable.pointerDown}
-                  onPointerMove={stable.pointerMove}
-                  onPointerUp={stable.pointerUp}
-                  onSelectTextBox={setSelectedTextBoxId}
-                  onUpdateTextBox={stable.updateTextBox}
-                  onDeleteTextBox={stable.deleteTextBox}
-                  onSelectImage={setSelectedImageId}
-                  onUpdateImage={stable.updateImage}
-                  onDeleteImage={stable.deleteImage}
-                  onJumpToPdfPage={stable.jumpToPdfPage}
-                  onDropFile={stable.dropFile}
-                />
-              );
-            })}
+            {pageSlots}
           </div>
         </div>
       </div>
