@@ -1123,8 +1123,8 @@ export function NoteEditor({
         const nextZoom = isNearFit ? clampZoom(fitZoom * 2) : fitZoom;
         setFitWidthMode(!isNearFit);
         // Keep the tapped spot under the finger as far as the new layout allows
-        pendingScrollRestoreRef.current =
-          nextZoom === curZoom ? null : { anchor, settle: false };
+        // (at the zoom limit nothing changes: an unused anchor would misplace the next zoom)
+        if (nextZoom !== curZoom) pendingScrollRestoreRef.current = { anchor, settle: false };
         setZoom(nextZoom);
         inputTraceRecorder.recordDecision(
           ArbitrationDecision.DOUBLE_TAP_ZOOM,
