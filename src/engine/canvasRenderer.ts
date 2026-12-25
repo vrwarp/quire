@@ -191,7 +191,12 @@ export function renderDryHighlighterLayer(
 
   const scratch = getHighlighterScratch(pxW, pxH);
   const sctx = scratch.getContext('2d');
-  if (!sctx) return false;
+  if (!sctx || sctx.isContextLost?.()) {
+    // Compositing a dead scratch buffer would paint nothing and still look like a success. Its
+    // restore event is not tied to the page canvases, so start over with a new one on the retry.
+    sharedHighlighterScratch = null;
+    return false;
+  }
 
   for (const [color, group] of byColor.entries()) {
     sctx.clearRect(0, 0, pxW, pxH);
