@@ -260,6 +260,11 @@ export function NoteEditor({
   const lassoPointerIdRef = useRef<number | null>(null);
   const lassoWindowCleanupRef = useRef<(() => void) | null>(null);
   const lassoBBoxRef = useRef<BBox | null>(null);
+  const lassoPageIdRef = useRef(lassoPageId);
+  lassoPageIdRef.current = lassoPageId;
+  // Last overlay posted for a live selection: the lifted strokes are hidden on the page and exist
+  // on screen only there, so it is redrawn whenever the wet surface is cleared, resized or moved.
+  const lassoOverlayRef = useRef<Extract<InkWorkerMessage, { type: 'lasso-overlay' }> | null>(null);
   const lassoDragRef = useRef<{
     active: boolean;
     pointerId: number | null;
@@ -368,7 +373,7 @@ export function NoteEditor({
     [resolvedTheme, settings.nightCanvasMode]
   );
 
-  const sendToWetWorker = useCallback((msg: InkWorkerMessage) => {
+  const postToWetSurface = useCallback((msg: InkWorkerMessage) => {
     if (workerRef.current) {
       workerRef.current.postMessage(msg);
       return;
@@ -419,8 +424,74 @@ export function NoteEditor({
         cur.paperTheme
       );
       ctx.restore();
+    } else if (msg.type === 'lasso-overlay') {
+      // Selected strokes are hidden on the page, so they must be drawn here to stay visible.
+      const { bbox, anchorX, anchorY, dx, dy, scale } = msg;
+      const px = 1 / Math.max(0.5, msg.zoom);
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      ctx.save();
+      ctx.scale(dpr, dpr);
+      ctx.translate(msg.offsetX, msg.offsetY);
+      ctx.scale(msg.zoom, msg.zoom);
+      ctx.save();
+      ctx.translate(anchorX + dx, anchorY + dy);
+      ctx.scale(scale, scale);
+      ctx.translate(-anchorX, -anchorY);
+      for (const stroke of msg.liftedStrokes) drawVectorStroke(ctx, stroke, msg.paperTheme);
+      ctx.restore();
+      ctx.strokeStyle = '#c85a32';
+      ctx.lineWidth = 1.5 * px;
+      ctx.setLineDash([5 * px, 4 * px]);
+      ctx.beginPath();
+      if (msg.liftedStrokes.length > 0 && bbox) {
+        const pad = 6 * px;
+        ctx.rect(
+          anchorX + (bbox.minX - anchorX) * scale + dx - pad,
+          anchorY + (bbox.minY - anchorY) * scale + dy - pad,
+          (bbox.maxX - bbox.minX) * scale + pad * 2,
+          (bbox.maxY - bbox.minY) * scale + pad * 2
+        );
+      } else {
+        for (const p of msg.polygon) ctx.lineTo(p.x + dx, p.y + dy);
+      }
+      ctx.stroke();
+      ctx.restore();
     }
   }, []);
+
+  /** Redraws a live lasso selection where its page is now. */
+  const refreshLassoOverlay = useCallback(() => {
+    const overlay = lassoOverlayRef.current;
+    const wrapper = stageWrapperRef.current;
+    if (!overlay || !wrapper) return;
+    const pageEl = scrollerRef.current?.querySelector(
+      `[data-page-id="${lassoPageIdRef.current}"]`
+    );
+    if (!pageEl) return;
+    const wrapRect = wrapper.getBoundingClientRect();
+    const pRect = pageEl.getBoundingClientRect();
+    postToWetSurface({
+      ...overlay,
+      offsetX: pRect.left - wrapRect.left,
+      offsetY: pRect.top - wrapRect.top,
+      zoom: zoomRef.current,
+    });
+  }, [postToWetSurface]);
+
+  const sendToWetWorker = useCallback(
+    (msg: InkWorkerMessage) => {
+      postToWetSurface(msg);
+      if (msg.type === 'lasso-overlay') {
+        lassoOverlayRef.current = msg.liftedStrokes.length > 0 ? msg : null;
+      } else if (msg.type === 'clear') {
+        // Dismissing the selection drops its bounding box first; any other clear (zoom, page
+        // change, end of audio replay) must not take the selected strokes off the screen.
+        if (lassoBBoxRef.current === null) lassoOverlayRef.current = null;
+        else refreshLassoOverlay();
+      }
+    },
+    [postToWetSurface, refreshLassoOverlay]
+  );
 
   /**
    * Re-measures the page under a stroke in progress. handlePointerMove maps points with this cached
@@ -442,7 +513,8 @@ export function NoteEditor({
 
   useLayoutEffect(() => {
     syncActiveStrokeGeometry();
-  }, [zoom, syncActiveStrokeGeometry]);
+    refreshLassoOverlay();
+  }, [zoom, syncActiveStrokeGeometry, refreshLassoOverlay]);
 
   // 1. Mount ProMotion 120 Hz Governor + O(1) Dirty-Rect 2D OffscreenCanvas Worker + 120 Hz Scroll Bus
   useEffect(() => {
@@ -525,6 +597,7 @@ export function NoteEditor({
           if (worker !== workerRef.current) return;
           const r = wrapper.getBoundingClientRect();
           startMainThreadInk(r.width, r.height, wetDprRef.current);
+          refreshLassoOverlay();
           setTelemetry((prev) => ({
             ...prev,
             offscreenCanvasActive: false,
@@ -557,6 +630,7 @@ export function NoteEditor({
         fallbackCanvas.height = Math.max(1, Math.round(r.height * curDpr));
       }
       syncActiveStrokeGeometry();
+      refreshLassoOverlay();
       if (fitWidthModeRef.current) {
         const page = noteRef.current.pages[activePageIndexRef.current] ?? noteRef.current.pages[0];
         const pageW = page?.widthPt ?? 612;
@@ -573,6 +647,7 @@ export function NoteEditor({
       onReading: () => {
         governor.wake();
         if (syncActiveStrokeGeometry()) return;
+        refreshLassoOverlay();
         const dir = noteRef.current.scrollDirection;
         const viewportMidPx =
           dir === 'vertical'

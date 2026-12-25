@@ -273,4 +273,45 @@ describe('layout changes under the pen', () => {
     const zoom = parseFloat(pageEl().style.width) / 600;
     expect(points[points.length - 1].x).toBeCloseTo((320 - 200) / zoom, 1);
   });
+
+  it('redraws a lasso selection after the wet surface is resized or cleared', () => {
+    const pts = [10, 20, 30].map((v) => ({ x: v, y: v, pressure: 0.5, dtMs: v }));
+    note = makeNote([
+      {
+        id: 's1',
+        pageId: 'p',
+        tool: 'pen',
+        color: '#000',
+        width: 2,
+        points: pts,
+        bbox: { minX: 9, minY: 9, maxX: 31, maxY: 31 },
+      } as unknown as VectorStroke,
+    ]);
+    draw();
+    let left = 0;
+    vi.spyOn(pageEl(), 'getBoundingClientRect').mockImplementation(
+      () => new DOMRect(left, 0, 600, 800)
+    );
+    act(() => host.querySelector<HTMLElement>('#tool-lasso')!.click());
+    pointer('pointerdown', 1, 1);
+    pointer('pointermove', 100, 1);
+    pointer('pointermove', 100, 100);
+    pointer('pointermove', 1, 100);
+    pointer('pointerup', 1, 100);
+    const posted = FakeInkWorker.all.find((w) => w.posted.some((m) => m.type === 'init'))!.posted;
+    const lifted = (m?: Record<string, unknown>) => (m?.liftedStrokes as unknown[])?.length;
+    expect(lifted(posted.at(-1))).toBe(1);
+
+    // The worker's resize wipes the canvas; the page itself hides the selected strokes.
+    left = 80;
+    act(() => resizeCallbacks.forEach((cb) => cb()));
+    expect(posted.at(-1)).toMatchObject({ type: 'lasso-overlay', offsetX: 80 });
+    expect(lifted(posted.at(-1))).toBe(1);
+
+    // Dismissing the selection must not bring the overlay back.
+    pointer('pointerdown', 400, 400, 'pen', 8);
+    pointer('pointerup', 400, 400, 'pen', 8);
+    act(() => resizeCallbacks.forEach((cb) => cb()));
+    expect(posted.at(-1)!.type).toBe('resize');
+  });
 });
