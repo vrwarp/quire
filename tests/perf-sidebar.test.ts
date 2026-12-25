@@ -159,3 +159,27 @@ describe('LibrarySidebar', () => {
     expect(props.onSelectFilter).not.toHaveBeenCalled();
   });
 });
+
+describe('installChromeInsets', () => {
+  it('neither probes env() nor rewrites <html> on resize when the insets cannot change', async () => {
+    const frames: FrameRequestCallback[] = [];
+    vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) => frames.push(cb));
+    const probeReads = vi.spyOn(window, 'getComputedStyle');
+    const { installChromeInsets } = await import('../src/engine/safeArea');
+    const root = document.documentElement;
+
+    installChromeInsets();
+    expect(root.style.getPropertyValue('--status-bar-fallback')).toBe('0px');
+    expect(root.style.getPropertyValue('--window-controls-inset')).toBe('0px');
+    expect(root.hasAttribute('data-windowed')).toBe(false);
+
+    const writes = vi.spyOn(root.style, 'setProperty');
+    window.dispatchEvent(new Event('resize'));
+    expect(frames).toHaveLength(1);
+    frames.forEach((cb) => cb(0));
+    expect(writes).not.toHaveBeenCalled();
+    expect(probeReads).not.toHaveBeenCalled();
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+});
