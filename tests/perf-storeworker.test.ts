@@ -435,3 +435,39 @@ describe('storage worker thumbnail bursts', () => {
     expect((await load('order'))?.[0]).toBe(3);
   });
 });
+
+describe('importing an archive that conflicts with a local note', () => {
+  it('keeps both versions on disk, and deleting the copy leaves the local note intact', async () => {
+    const { quireStorage } = await import('../src/engine/storage');
+    const { importQuireArchive } = await import('../src/engine/exportEngine');
+    const { zipSync, strToU8 } = await import('fflate');
+    vi.spyOn(quireStorage, 'loadNote').mockImplementation((noteId) => rpc('loadNote', { noteId }));
+    vi.spyOn(quireStorage, 'saveNote').mockImplementation((note) => rpc('saveNote', { note }));
+
+    const local = makeNote('n', 2, { hlc: { ts: 10, counter: 0, deviceId: 'ipad' } });
+    const [p0] = local.pages.map((p) => p.pageId);
+    const remote = structuredClone({ ...local, hlc: { ts: 20, counter: 0, deviceId: 'mac' } });
+    local.strokesByPage[p0] = [stroke('local_ink', p0)];
+    remote.strokesByPage[p0] = [stroke('remote_ink', p0)];
+    await rpc('saveNote', { note: local });
+
+    const { conflictCopies } = await importQuireArchive(
+      zipSync({ 'manifest.json': strToU8(JSON.stringify({ kind: 'quire-note', note: remote })) })
+    );
+    expect(conflictCopies).toHaveLength(1);
+
+    const inkOnFirstPage = async (noteId: string) => {
+      const note = await rpc<NoteDocument>('loadNote', { noteId });
+      const { pageId } = note.pages[0];
+      const strokes = note.strokesByPage[pageId] ?? [];
+      expect(strokes.every((s) => s.pageId === pageId)).toBe(true);
+      return strokes.map((s) => s.id);
+    };
+    expect(await inkOnFirstPage('n')).toEqual(['local_ink']);
+    expect(await inkOnFirstPage(conflictCopies[0].id)).toEqual(['remote_ink']);
+
+    await rpc('hardDeleteNote', { noteId: conflictCopies[0].id });
+    expect(await inkOnFirstPage('n')).toEqual(['local_ink']);
+    vi.restoreAllMocks();
+  });
+});

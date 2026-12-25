@@ -85,3 +85,26 @@ export function mergeNoteVersions(local: NoteDocument, remote: NoteDocument): Sy
 
   return { merged: local, conflictCopy };
 }
+
+/**
+ * The same note with new page ids. Storage keys page files by `pageId` alone, so a conflict copy
+ * saved under the original ids would overwrite the local note's ink, and deleting it would delete
+ * that note's pages. Ink points are shared, not cloned.
+ */
+export function withNewPageIds(note: NoteDocument): NoteDocument {
+  const newIds = new Map(note.pages.map((p) => [p.pageId, createId('pg')]));
+  const rekey = <T extends { pageId: string }>(byPage: Record<string, T[]>): Record<string, T[]> => {
+    const out: Record<string, T[]> = {};
+    for (const [oldId, pageId] of newIds) {
+      out[pageId] = (byPage[oldId] ?? []).map((item) => ({ ...item, pageId }));
+    }
+    return out;
+  };
+  return {
+    ...note,
+    pages: note.pages.map((p) => ({ ...p, pageId: newIds.get(p.pageId)! })),
+    strokesByPage: rekey(note.strokesByPage),
+    textBoxesByPage: rekey(note.textBoxesByPage),
+    imagesByPage: rekey(note.imagesByPage),
+  };
+}

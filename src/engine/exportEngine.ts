@@ -3,7 +3,7 @@ import { renderDryHighlighterLayer, renderDryPenLayer, resolveStrokeColor } from
 import { drawPaperTemplateCanvas } from './paperTemplate';
 import { quireStorage } from './storage';
 import { pdfEngine } from './pdfEngine';
-import { mergeNoteVersions } from './syncEngine';
+import { mergeNoteVersions, withNewPageIds } from './syncEngine';
 import { logDiagnostic } from './diagnostics';
 import type { ExportWorkerRequest, ExportWorkerResponse } from '../workers/export.worker';
 
@@ -475,8 +475,9 @@ export async function importQuireArchive(
       await quireStorage.saveNote(merged);
       importedNotes.push(merged);
       if (conflictCopy) {
-        await quireStorage.saveNote(conflictCopy);
-        conflictCopies.push(conflictCopy);
+        const copy = withNewPageIds(conflictCopy);
+        await quireStorage.saveNote(copy);
+        conflictCopies.push(copy);
       }
     }
   }
