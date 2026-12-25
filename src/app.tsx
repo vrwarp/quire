@@ -633,6 +633,39 @@ export function App() {
     [filter, persistNote, showToast, refreshStorageHealth]
   );
 
+  // Imports store blobs before the note that references them. Permanent deletion runs a blob GC
+  // that would purge those blobs, so it waits for the imports in progress.
+  const importsInFlightRef = useRef<Set<Promise<unknown>>>(new Set());
+  const trackImport = useCallback(<T,>(work: Promise<T>): Promise<T> => {
+    importsInFlightRef.current.add(work);
+    const done = () => {
+      importsInFlightRef.current.delete(work);
+    };
+    work.then(done, done);
+    return work;
+  }, []);
+
+  const handleHardDeleteNote = async (noteId: string, title: string) => {
+    if (audioRecorderRef.current?.activeNoteId === noteId) {
+      showToast('Stop the audio recording in this note before deleting it.');
+      return;
+    }
+    cancelPendingSave(noteId);
+    setNoteSummaries((prev) => prev.filter((item) => item.id !== noteId));
+    try {
+      await Promise.allSettled(importsInFlightRef.current);
+      await quireStorage.hardDeleteNote(noteId);
+      setNoteSummaries((prev) => prev.filter((item) => item.id !== noteId));
+      showToast(`Permanently deleted "${title}"`);
+      void refreshStorageHealth();
+    } catch (err) {
+      logDiagnostic('error', 'storage', 'Permanent delete failed', err);
+      showToast(`Could not delete "${title}": ${(err as Error).message}`);
+      const actual = await quireStorage.loadNoteSummaries().catch(() => null);
+      if (actual) setNoteSummaries(actual);
+    }
+  };
+
   const handleImportFile = useCallback(
     async (file: File) => {
       const bytes = new Uint8Array(await file.arrayBuffer());
@@ -658,7 +691,7 @@ export function App() {
           const { importQuireArchive } = await import('./engine/exportEngine');
           // Merge against the latest edits, not against what was on disk before the save debounce
           flushPendingSaves();
-          const summary = await importQuireArchive(bytes);
+          const summary = await trackImport(importQuireArchive(bytes));
           const first = summary.importedNotes[0];
           if (summary.kind === 'single-note' && first?.deletedAt) {
             // The merge can keep a local copy that sits in Recently Deleted: bring it back
@@ -695,7 +728,7 @@ export function App() {
       }
 
       try {
-        await finalizePdfImport(bytes, file.name);
+        await trackImport(finalizePdfImport(bytes, file.name));
       } catch (err) {
         const msg = (err as Error).message ?? '';
         if (msg.toLowerCase().includes('password')) {
@@ -706,7 +739,7 @@ export function App() {
         }
       }
     },
-    [finalizePdfImport, flushPendingSaves, openNoteById, showToast, refreshStorageHealth]
+    [finalizePdfImport, trackImport, flushPendingSaves, openNoteById, showToast, refreshStorageHealth]
   );
 
   // Attach OS `launchQueue` (`file_handlers`) & SW `POST ?share-target=1` handlers once hydrated
@@ -1352,13 +1385,8 @@ export function App() {
                                       'This note and any unreferenced PDF, image, or audio attachments will be permanently removed from local storage.',
                                     confirmLabel: 'Delete Forever',
                                     onConfirm: () => {
-                                      cancelPendingSave(n.id);
-                                      setNoteSummaries((prev) => prev.filter((item) => item.id !== n.id));
-                                      void quireStorage.hardDeleteNote(n.id).then(() => {
-                                        void refreshStorageHealth();
-                                      });
                                       setConfirmDialog(null);
-                                      showToast(`Permanently deleted "${n.title}"`);
+                                      void handleHardDeleteNote(n.id, n.title);
                                     },
                                   });
                                 }}
@@ -1548,7 +1576,7 @@ export function App() {
           onCancel={() => setPasswordPrompt(null)}
           onSubmit={async (pw) => {
             try {
-              await finalizePdfImport(passwordPrompt.bytes, passwordPrompt.file.name, pw);
+              await trackImport(finalizePdfImport(passwordPrompt.bytes, passwordPrompt.file.name, pw));
               setPasswordPrompt(null);
             } catch {
               setPasswordPrompt((prev) =>

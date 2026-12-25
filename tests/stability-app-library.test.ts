@@ -150,4 +150,39 @@ describe('App library stability', () => {
     expect(db.get(note.id)!.deletedAt).toBeNull();
     expect(editor.props?.note.id).toBe(note.id);
   });
+
+  it('runs a permanent delete (and its blob GC) only after imports in progress', async () => {
+    const note = makeNote('Trash me');
+    db.set(note.id, { ...note, deletedAt: Date.now() });
+    await mount();
+    const running = deferred<unknown>();
+    archive.importQuireArchive.mockReturnValueOnce(running.promise);
+    pick(fileOf('backup.quire'));
+    await settle();
+    button('Recently Deleted').click();
+    await settle();
+    button('Permanently delete').click();
+    await settle();
+    button('Delete Forever').click();
+    await settle();
+    expect(storage.hardDeleteNote).not.toHaveBeenCalled();
+    running.resolve({ kind: 'full-library', importedNotes: [], conflictCopies: [], importedFolders: [] });
+    await settle(60);
+    expect(storage.hardDeleteNote).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps a note listed when its permanent delete fails', async () => {
+    const note = makeNote('Stubborn');
+    db.set(note.id, { ...note, deletedAt: Date.now() });
+    await mount();
+    storage.hardDeleteNote.mockRejectedValueOnce(new Error('disk'));
+    button('Recently Deleted').click();
+    await settle();
+    button('Permanently delete').click();
+    await settle();
+    button('Delete Forever').click();
+    await settle(60);
+    expect(root.querySelector('.toast-banner')!.textContent).toContain('Could not delete');
+    expect(root.querySelector('.note-card')).toBeTruthy();
+  });
 });
