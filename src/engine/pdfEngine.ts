@@ -21,7 +21,7 @@ export interface PdfImportResult {
 
 interface CachedTile {
   bitmap: ImageBitmap;
-  lastUsed: number;
+  bytes: number;
 }
 
 interface WorkerSlot {
@@ -48,6 +48,10 @@ interface InFlightTile {
   signals: Array<AbortSignal | undefined>;
 }
 
+// 16 zoomed-in tiles alone could pin ~290 MB; the newest tiles always stay, visible pages use them
+const MAX_CACHED_TILE_BYTES = 192 * 1024 * 1024;
+const MIN_CACHED_TILES = 8;
+
 // A second worker opens its own copy of a PDF only up to this size
 const MAX_REPLICATED_PDF_BYTES = 32 * 1024 * 1024;
 
@@ -58,7 +62,7 @@ const MAX_REPLICATED_PDF_BYTES = 32 * 1024 * 1024;
  *   off-main-thread page rasterization & zoomed viewport sub-tiles.
  * - Unlocks password-protected PDFs via PDFium at import time so reloads & vector
  *   exports work seamlessly without storing plaintext passwords.
- * - Enforces a strict 16-tile `ImageBitmap` LRU (`bitmap.close()` on eviction) and
+ * - Enforces a strict 16-tile / 192 MB `ImageBitmap` LRU (`bitmap.close()` on eviction) and
  *   automatically trims worker & tile caches on `visibilitychange === 'hidden'`.
  */
 class PdfEngine {
@@ -66,7 +70,8 @@ class PdfEngine {
   private queue: DocJob[] = [];
   private blobSizes = new Map<string, number>();
   private readonly poolSize = 2;
-  private tileCache = new Map<string, CachedTile>();
+  private tileCache = new Map<string, CachedTile>(); // least recently used first
+  private tileCacheBytes = 0;
   private inFlightTiles = new Map<string, InFlightTile>();
   private readonly maxCachedTiles = 16;
   // Links of a stored PDF page never change (each import gets a fresh blob key), while callers ask
@@ -328,7 +333,8 @@ class PdfEngine {
     const cacheKey = `${blobKey}:${pdfPageNumber}:${quantizedScale}:${rotation}`;
     const existing = this.tileCache.get(cacheKey);
     if (existing) {
-      existing.lastUsed = Date.now();
+      this.tileCache.delete(cacheKey);
+      this.tileCache.set(cacheKey, existing);
       return existing.bitmap;
     }
 
@@ -358,7 +364,9 @@ class PdfEngine {
         if (res?.links) this.rememberLinks(pageKey, res.links);
         const bitmap = res?.bitmap ?? null;
         if (bitmap) {
-          this.tileCache.set(cacheKey, { bitmap, lastUsed: Date.now() });
+          const tileBytes = bitmap.width * bitmap.height * 4;
+          this.tileCache.set(cacheKey, { bitmap, bytes: tileBytes });
+          this.tileCacheBytes += tileBytes;
           this.evictTilesIfNeeded();
         }
         return bitmap;
@@ -451,19 +459,13 @@ class PdfEngine {
   }
 
   private evictTilesIfNeeded(): void {
-    while (this.tileCache.size > this.maxCachedTiles) {
-      let oldestKey: string | null = null;
-      let oldestTime = Infinity;
-      for (const [k, v] of this.tileCache.entries()) {
-        if (v.lastUsed < oldestTime) {
-          oldestTime = v.lastUsed;
-          oldestKey = k;
-        }
-      }
-      if (!oldestKey) break;
-      const entry = this.tileCache.get(oldestKey);
-      entry?.bitmap.close();
-      this.tileCache.delete(oldestKey);
+    for (const [key, entry] of this.tileCache) {
+      const overBudget =
+        this.tileCacheBytes > MAX_CACHED_TILE_BYTES && this.tileCache.size > MIN_CACHED_TILES;
+      if (this.tileCache.size <= this.maxCachedTiles && !overBudget) break;
+      entry.bitmap.close();
+      this.tileCacheBytes -= entry.bytes;
+      this.tileCache.delete(key);
     }
   }
 
@@ -480,6 +482,7 @@ class PdfEngine {
       entry.bitmap.close();
     }
     this.tileCache.clear();
+    this.tileCacheBytes = 0;
   }
 }
 

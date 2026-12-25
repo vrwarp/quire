@@ -166,3 +166,27 @@ describe('pdfEngine cancellation', () => {
     expect(await engine.renderPageTile('a', 7, 1)).not.toBeNull();
   });
 });
+
+describe('pdfEngine tile cache', () => {
+  const closed = (b: ImageBitmap | null) => (b as unknown as FakeBitmap).closed;
+
+  it('keeps 16 small tiles and evicts the least recently used one', async () => {
+    const engine = await freshEngine();
+    const tiles: Array<ImageBitmap | null> = [];
+    for (let i = 1; i <= 16; i++) tiles.push(await engine.renderPageTile('a', i, 1));
+    await engine.renderPageTile('a', 1, 1); // touch the oldest
+    await engine.renderPageTile('a', 17, 1);
+    expect(engine.cachedTileCount).toBe(16);
+    expect(closed(tiles[0])).toBe(false);
+    expect(closed(tiles[1])).toBe(true);
+  });
+
+  it('bounds large tiles by bytes but always keeps the newest eight', async () => {
+    FakeWorker.tileSize = 2400; // 23 MB each
+    const engine = await freshEngine();
+    const tiles: Array<ImageBitmap | null> = [];
+    for (let i = 1; i <= 12; i++) tiles.push(await engine.renderPageTile('a', i, 1));
+    expect(engine.cachedTileCount).toBe(8);
+    expect(tiles.map(closed)).toEqual(tiles.map((_, i) => i < 4));
+  });
+});
