@@ -500,6 +500,7 @@ export function NoteEditor({
     }
 
     const resizeObs = new ResizeObserver(() => {
+      pinch.fitZoom = -1;
       const r = wrapper.getBoundingClientRect();
       const curDpr = computeWetDpr(r.width, r.height);
       wetDprRef.current = curDpr;
@@ -572,6 +573,10 @@ export function NoteEditor({
       landMidY: 0,
       maxScrollLeft: 0,
       maxScrollTop: 0,
+      // Fit Width zoom while previewing: measuring it per move forces a layout after every
+      // transform write. -1 = measure on the next move.
+      fitZoom: -1,
+      fitPageIndex: -1,
       source: 'none' as 'none' | 'touch' | 'gesture' | 'wheel',
       touchId0: -1,
       touchId1: -1,
@@ -610,6 +615,7 @@ export function NoteEditor({
       pinch.engaged = source !== 'touch';
       pinch.zooming = source !== 'touch';
       pinch.zoomDeadZone = 0;
+      pinch.fitZoom = -1;
       pinch.zoomCaughtUp = source !== 'touch';
       pinchActiveRef.current = true;
       pinch.source = source;
@@ -651,7 +657,11 @@ export function NoteEditor({
     const previewPinch = (nextZoomRaw: number, curMidX: number, curMidY: number) => {
       const track = pagesTrackRef.current;
       if (!track || !pinch.active) return;
-      const fitZoom = getFitWidthForScroller();
+      if (pinch.fitZoom < 0 || pinch.fitPageIndex !== activePageIndexRef.current) {
+        pinch.fitZoom = getFitWidthForScroller();
+        pinch.fitPageIndex = activePageIndexRef.current;
+      }
+      const fitZoom = pinch.fitZoom;
       // Never zoom out past Fit Width. If the view already sits below it (mixed page sizes,
       // rotation), it may stay there but go no further.
       const minZoom = Math.min(fitZoom, pinch.startZoom);
