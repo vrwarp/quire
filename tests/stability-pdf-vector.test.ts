@@ -1,8 +1,16 @@
-import { describe, expect, it, vi } from 'vitest';
+import { readFileSync } from 'node:fs';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { PDFArray, PDFContentStream, PDFDocument, PDFName, PDFRawStream, decodePDFRawStream, degrees } from 'pdf-lib';
 import { buildVectorPdfBytes } from '../src/engine/pdfVectorBuilder';
 import { createNewNote, DEFAULT_SETTINGS } from '../src/engine/storage';
 import type { NoteDocument, StrokePoint, VectorStroke } from '../src/types';
+
+const PNG_1PX = Uint8Array.from(
+  atob(
+    'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=='
+  ),
+  (c) => c.charCodeAt(0)
+);
 
 const pt = (x: number, y: number): StrokePoint => ({
   x,
@@ -149,12 +157,6 @@ describe('pdfVectorBuilder stability', () => {
   });
 
   it('embeds an image reused on several pages once and releases its decoded pixels', async () => {
-    const png = Uint8Array.from(
-      atob(
-        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=='
-      ),
-      (c) => c.charCodeAt(0)
-    );
     const note = createNewNote(DEFAULT_SETTINGS, null, 'T');
     note.pages = [0, 1, 2].map((i) => ({ ...note.pages[0], pageId: `p${i}` }));
     const image = {
@@ -170,7 +172,7 @@ describe('pdfVectorBuilder stability', () => {
     };
     note.imagesByPage = { p0: [image], p1: [image], p2: [image] };
     const embedPng = vi.spyOn(PDFDocument.prototype, 'embedPng');
-    const out = await build(note, { img: png });
+    const out = await build(note, { img: PNG_1PX });
     expect(embedPng).toHaveBeenCalledTimes(1);
     embedPng.mockRestore();
     for (const i of [0, 1, 2]) expect(await pageContent(out, i)).toMatch(/ Do\n/);
@@ -215,5 +217,92 @@ describe('pdfVectorBuilder stability', () => {
     expect(ink).toMatch(/ c\n/);
     expect(ink).not.toContain('NaN');
     expect(await pageContent(out, 1)).toContain('Tj');
+  });
+
+  describe('text the fonts cannot encode', () => {
+    const textNote = (plainText: string): NoteDocument => {
+      const note = createNewNote(DEFAULT_SETTINGS, null, 'T');
+      const pageId = note.pages[0].pageId;
+      note.textBoxesByPage = {
+        [pageId]: [
+          {
+            id: 't',
+            pageId,
+            x: 40,
+            y: 40,
+            width: 212,
+            height: 100,
+            plainText,
+            fontFamily: 'sans',
+            fontSize: 20,
+            color: '#000000',
+            bold: false,
+            italic: false,
+            underline: false,
+            listMode: 'none',
+          },
+        ],
+      };
+      return note;
+    };
+    const buildWithFont = (note: NoteDocument) =>
+      buildVectorPdfBytes({
+        note,
+        blobs: {},
+        includeBackground: true,
+        unicodeFontBytes: new Uint8Array(readFileSync('public/fonts/DejaVuSans.ttf')),
+      });
+
+    afterEach(() => vi.unstubAllGlobals());
+
+    it('rasterizes CJK lines on canvases iOS can allocate instead of printing empty boxes', async () => {
+      const drawn: string[] = [];
+      class FakeCanvas {
+        constructor(
+          public width: number,
+          public height: number
+        ) {
+          if (width > 4096 || height > 4096) throw new Error('canvas too large');
+        }
+        getContext() {
+          return {
+            font: '',
+            measureText(t: string) {
+              return { width: Array.from(t).length * parseFloat(/([\d.]+)px/.exec(this.font)![1]) };
+            },
+            fillText: (t: string) => drawn.push(t),
+          };
+        }
+        async convertToBlob() {
+          return { arrayBuffer: async () => PNG_1PX.slice().buffer };
+        }
+      }
+      vi.stubGlobal('OffscreenCanvas', FakeCanvas);
+      const text = '漢字'.repeat(1000);
+      const out = await buildWithFont(textNote(text));
+      expect(drawn.join('')).toBe(text);
+      expect(drawn[0]).toHaveLength(10); // 200pt wide box, 20pt glyphs
+      expect(await pageContent(out, 0)).toMatch(/ Do\n/);
+    });
+
+    it('still exports when the text canvas fails', async () => {
+      vi.stubGlobal(
+        'OffscreenCanvas',
+        class {
+          getContext() {
+            throw new Error('out of canvas memory');
+          }
+        }
+      );
+      const out = await buildWithFont(textNote('漢 ∑'));
+      expect(await pageContent(out, 0)).toMatch(/ Tj\n/);
+    });
+
+    it('starts the next line below all rows of a wrapped line', async () => {
+      const out = await buildWithFont(textNote('word '.repeat(12).trim() + '\nnext'));
+      const ys = [...(await pageContent(out, 0)).matchAll(/1 0 0 1 46 ([\d.]+) Tm/g)].map((m) => +m[1]);
+      expect(ys).toHaveLength(2);
+      expect(ys[0] - ys[1]).toBeGreaterThan(20 * 1.35 * 1.5);
+    });
   });
 });

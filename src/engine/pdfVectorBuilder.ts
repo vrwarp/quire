@@ -9,6 +9,7 @@ import {
   PDFRef,
   BlendMode,
   StandardFonts,
+  breakTextIntoLines,
   concatTransformationMatrix,
   degrees,
   popGraphicsState,
@@ -72,6 +73,9 @@ function appendSmoothCubicSvg(d: string[], pts: Array<{ x: number; y: number }>)
     );
   }
 }
+
+/** Line pitch of exported text boxes, as a multiple of the font size. */
+const TEXT_LINE_HEIGHT = 1.35;
 
 function finiteOr(value: number, fallback: number): number {
   return Number.isFinite(value) ? value : fallback;
@@ -201,8 +205,12 @@ async function prepareImageForPdf(
   return isPng || isJpg ? { bytes, isPng } : null;
 }
 
+/** Longest canvas side and thus area (4096² px) that iOS Safari still rasterizes. */
+const MAX_RASTER_SIDE_PX = 4096;
+
 /**
  * Fallback 3x rasterizer for text lines containing glyphs absent from DejaVuSans (e.g., CJK / emoji).
+ * Wraps at `maxWidthPt` like the on-screen text box. Returns null if the canvas is unavailable.
  */
 async function rasterizeFallbackTextLine(
   text: string,
@@ -210,38 +218,71 @@ async function rasterizeFallbackTextLine(
   colorHex: string,
   bold: boolean,
   italic: boolean,
-  fontFamily: 'sans' | 'serif' | 'mono'
-): Promise<{ pngBytes: Uint8Array; widthPt: number; heightPt: number } | null> {
+  fontFamily: 'sans' | 'serif' | 'mono',
+  maxWidthPt: number
+): Promise<{ pngBytes: Uint8Array; widthPt: number; heightPt: number; rows: number } | null> {
   if (typeof OffscreenCanvas === 'undefined') return null;
-  const scale = 3;
-  const family =
-    fontFamily === 'serif'
-      ? 'Georgia, serif'
-      : fontFamily === 'mono'
-      ? 'ui-monospace, Menlo, monospace'
-      : 'sans-serif';
-  const fontSpec = `${italic ? 'italic ' : ''}${bold ? '700 ' : '400 '}${fontSize * scale}px ${family}`;
+  try {
+    const family =
+      fontFamily === 'serif'
+        ? 'Georgia, serif'
+        : fontFamily === 'mono'
+        ? 'ui-monospace, Menlo, monospace'
+        : 'sans-serif';
+    const fontSpec = (scale: number) =>
+      `${italic ? 'italic ' : ''}${bold ? '700 ' : '400 '}${fontSize * scale}px ${family}`;
 
-  const measure = new OffscreenCanvas(16, 16);
-  const mctx = measure.getContext('2d');
-  if (!mctx) return null;
-  mctx.font = fontSpec;
-  const widthPx = Math.max(8, Math.ceil(mctx.measureText(text).width) + 8);
-  const heightPx = Math.max(12, Math.ceil(fontSize * 1.45 * scale));
+    const measure = new OffscreenCanvas(16, 16);
+    const mctx = measure.getContext('2d');
+    if (!mctx) return null;
+    mctx.font = fontSpec(3);
+    const rows: string[] = [];
+    let row = '';
+    let rowWidth = 0;
+    let maxRowWidth = 0;
+    for (const ch of text) {
+      const chWidth = mctx.measureText(ch).width / 3;
+      if (row && rowWidth + chWidth > maxWidthPt) {
+        // Break after the last space if there is one; CJK breaks anywhere.
+        const cut = row.lastIndexOf(' ') + 1;
+        const carry = cut > 0 ? row.slice(cut) : '';
+        rows.push(cut > 0 ? row.slice(0, cut) : row);
+        row = carry;
+        rowWidth = carry ? mctx.measureText(carry).width / 3 : 0;
+      }
+      row += ch;
+      rowWidth += chWidth;
+      maxRowWidth = Math.max(maxRowWidth, rowWidth);
+    }
+    rows.push(row);
 
-  const canvas = new OffscreenCanvas(widthPx, heightPx);
-  const ctx = canvas.getContext('2d');
-  if (!ctx) return null;
-  ctx.font = fontSpec;
-  ctx.fillStyle = colorHex;
-  ctx.textBaseline = 'top';
-  ctx.fillText(text, 2, 2);
-  const blob = await canvas.convertToBlob({ type: 'image/png' });
-  return {
-    pngBytes: new Uint8Array(await blob.arrayBuffer()),
-    widthPt: widthPx / scale,
-    heightPt: heightPx / scale,
-  };
+    const lineHeight = fontSize * TEXT_LINE_HEIGHT;
+    const widthPt = maxRowWidth + 3;
+    const heightPt = Math.max(4, fontSize * 1.45 + (rows.length - 1) * lineHeight);
+    const scale = Math.min(3, MAX_RASTER_SIDE_PX / widthPt, MAX_RASTER_SIDE_PX / heightPt);
+
+    const canvas = new OffscreenCanvas(
+      Math.max(1, Math.floor(widthPt * scale)),
+      Math.max(1, Math.floor(heightPt * scale))
+    );
+    const ctx = canvas.getContext('2d');
+    if (!ctx) return null;
+    ctx.font = fontSpec(scale);
+    ctx.fillStyle = colorHex;
+    ctx.textBaseline = 'top';
+    rows.forEach((r, i) => ctx.fillText(r, 2, 2 + i * lineHeight * scale));
+    const blob = await canvas.convertToBlob({ type: 'image/png' });
+    // WebKit counts canvas memory against a small budget until GC runs; hand it back now.
+    canvas.width = canvas.height = 0;
+    return {
+      pngBytes: new Uint8Array(await blob.arrayBuffer()),
+      widthPt,
+      heightPt,
+      rows: rows.length,
+    };
+  } catch {
+    return null;
+  }
 }
 
 function canFontEncode(font: PDFFont, text: string): boolean {
@@ -435,6 +476,11 @@ export async function buildVectorPdfBytes(input: VectorPdfBuildInput): Promise<U
       unicodeFont = null;
     }
   }
+
+  // fontkit never throws for a missing glyph, it silently encodes an empty box instead.
+  const unicodeGlyphs = new Set(unicodeFont?.getCharacterSet() ?? []);
+  const canUnicodeFontEncode = (text: string) =>
+    Array.from(text).every((ch) => unicodeGlyphs.has(ch.codePointAt(0)!));
 
   const helvetica = await outPdf.embedFont(StandardFonts.Helvetica);
   const helveticaBold = await outPdf.embedFont(StandardFonts.HelveticaBold);
@@ -651,7 +697,10 @@ export async function buildVectorPdfBytes(input: VectorPdfBuildInput): Promise<U
       const resolvedHex = resolveStrokeColor(box.color, paperTheme, 'pen');
       const c = hexToRgb(resolvedHex);
       const lines = box.plainText.split('\n');
-      const lineHeight = box.fontSize * 1.35;
+      const lineHeight = box.fontSize * TEXT_LINE_HEIGHT;
+      const maxWidth = Math.max(40, box.width - 12);
+      const color = rgb(c.r, c.g, c.b);
+      let rowIdx = 0; // Wrapped lines take several rows; the next line starts below all of them.
 
       for (let lineIdx = 0; lineIdx < lines.length; lineIdx++) {
         const prefix =
@@ -660,26 +709,38 @@ export async function buildVectorPdfBytes(input: VectorPdfBuildInput): Promise<U
             : box.listMode === 'numbered'
             ? `${lineIdx + 1}. `
             : '';
-        const fullLine = prefix + lines[lineIdx];
-        if (!fullLine) continue;
-
-        const yPos = pageHeight - box.y - box.fontSize - 4 - lineIdx * lineHeight;
-        let chosenFont: PDFFont | null = null;
-        if (canFontEncode(stdFont, fullLine)) {
-          chosenFont = stdFont;
-        } else if (unicodeFont && canFontEncode(unicodeFont, fullLine)) {
-          chosenFont = unicodeFont;
+        // Tabs and control characters have no glyph in any font
+        // eslint-disable-next-line no-control-regex
+        const cleanLine = lines[lineIdx].replace(/\t/g, '    ').replace(/[\x00-\x1f\x7f]/g, '');
+        const fullLine = prefix + cleanLine;
+        const yPos = pageHeight - box.y - box.fontSize - 4 - rowIdx * lineHeight;
+        if (!fullLine) {
+          rowIdx++;
+          continue;
         }
 
-        if (chosenFont) {
-          pdfPage.drawText(fullLine, {
+        const drawWrapped = (text: string, font: PDFFont) => {
+          pdfPage.drawText(text, {
             x: box.x + 6,
             y: yPos,
             size: box.fontSize,
-            font: chosenFont,
-            color: rgb(c.r, c.g, c.b),
-            maxWidth: Math.max(40, box.width - 12),
+            font,
+            color,
+            maxWidth,
+            lineHeight,
           });
+          rowIdx += Math.max(
+            1,
+            breakTextIntoLines(text, outPdf.defaultWordBreaks, maxWidth, (t) =>
+              font.widthOfTextAtSize(t, box.fontSize)
+            ).length
+          );
+        };
+
+        if (canFontEncode(stdFont, fullLine)) {
+          drawWrapped(fullLine, stdFont);
+        } else if (unicodeFont && canUnicodeFontEncode(fullLine)) {
+          drawWrapped(fullLine, unicodeFont);
         } else {
           // Rasterize CJK / emoji line crisply at 3x DPI — zero crash!
           const raster = await rasterizeFallbackTextLine(
@@ -688,27 +749,25 @@ export async function buildVectorPdfBytes(input: VectorPdfBuildInput): Promise<U
             resolvedHex,
             box.bold,
             box.italic,
-            box.fontFamily
+            box.fontFamily,
+            maxWidth
           );
           if (raster) {
             const img = await outPdf.embedPng(raster.pngBytes);
+            await img.embed();
             pdfPage.drawImage(img, {
               x: box.x + 6,
-              y: yPos - box.fontSize * 0.2,
-              width: Math.min(Math.max(40, box.width - 12), raster.widthPt),
+              y: yPos + box.fontSize * 1.25 - raster.heightPt,
+              width: raster.widthPt,
               height: raster.heightPt,
             });
+            rowIdx += raster.rows;
           } else {
-            // Headless Node fallback without OffscreenCanvas: strip unencodable chars safely
-            const safeAscii = fullLine.replace(/[^\x20-\x7E]/g, '?');
-            pdfPage.drawText(safeAscii, {
-              x: box.x + 6,
-              y: yPos,
-              size: box.fontSize,
-              font: stdFont,
-              color: rgb(c.r, c.g, c.b),
-              maxWidth: Math.max(40, box.width - 12),
-            });
+            // No usable OffscreenCanvas: replace only the characters that cannot be encoded
+            const safeText = Array.from(fullLine, (ch) =>
+              (unicodeFont ? canUnicodeFontEncode(ch) : canFontEncode(stdFont, ch)) ? ch : '?'
+            ).join('');
+            drawWrapped(safeText, unicodeFont ?? stdFont);
           }
         }
       }
