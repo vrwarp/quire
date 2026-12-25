@@ -200,6 +200,28 @@ describe('input recorder worker', () => {
     expect(stats.retainedRecords).toBe(CHUNK_CAPACITY + 2);
   });
 
+  it('moves a RAM-only trace to disk once the other tab lets go of the file', async () => {
+    vi.useFakeTimers();
+    try {
+      const file = new FakeHandle();
+      let otherTabOpen = true;
+      const w = await startWorker(async () => {
+        if (otherTabOpen) throw new DOMException('locked', 'NoModificationAllowedError');
+        return file;
+      });
+      await w.send({ type: 'chunk', buffer: makeRecords(3), count: 3 });
+      await vi.advanceTimersByTimeAsync(5000);
+      expect((await w.stats()).backend).toBe('memory-compressed');
+      otherTabOpen = false;
+      await vi.advanceTimersByTimeAsync(30_000);
+      await w.send({ type: 'persist' });
+      expect((await w.stats()).backend).toBe('opfs');
+      expect(file.getSize()).toBe(3 * RECORD_BYTES);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('keeps the saved trace when the disk is full as staged records are moved into it', async () => {
     const saved = new FakeHandle(new Uint8Array(makeRecords(CHUNK_CAPACITY)));
     saved.quotaBytes = saved.getSize();

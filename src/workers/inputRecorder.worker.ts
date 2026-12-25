@@ -36,6 +36,8 @@ const OPFS_TRACE_FILENAME = 'quire-input-trace.bin';
 const OPFS_PERSIST_INTERVAL_MS = 2000;
 const OPFS_LOCK_ATTEMPTS = 6;
 const OPFS_LOCK_RETRY_MS = 200;
+// While another tab holds the trace file, how often to look whether it has gone
+const OPFS_REOPEN_INTERVAL_MS = 30_000;
 // The trace shares the origin's quota with the user's notes, so the file must stay bounded. Trimming
 // a quarter at a time keeps the cost of moving the retained records down rare.
 const OPFS_TRIM_TO_RECORDS = Math.floor(MAX_RETAINED_RECORDS * 0.75);
@@ -66,6 +68,7 @@ let opfsWritable = false;
 let opfsRecords = 0;
 let opfsReadyPromise: Promise<void> | null = null;
 let lastOpfsPersistAt = 0;
+let lastOpfsOpenAt = 0;
 
 // Compressed memory fallback state
 const compressedSegments: CompressedSegment[] = [];
@@ -89,6 +92,7 @@ async function initOpfs(): Promise<void> {
   // Non-zero only when reopening after the handle was lost: those records are already counted
   const alreadyCounted = opfsRecords;
   opfsRecords = 0;
+  lastOpfsOpenAt = performance.now();
   let handle: SyncAccessHandleLike | null = null;
   try {
     const storage = (self as unknown as { navigator?: Navigator }).navigator?.storage;
@@ -139,6 +143,7 @@ async function initOpfs(): Promise<void> {
       backend = 'memory-compressed';
       handle.truncate(opfsRecords * RECORD_BYTES);
     }
+    if (opfsRecords > MAX_RETAINED_RECORDS) trimOpfsTo(OPFS_TRIM_TO_RECORDS);
   } catch {
     // Release the exclusive lock, otherwise nothing can open the file until this worker dies
     try {
@@ -443,6 +448,10 @@ self.onmessage = async (ev: MessageEvent<InputRecorderToWorkerMessage>) => {
     ingestChunk(msg.buffer, msg.count);
   } else if (msg.type === 'persist') {
     if (opfsReadyPromise) await opfsReadyPromise;
+    if (!opfsHandle && performance.now() - lastOpfsOpenAt >= OPFS_REOPEN_INTERVAL_MS) {
+      reopenOpfs();
+      await opfsReadyPromise;
+    }
     persistStagingToOpfs(true);
   } else if (msg.type === 'clear') {
     if (opfsReadyPromise) await opfsReadyPromise;
