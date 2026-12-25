@@ -985,7 +985,14 @@ export function App() {
   };
 
   // Full-Library Backup / Restore & Chromium local-folder auto-backup
+  const backupInFlightRef = useRef(false);
   const handleExportFullBackup = async (preferShare: boolean) => {
+    // Each run holds the whole library in memory several times over: never run two at once
+    if (backupInFlightRef.current) {
+      showToast('A backup is already being created…');
+      return;
+    }
+    backupInFlightRef.current = true;
     try {
       flushPendingSaves();
       const {
@@ -1020,6 +1027,8 @@ export function App() {
     } catch (err) {
       logDiagnostic('error', 'backup', 'Full-library backup failed', err);
       showToast(`Backup failed: ${(err as Error).message}`);
+    } finally {
+      backupInFlightRef.current = false;
     }
   };
 

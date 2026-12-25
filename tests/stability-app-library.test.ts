@@ -325,4 +325,20 @@ describe('App library stability', () => {
     expect(read).not.toHaveBeenCalled();
     expect(root.querySelector('.toast-banner')!.textContent).toContain('200 MB');
   });
+
+  it('never builds two full-library backups at the same time', async () => {
+    makeNote('A');
+    makeNote('B');
+    makeNote('C');
+    await mount();
+    const zip = deferred<Uint8Array>();
+    archive.exportFullLibraryBackup.mockReturnValue(zip.promise);
+    button('Backup Recommended').click();
+    button('Backup Recommended').click();
+    await settle(40);
+    expect(archive.exportFullLibraryBackup).toHaveBeenCalledTimes(1);
+    zip.resolve(new Uint8Array(1));
+    await settle(40);
+    expect(archive.shareOrDownloadFile).toHaveBeenCalledTimes(1);
+  });
 });
