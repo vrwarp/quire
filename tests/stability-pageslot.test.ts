@@ -367,4 +367,11 @@ describe('renderDryHighlighterLayer', () => {
     expect(draw()).toBe(true);
     expect(draws.at(-1)!.source).not.toBe(scratch);
   });
+
+  it('does not throw for a damaged page without dimensions', () => {
+    const page = document.createElement('canvas');
+    expect(() =>
+      renderDryHighlighterLayer(page, [stroke('h1')], NaN, undefined as unknown as number, 1, 'light')
+    ).not.toThrow();
+  });
 });

@@ -171,8 +171,10 @@ export function renderDryHighlighterLayer(
     return true;
   }
 
-  const pxW = Math.max(1, Math.round(widthPt * scale));
-  const pxH = Math.max(1, Math.round(heightPt * scale));
+  // `|| 1`: a damaged page without dimensions yields NaN, which a canvas turns into a size of 0,
+  // and drawing a 0-size scratch buffer throws
+  const pxW = Math.max(1, Math.round(widthPt * scale)) || 1;
+  const pxH = Math.max(1, Math.round(heightPt * scale)) || 1;
   if (canvas.width !== pxW || canvas.height !== pxH) {
     canvas.width = pxW;
     canvas.height = pxH;
@@ -245,8 +247,8 @@ export function appendDryPenStroke(
   paperTheme: PaperTheme
 ): boolean {
   if (stroke.tool !== 'pen') return false;
-  const pxW = Math.max(1, Math.round(widthPt * scale));
-  const pxH = Math.max(1, Math.round(heightPt * scale));
+  const pxW = Math.max(1, Math.round(widthPt * scale)) || 1;
+  const pxH = Math.max(1, Math.round(heightPt * scale)) || 1;
   if (canvas.width !== pxW || canvas.height !== pxH) {
     return false;
   }
@@ -289,8 +291,8 @@ export function renderDryPenLayer(
     return true;
   }
 
-  const pxW = Math.max(1, Math.round(widthPt * scale));
-  const pxH = Math.max(1, Math.round(heightPt * scale));
+  const pxW = Math.max(1, Math.round(widthPt * scale)) || 1;
+  const pxH = Math.max(1, Math.round(heightPt * scale)) || 1;
   if (canvas.width !== pxW || canvas.height !== pxH) {
     canvas.width = pxW;
     canvas.height = pxH;
