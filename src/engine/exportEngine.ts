@@ -99,12 +99,42 @@ async function collectBlobsForNotes(notes: NoteDocument[]): Promise<Record<strin
     }
   }
 
+  return await loadBlobs(blobKeys);
+}
+
+async function loadBlobs(blobKeys: Iterable<string>): Promise<Record<string, Uint8Array>> {
   const blobs: Record<string, Uint8Array> = {};
   for (const key of blobKeys) {
     const data = await quireStorage.loadBlob(key);
     if (data) blobs[key] = data;
   }
   return blobs;
+}
+
+/** Only what the exported pages draw: no audio, no assets of pages outside the range. */
+async function collectPdfExportBlobs(
+  note: NoteDocument,
+  pageIndices?: number[]
+): Promise<Record<string, Uint8Array>> {
+  const pages =
+    pageIndices && pageIndices.length > 0
+      ? note.pages.filter((_, i) => pageIndices.includes(i))
+      : note.pages;
+  const blobKeys = new Set<string>();
+  for (const p of pages) {
+    if (p.source.kind === 'pdf') blobKeys.add(p.source.blobKey);
+    for (const img of note.imagesByPage[p.pageId] ?? []) blobKeys.add(img.blobKey);
+  }
+  return await loadBlobs(blobKeys);
+}
+
+/** `loadBlob` hands over a fresh copy per call, so its buffers can move to the worker as they are. */
+function blobTransferList(blobs: Record<string, Uint8Array>): Transferable[] {
+  const buffers = new Set<Transferable>();
+  for (const v of Object.values(blobs)) {
+    if (v.byteLength > 0) buffers.add(v.buffer);
+  }
+  return [...buffers];
 }
 
 /**
@@ -115,26 +145,19 @@ export async function exportNoteToVectorPdf(
   options: PdfExportOptions = { includeBackground: true }
 ): Promise<Uint8Array> {
   options.onProgress?.(2, 'Loading page assets…');
-  const blobs = await collectBlobsForNotes([note]);
+  const blobs = await collectPdfExportBlobs(note, options.pageIndices);
 
   if (typeof Worker !== 'undefined') {
-    const transfer: Transferable[] = [];
-    const clonedBlobs: Record<string, Uint8Array> = {};
-    for (const [k, v] of Object.entries(blobs)) {
-      const copy = new Uint8Array(v);
-      clonedBlobs[k] = copy;
-      if (copy.byteLength > 0) transfer.push(copy.buffer);
-    }
     return await callExportWorker<Uint8Array>(
       'exportVectorPdf',
       {
         note,
-        blobs: clonedBlobs,
+        blobs,
         includeBackground: options.includeBackground,
         pageIndices: options.pageIndices,
         fontUrl: getUnicodeFontUrl(),
       },
-      transfer,
+      blobTransferList(blobs),
       options.onProgress
     );
   }
@@ -195,7 +218,7 @@ export async function exportPageToPng(
       const bytes = await quireStorage.loadBlob(img.blobKey);
       if (!bytes) continue;
       try {
-        const bmp = await createImageBitmap(new Blob([new Uint8Array(bytes)]));
+        const bmp = await createImageBitmap(new Blob([bytes as BlobPart]));
         const cropW = Math.max(0.1, img.crop.w);
         const cropH = Math.max(0.1, img.crop.h);
         const sx = img.crop.x * bmp.width;
@@ -291,17 +314,10 @@ export async function exportNoteToQuireBundle(
   };
 
   if (typeof Worker !== 'undefined') {
-    const transfer: Transferable[] = [];
-    const cloned: Record<string, Uint8Array> = {};
-    for (const [k, v] of Object.entries(blobs)) {
-      const copy = new Uint8Array(v);
-      cloned[k] = copy;
-      if (copy.byteLength > 0) transfer.push(copy.buffer);
-    }
     return await callExportWorker<Uint8Array>(
       'packArchive',
-      { manifest, blobs: cloned },
-      transfer,
+      { manifest, blobs },
+      blobTransferList(blobs),
       onProgress
     );
   }
@@ -338,17 +354,10 @@ export async function exportFullLibraryBackup(
   };
 
   if (typeof Worker !== 'undefined') {
-    const transfer: Transferable[] = [];
-    const cloned: Record<string, Uint8Array> = {};
-    for (const [k, v] of Object.entries(blobs)) {
-      const copy = new Uint8Array(v);
-      cloned[k] = copy;
-      if (copy.byteLength > 0) transfer.push(copy.buffer);
-    }
     return await callExportWorker<Uint8Array>(
       'packArchive',
-      { manifest, blobs: cloned },
-      transfer,
+      { manifest, blobs },
+      blobTransferList(blobs),
       onProgress
     );
   }
@@ -464,7 +473,7 @@ export async function importQuireBundle(bytes: Uint8Array): Promise<NoteDocument
 }
 
 export function triggerFileDownload(data: Uint8Array | Blob, fileName: string, mimeType: string): void {
-  const blob = data instanceof Blob ? data : new Blob([new Uint8Array(data)], { type: mimeType });
+  const blob = data instanceof Blob ? data : new Blob([data as BlobPart], { type: mimeType });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
@@ -485,7 +494,7 @@ export async function shareOrDownloadFile(
   mimeType: string,
   preferShareSheet = false
 ): Promise<'shared' | 'downloaded'> {
-  const blob = data instanceof Blob ? data : new Blob([new Uint8Array(data)], { type: mimeType });
+  const blob = data instanceof Blob ? data : new Blob([data as BlobPart], { type: mimeType });
   if (preferShareSheet && typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
     try {
       const file = new File([blob], fileName, { type: mimeType });
