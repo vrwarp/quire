@@ -354,7 +354,8 @@ class QuireStorage {
   }
 
   private async doInit(): Promise<void> {
-    await this.ensurePersistentStorage();
+    // Never awaited: Firefox keeps persist() pending until its permission prompt is answered
+    void this.ensurePersistentStorage();
 
     const canUseWorkerOpfs =
       typeof Worker !== 'undefined' &&
