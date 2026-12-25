@@ -241,4 +241,14 @@ describe('storage worker: page WAL and snapshots', () => {
     fault.onRemove = null;
     expect(await strokeIds('n1', 'p1')).toEqual(['new']);
   });
+
+  it('reports an unreadable page instead of presenting it as blank', async () => {
+    await rpc('saveNote', { note: note('n1', [page('p1', 'a')]) });
+    fault.onOpen = (name) => {
+      if (name === 'p1.qbin') throw named('NoModificationAllowedError');
+    };
+    await expect(rpc('loadNote', { noteId: 'n1' })).rejects.toThrow('NoModificationAllowedError');
+    fault.onOpen = null;
+    expect(await strokeIds('n1', 'p1')).toEqual(['a']);
+  });
 });

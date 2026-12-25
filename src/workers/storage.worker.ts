@@ -155,7 +155,8 @@ function findWalAppendOffset(sah: SyncHandle): number {
 
 async function readOpfsSync(
   dir: FileSystemDirectoryHandle,
-  fileName: string
+  fileName: string,
+  strict = false
 ): Promise<Uint8Array | null> {
   try {
     const fh = (await dir.getFileHandle(sanitizeFileKey(fileName))) as FileHandleWithSync;
@@ -169,7 +170,9 @@ async function readOpfsSync(
     } finally {
       sah.close();
     }
-  } catch {
+  } catch (err) {
+    // Only a missing file means "no data": a locked or failing file must not pass for an empty one
+    if (strict && (err as { name?: string } | null)?.name !== 'NotFoundError') throw err;
     return null;
   }
 }
@@ -329,12 +332,12 @@ function collectBlobKeysFromNote(
 async function loadPagePayload(pageId: string): Promise<PagePayload> {
   await ensureOpfsDirs();
   // Check WAL first for uncompacted latest frames
-  const walBytes = await readOpfsSync(walDir!, `${pageId}.wal`);
+  const walBytes = await readOpfsSync(walDir!, `${pageId}.wal`, true);
   if (walBytes && walBytes.byteLength > 0) {
     const walDecoded = decodeLatestWalFrame(walBytes);
     if (walDecoded) return walDecoded;
   }
-  const qbinBytes = await readOpfsSync(pagesDir!, `${pageId}.qbin`);
+  const qbinBytes = await readOpfsSync(pagesDir!, `${pageId}.qbin`, true);
   if (qbinBytes && qbinBytes.byteLength > 0) {
     return decodePageQbin(qbinBytes);
   }
