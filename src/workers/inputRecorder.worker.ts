@@ -59,6 +59,7 @@ let opfsHandle: SyncAccessHandleLike | null = null;
 let opfsRecords = 0;
 let opfsReadyPromise: Promise<void> | null = null;
 let lastOpfsPersistAt = 0;
+let opfsUnsynced = false; // bytes written since the last flush() to the device
 
 // Compressed memory fallback state
 const compressedSegments: CompressedSegment[] = [];
@@ -96,6 +97,7 @@ async function initOpfs(): Promise<void> {
     const existingRecs = Math.floor(existingBytes / RECORD_BYTES);
     if (existingBytes !== existingRecs * RECORD_BYTES) {
       handle.truncate(existingRecs * RECORD_BYTES);
+      opfsUnsynced = true;
     }
     opfsHandle = handle;
     opfsRecords = existingRecs;
@@ -109,6 +111,7 @@ async function initOpfs(): Promise<void> {
         const writeAt = opfsRecords * RECORD_BYTES;
         opfsHandle.write(raw, { at: writeAt });
         opfsRecords += seg.count;
+        opfsUnsynced = true;
       }
       compressedSegments.length = 0;
       compressedRecords = 0;
@@ -143,6 +146,7 @@ function flushStagingToStorage(): void {
       opfsHandle.write(view, { at: writeAt });
       opfsRecords += stagingCount;
       stagingCount = 0;
+      opfsUnsynced = true;
       return;
     } catch {
       // Fall through to compressed memory if OPFS write fails (e.g. quota exceeded)
@@ -181,12 +185,17 @@ function persistStagingToOpfs(sync: boolean): void {
   if (!opfsHandle) return;
   lastOpfsPersistAt = performance.now();
   flushStagingToStorage();
-  if (sync && opfsHandle) {
-    try {
-      opfsHandle.flush();
-    } catch {
-      // ignore
-    }
+  if (sync) syncOpfs();
+}
+
+/** Skipped when nothing was written: a storage sync is the costliest thing this worker does. */
+function syncOpfs(): void {
+  if (!opfsHandle || !opfsUnsynced) return;
+  try {
+    opfsHandle.flush();
+    opfsUnsynced = false;
+  } catch {
+    // ignore
   }
 }
 
@@ -316,13 +325,7 @@ async function buildStreamingExport(
 
 async function writeExport(meta: Record<string, unknown>, sink: ExportSink): Promise<number> {
   flushStagingToStorage();
-  if (opfsHandle) {
-    try {
-      opfsHandle.flush();
-    } catch {
-      // ignore
-    }
-  }
+  syncOpfs();
 
   // Capture chunks may land between awaits below: export exactly what the header describes.
   const handle = opfsHandle;

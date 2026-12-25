@@ -266,4 +266,16 @@ describe('input trace worker', () => {
       });
     }
   }
+
+  it('syncs storage only when records were written since the last sync', async () => {
+    const handle = makeHandle();
+    const { post } = await bootWorker(handle);
+    await post({ type: 'persist' });
+    expect(handle.flush).toHaveBeenCalledTimes(0);
+    await post({ type: 'chunk', buffer: makeChunk(0).buffer as ArrayBuffer, count: 3 });
+    await post({ type: 'persist' });
+    await post({ type: 'persist' });
+    expect(handle.flush).toHaveBeenCalledTimes(1);
+    expect(handle.getSize()).toBe(3 * RECORD_STRIDE * 8);
+  });
 });
