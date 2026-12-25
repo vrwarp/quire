@@ -2604,38 +2604,18 @@ export function NoteEditor({
     commitInkStroke(active);
   };
 
-  // One eraser sweep is one undo step. A step per erased dab would let a single long sweep push
-  // everything, its own beginning included, out of the capped undo stack.
-  const eraserSweepRef = useRef<{ before: VectorStroke[]; command: UndoCommand } | null>(null);
+  // The undo step of the current eraser sweep (mutatePageStrokes folds a whole sweep into one), so
+  // that a pinch can take back what its first finger rubbed out on landing.
+  const eraserSweepRef = useRef<{ command: UndoCommand } | null>(null);
 
   const eraseStrokes = (
     pageId: string,
     updater: (prev: VectorStroke[]) => VectorStroke[],
     label: string
   ) => {
-    const before = noteRef.current.strokesByPage[pageId] ?? [];
-    const after = updater(before);
-    const sweep = eraserSweepRef.current;
-    const continues = sweep !== null && undoStackRef.current.at(-1) === sweep.command;
-    mutatePageStrokes(pageId, () => after, label);
-    if (!continues) {
-      const command = undoStackRef.current.at(-1);
-      eraserSweepRef.current = command ? { before, command } : null;
-      return;
-    }
-    const restore = (list: VectorStroke[]) => {
-      const redo = redoStackRef.current;
-      mutatePageStrokes(pageId, () => list, label);
-      undoStackRef.current.pop();
-      redoStackRef.current = redo;
-    };
-    const command: UndoCommand = {
-      description: label,
-      undo: () => restore(sweep.before),
-      redo: () => restore(after),
-    };
-    undoStackRef.current.splice(-2, 2, command);
-    eraserSweepRef.current = { before: sweep.before, command };
+    mutatePageStrokes(pageId, updater, label);
+    const command = undoStackRef.current.at(-1);
+    eraserSweepRef.current = command ? { command } : null;
   };
 
   const applyEraserAt = (pageId: string, xPt: number, yPt: number) => {

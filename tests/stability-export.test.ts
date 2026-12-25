@@ -159,15 +159,16 @@ describe('.quire import never destroys local ink', () => {
     expect(fake.saveNoteCalls).toEqual([]);
   });
 
-  it('clears pages the newer archived version erased', async () => {
+  it('keeps local ink that a newer archived version lacks and files that version as a copy', async () => {
     const local = createNewNote(DEFAULT_SETTINGS, null, 'Mine');
     const pid = local.pages[0].pageId;
     const newer = structuredClone(local);
     newer.hlc.ts += 1000;
     local.strokesByPage[pid] = [stroke('erased-later', pid)];
     await quireStorage.saveNote(local);
-    await importQuireArchive(archive({ kind: 'quire-note', note: newer }));
-    expect(await strokeIds(local.id)).toEqual([]);
+    const res = await importQuireArchive(archive({ kind: 'quire-note', note: newer }));
+    expect(await strokeIds(local.id)).toEqual(['erased-later']);
+    expect(await strokeIds(res.conflictCopies[0].id)).toEqual([]);
   });
 
   it('never replaces a longer local recording with the shorter archived one', async () => {
@@ -216,7 +217,7 @@ describe('.quire import never destroys local ink', () => {
     expect(await strokeIds(res.importedNotes[0].id)).toEqual(['ink']);
   });
 
-  it('keeps a page added offline here when a newer version from another device replaces the note', async () => {
+  it('keeps a page added offline here when a newer version from another device is imported', async () => {
     const local = createNewNote(DEFAULT_SETTINGS, null, 'Shared');
     const remote = structuredClone(local);
     remote.title = 'Renamed';
@@ -226,9 +227,9 @@ describe('.quire import never destroys local ink', () => {
     await quireStorage.saveNote(local);
 
     const res = await importQuireArchive(archive({ kind: 'quire-note', note: remote }));
-    expect((await quireStorage.loadNote(local.id))!.title).toBe('Renamed');
+    expect(await strokeIds(local.id)).toEqual(['offline-ink']);
     expect(res.conflictCopies).toHaveLength(1);
-    expect(await strokeIds(res.conflictCopies[0].id)).toEqual(['offline-ink']);
+    expect(res.conflictCopies[0].title).toContain('Renamed');
   });
 });
 
