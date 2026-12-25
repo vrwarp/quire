@@ -183,6 +183,60 @@ describe('installChromeInsets', () => {
     vi.unstubAllGlobals();
     vi.restoreAllMocks();
   });
+  it('still publishes the same insets as a full recompute across iPad window changes', async () => {
+    const frames: FrameRequestCallback[] = [];
+    vi.stubGlobal('requestAnimationFrame', (cb: FrameRequestCallback) => frames.push(cb));
+    vi.stubGlobal('navigator', { userAgent: 'iPad', standalone: true, maxTouchPoints: 5 });
+    vi.stubGlobal('screen', { width: 820, height: 1180 });
+    let envTop = 0;
+    vi.spyOn(window, 'getComputedStyle').mockImplementation(
+      () => ({ paddingTop: `${envTop}px` }) as CSSStyleDeclaration
+    );
+    vi.resetModules();
+    const { installChromeInsets, computeChromeInsets } = await import('../src/engine/safeArea');
+    const root = document.documentElement;
+    const resize = (width: number, height: number, top: number) => {
+      envTop = top;
+      vi.stubGlobal('innerWidth', width);
+      vi.stubGlobal('innerHeight', height);
+      window.dispatchEvent(new Event('resize'));
+      frames.splice(0).forEach((cb) => cb(0));
+    };
+
+    vi.stubGlobal('innerWidth', 820);
+    vi.stubGlobal('innerHeight', 1180);
+    installChromeInsets();
+    expect(root.style.getPropertyValue('--status-bar-fallback')).toBe('24px');
+
+    const steps: [number, number, number][] = [
+      [820, 1180, 24],
+      [600, 900, 0],
+      [600, 900, 24],
+      [1180, 820, 0],
+      [820, 1156, 0],
+      [820, 1180, 0],
+    ];
+    for (const [width, height, top] of steps) {
+      resize(width, height, top);
+      const want = computeChromeInsets({
+        standalone: true,
+        iPad: true,
+        viewportWidth: width,
+        viewportHeight: height,
+        screenWidth: 820,
+        screenHeight: 1180,
+        envSafeTop: top,
+      });
+      expect(root.style.getPropertyValue('--status-bar-fallback')).toBe(`${want.statusBarFallback}px`);
+      expect(root.style.getPropertyValue('--window-controls-inset')).toBe(
+        `${want.windowControlsInset}px`
+      );
+      expect(root.hasAttribute('data-windowed')).toBe(want.windowed);
+      expect(root.hasAttribute('data-standalone')).toBe(true);
+    }
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
 });
 
 describe('WindowLockCoordinator cold launch', () => {
