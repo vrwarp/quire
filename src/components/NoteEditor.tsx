@@ -1919,6 +1919,13 @@ export function NoteEditor({
     });
   };
 
+  const lastEraserSampleRef = useRef<{
+    stroke: object | null;
+    ink: VectorStroke[] | undefined;
+    x: number;
+    y: number;
+  }>({ stroke: null, ink: undefined, x: 0, y: 0 });
+
   const handlePointerMove = (e: PointerEvent, page: PageDescriptor, pageEl: HTMLDivElement) => {
     if (e.pointerType === 'touch' && palmGuardRef.current.shouldRejectTouch(e)) return;
 
@@ -1944,7 +1951,7 @@ export function NoteEditor({
     if (tool === 'lasso') {
       // Hovering (Pencil or mouse) with no drag or marquee in progress: nothing to measure.
       if (!lassoDragRef.current.active && !lassoDrawingRef.current) return;
-      const pageMayHaveMoved = lassoGeomRef.current === null;
+      const pageMayHaveMoved = lassoGeomRef.current === null || pinchActiveRef.current;
       const { offsetX, offsetY, pRect } = getLassoPageOffsets(pageEl);
       const pt = { x: (e.clientX - pRect.left) / zoom, y: (e.clientY - pRect.top) / zoom };
       const paperTheme: PaperTheme = getEffectivePaperTheme(page);
@@ -2036,6 +2043,19 @@ export function NoteEditor({
     // Active Eraser sweep + live 120 Hz circular cursor ring
     if (active.color === 'eraser') {
       const pt = toPageCoords(e.clientX, e.clientY);
+      // Pressure/tilt-only moves of a still Pencil: this exact spot was just swept, so there is
+      // nothing left to test, commit or redraw unless the page's ink changed since.
+      const inkNow = noteRef.current.strokesByPage[page.pageId];
+      const swept = lastEraserSampleRef.current;
+      if (
+        swept.stroke === active &&
+        swept.ink === inkNow &&
+        swept.x === pt.x &&
+        swept.y === pt.y
+      ) {
+        return;
+      }
+      lastEraserSampleRef.current = { stroke: active, ink: inkNow, x: pt.x, y: pt.y };
       applyEraserAt(page.pageId, pt.x, pt.y);
       sendToWetWorker({
         type: 'eraser-cursor',
