@@ -3,7 +3,8 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { PDFArray, PDFContentStream, PDFDocument, PDFName, PDFRawStream, decodePDFRawStream, degrees } from 'pdf-lib';
 import { buildVectorPdfBytes } from '../src/engine/pdfVectorBuilder';
 import { createNewNote, DEFAULT_SETTINGS } from '../src/engine/storage';
-import type { NoteDocument, StrokePoint, VectorStroke } from '../src/types';
+import { getPaperTemplateGeometry, getPaperTemplateSvgDataUri } from '../src/engine/paperTemplate';
+import type { NoteDocument, PaperTheme, StrokePoint, VectorStroke } from '../src/types';
 
 const PNG_1PX = Uint8Array.from(
   atob(
@@ -219,6 +220,43 @@ describe('pdfVectorBuilder stability', () => {
     expect(await pageContent(out, 1)).toContain('Tj');
   });
 
+  it('keeps the crop of photos larger than the iOS canvas limit and frees each canvas', async () => {
+    const canvases: Array<{ width: number; height: number; drawnTo?: number[] }> = [];
+    vi.stubGlobal('createImageBitmap', async () => ({ width: 8064, height: 6048, close() {} }));
+    vi.stubGlobal(
+      'OffscreenCanvas',
+      class {
+        drawnTo?: number[];
+        constructor(
+          public width: number,
+          public height: number
+        ) {
+          if (width * height > 4096 * 4096) throw new Error('canvas too large');
+          canvases.push(this);
+        }
+        getContext() {
+          return { drawImage: (...a: unknown[]) => (this.drawnTo = a.slice(5) as number[]) };
+        }
+        async convertToBlob() {
+          return { arrayBuffer: async () => PNG_1PX.slice().buffer };
+        }
+      }
+    );
+    try {
+      const note = createNewNote(DEFAULT_SETTINGS, null, 'T');
+      const pageId = note.pages[0].pageId;
+      const crop = { x: 0, y: 0, w: 1, h: 0.9 };
+      const box = { x: 0, y: 0, width: 50, height: 50, rotation: 0 };
+      note.imagesByPage = { [pageId]: [{ id: 'i', pageId, blobKey: 'img', crop, ...box }] };
+      await build(note, { img: PNG_1PX });
+      expect(canvases).toHaveLength(1);
+      expect(canvases[0].drawnTo).toEqual([0, 0, 4096, 2765]);
+      expect(canvases[0].width).toBe(0);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   describe('text the fonts cannot encode', () => {
     const textNote = (plainText: string): NoteDocument => {
       const note = createNewNote(DEFAULT_SETTINGS, null, 'T');
@@ -304,5 +342,31 @@ describe('pdfVectorBuilder stability', () => {
       expect(ys).toHaveLength(2);
       expect(ys[0] - ys[1]).toBeGreaterThan(20 * 1.35 * 1.5);
     });
+  });
+});
+
+describe('paperTemplate stability', () => {
+  it('terminates for infinite or absurd page sizes from a damaged archive', () => {
+    for (const template of ['lined', 'grid', 'dotted'] as const) {
+      const geom = getPaperTemplateGeometry(template, JSON.parse('1e999'), 1e12);
+      const count =
+        geom.kind === 'lined'
+          ? geom.ruleYsPt.length
+          : geom.kind === 'grid'
+          ? geom.horizontalYsPt.length + geom.verticalXsPt.length
+          : geom.kind === 'dotted'
+          ? geom.xsPt.length + geom.ysPt.length
+          : 0;
+      expect(count).toBeGreaterThan(10);
+      expect(count).toBeLessThan(2000);
+    }
+  });
+
+  it('falls back to light paper for an unknown theme instead of throwing', async () => {
+    const theme = 'sepia' as unknown as PaperTheme;
+    expect(getPaperTemplateSvgDataUri('lined', theme)).toContain('data:image/svg+xml');
+    const note = createNewNote(DEFAULT_SETTINGS, null, 'T');
+    note.pages[0].source = { kind: 'template', template: 'lined', theme };
+    expect((await build(note)).byteLength).toBeGreaterThan(500);
   });
 });

@@ -168,7 +168,7 @@ export function PageSlot({
 
   const scaledW = Math.round(page.widthPt * zoom);
   const scaledH = Math.round(page.heightPt * zoom);
-  const palette = PAPER_THEME_PALETTE[paperTheme];
+  const palette = PAPER_THEME_PALETTE[paperTheme] ?? PAPER_THEME_PALETTE.light;
 
   const templateSvgSpec = useMemo(() => {
     if (page.source.kind !== 'template' || page.source.template === 'blank') {
