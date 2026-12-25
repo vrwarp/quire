@@ -259,8 +259,8 @@ class QuireStorage {
 
   // Fallback IndexedDB handle (used in Private Browsing or Vitest/jsdom, and for v1 migration reads)
   private legacyDbPromise: Promise<IDBDatabase> | null = null;
-  // In-memory streaming audio buffer for IndexedDB fallback only
-  private fallbackAudioStreams = new Map<string, Uint8Array[]>();
+  // Recording so far per blob key, for IndexedDB fallback only
+  private fallbackAudioStreams = new Map<string, Uint8Array>();
   private fallbackThumbs = new Map<string, Uint8Array>();
   // Content last confirmed on disk per page (note state is immutable, so identity means unchanged).
   // Weak, so tracking never keeps a closed note's ink alive.
@@ -556,15 +556,23 @@ class QuireStorage {
 
   async saveBlob(key: string, data: Uint8Array | Blob): Promise<void> {
     await this.init();
-    const bytes = data instanceof Blob ? new Uint8Array(await data.arrayBuffer()) : new Uint8Array(data);
+    const bytes = data instanceof Blob ? new Uint8Array(await data.arrayBuffer()) : data;
     if (this.backend === 'sqlite-opfs') {
-      await this.callWorker('saveBlob', { key, data: bytes }, [bytes.buffer]);
+      // The buffer is transferred away, so the caller's own bytes need a copy
+      const owned = bytes === data ? new Uint8Array(bytes) : bytes;
+      await this.callWorker('saveBlob', { key, data: owned }, [owned.buffer]);
       return;
     }
+    await this.putFallbackBlob(key, bytes);
+  }
+
+  private async putFallbackBlob(key: string, bytes: Uint8Array): Promise<void> {
+    // put() clones the whole underlying buffer, so only a partial view needs a compact copy first
+    const exact = bytes.byteLength === bytes.buffer.byteLength ? bytes : new Uint8Array(bytes);
     const db = await this.openLegacyDB();
     await new Promise<void>((resolve, reject) => {
       const tx = db.transaction(STORE_BLOBS, 'readwrite');
-      tx.objectStore(STORE_BLOBS).put(bytes, key);
+      tx.objectStore(STORE_BLOBS).put(exact, key);
       tx.oncomplete = () => resolve();
       tx.onerror = () => reject(tx.error);
     });
@@ -576,18 +584,14 @@ class QuireStorage {
     if (this.backend === 'sqlite-opfs') {
       return await this.callWorker<number>('appendBlobChunk', { key, data: bytes }, [bytes.buffer]);
     }
-    const existing = this.fallbackAudioStreams.get(key) ?? [];
-    existing.push(bytes);
-    this.fallbackAudioStreams.set(key, existing);
-    const totalLen = existing.reduce((sum, b) => sum + b.byteLength, 0);
-    const merged = new Uint8Array(totalLen);
-    let offset = 0;
-    for (const part of existing) {
-      merged.set(part, offset);
-      offset += part.byteLength;
-    }
-    await this.saveBlob(key, merged);
-    return totalLen;
+    const prev = this.fallbackAudioStreams.get(key);
+    const offset = prev?.byteLength ?? 0;
+    const merged = new Uint8Array(offset + bytes.byteLength);
+    if (prev) merged.set(prev);
+    merged.set(bytes, offset);
+    this.fallbackAudioStreams.set(key, merged);
+    await this.putFallbackBlob(key, merged);
+    return merged.byteLength;
   }
 
   async finalizeBlobStream(key: string): Promise<void> {

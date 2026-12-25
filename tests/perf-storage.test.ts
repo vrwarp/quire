@@ -230,3 +230,83 @@ describe('thumbnail pen layer', () => {
     }
   });
 });
+
+/** Just enough IndexedDB for the fallback paths; values are cloned like the real one. */
+function fakeIndexedDb() {
+  const stores = new Map<string, Map<string, unknown>>();
+  const reads: string[] = [];
+  const request = (value: () => unknown) => {
+    const req = { result: undefined as unknown, onsuccess: null as (() => void) | null };
+    queueMicrotask(() => {
+      req.result = value();
+      req.onsuccess?.();
+    });
+    return req;
+  };
+  const db = {
+    objectStoreNames: { contains: (n: string) => stores.has(n) },
+    createObjectStore: (n: string) => stores.set(n, new Map()),
+    transaction: (n: string) => {
+      const tx = { oncomplete: null as (() => void) | null, objectStore: () => store };
+      const data = stores.get(n)!;
+      const write = (fn: () => void) => {
+        fn();
+        queueMicrotask(() => tx.oncomplete?.());
+      };
+      const store = {
+        put: (v: { id?: string }, k?: string) =>
+          write(() => data.set(k ?? v.id!, structuredClone(v))),
+        delete: (k: string) => write(() => data.delete(k)),
+        get: (k: string) => request(() => structuredClone(data.get(k))),
+        getAll: () => {
+          reads.push(n);
+          return request(() => structuredClone([...data.values()]));
+        },
+        openCursor: () => {
+          reads.push(n);
+          const rows = [...data.values()];
+          let i = 0;
+          const req = { result: null as unknown, onsuccess: null as (() => void) | null };
+          const step = () =>
+            queueMicrotask(() => {
+              const value = rows[i++];
+              req.result = value ? { value: structuredClone(value), continue: step } : null;
+              req.onsuccess?.();
+            });
+          step();
+          return req;
+        },
+      };
+      return tx;
+    },
+  };
+  const open = () => {
+    const req = { result: db, onsuccess: null as (() => void) | null, onupgradeneeded: null as (() => void) | null };
+    queueMicrotask(() => {
+      if (stores.size === 0) req.onupgradeneeded?.();
+      req.onsuccess?.();
+    });
+    return req;
+  };
+  return { open, reads };
+}
+
+describe('IndexedDB fallback', () => {
+  let idb: ReturnType<typeof fakeIndexedDb>;
+  beforeEach(() => {
+    idb = fakeIndexedDb();
+    vi.stubGlobal('indexedDB', idb);
+  });
+  afterEach(() => vi.unstubAllGlobals());
+
+  it('stores the whole recording after every appended chunk', async () => {
+    const { quireStorage } = await freshStorage();
+    expect(await quireStorage.appendBlobChunk('aud', new Uint8Array([1, 2]))).toBe(2);
+    expect(await quireStorage.appendBlobChunk('aud', new Uint8Array([3]))).toBe(3);
+    expect([...(await quireStorage.loadBlob('aud'))!]).toEqual([1, 2, 3]);
+    await quireStorage.saveBlob('view', new Uint8Array([9, 8, 7, 6]).subarray(1, 3));
+    const stored = await quireStorage.loadBlob('view');
+    expect([...stored!]).toEqual([8, 7]);
+    expect(stored!.buffer.byteLength).toBe(2);
+  });
+});
