@@ -308,4 +308,21 @@ describe('App library stability', () => {
     expect(db.size).toBe(0);
     expect(storage.deleteBlob).toHaveBeenCalledWith('b3');
   });
+
+  it('tells the user when a picked file cannot be read, and never buffers an oversized PDF', async () => {
+    await mount();
+    const read = vi.fn(async () => {
+      throw new Error('NotReadableError');
+    });
+    pick(Object.assign(new File(['x'], 'icloud.pdf'), { arrayBuffer: read }) as File);
+    await settle(40);
+    expect(root.querySelector('.toast-banner')!.textContent).toContain('NotReadableError');
+    read.mockClear();
+    const huge = Object.assign(new File(['x'], 'huge.pdf'), { arrayBuffer: read }) as File;
+    Object.defineProperty(huge, 'size', { value: 900 * 1024 * 1024 });
+    pick(huge);
+    await settle(40);
+    expect(read).not.toHaveBeenCalled();
+    expect(root.querySelector('.toast-banner')!.textContent).toContain('200 MB');
+  });
 });

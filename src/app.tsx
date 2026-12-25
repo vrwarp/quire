@@ -688,8 +688,21 @@ export function App() {
 
   const handleImportFile = useCallback(
     async (file: File) => {
-      const bytes = new Uint8Array(await file.arrayBuffer());
-      if (file.name.toLowerCase().endsWith('.quire')) {
+      const isArchive = file.name.toLowerCase().endsWith('.quire');
+      if (!isArchive && file.size > 200 * 1024 * 1024) {
+        // Same limit as pdfEngine, checked before reading: buffering the file can kill an iPad tab
+        showToast('PDF exceeds 200 MB safety limit. Please split or compress the PDF first.');
+        return;
+      }
+      let bytes: Uint8Array;
+      try {
+        bytes = new Uint8Array(await file.arrayBuffer());
+      } catch (err) {
+        logDiagnostic('error', 'import', `Failed to read ${file.name}`, err);
+        showToast(`Could not read "${file.name}": ${(err as Error).message}`);
+        return;
+      }
+      if (isArchive) {
         // Re-reads what the archive changed on disk, including the open note: its in-memory copy
         // would otherwise overwrite the restored version on the next edit.
         const reloadFromStorage = async () => {
