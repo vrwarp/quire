@@ -1329,6 +1329,14 @@ export function NoteEditor({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [performUndo, performRedo]);
 
+  // Newest pushed edit; lets one eraser sweep collapse into a single undo step (see below)
+  const lastEditRef = useRef<{
+    cmd: UndoCommand;
+    pageId: string;
+    after: VectorStroke[];
+    at: number;
+  } | null>(null);
+
   const mutatePageStrokes = useCallback(
     (pageId: string, updater: (prev: VectorStroke[]) => VectorStroke[], label: string) => {
       const before = noteRef.current.strokesByPage[pageId] ?? [];
@@ -1387,12 +1395,32 @@ export function NoteEditor({
         }
       };
       apply(after);
-      pushCommand({
+      // A sweep of the eraser edits the page on nearly every pointermove. As one command each,
+      // a single long sweep would push all earlier history (and its own first erasures) off
+      // the capped stack, leaving that ink unrecoverable: extend the sweep's command instead.
+      const sweep = activeStrokeRef.current?.color === 'eraser' ? activeStrokeRef.current : null;
+      const last = lastEditRef.current;
+      if (
+        sweep &&
+        last &&
+        last.pageId === pageId &&
+        last.at >= sweep.startPerf &&
+        undoStackRef.current[undoStackRef.current.length - 1] === last.cmd
+      ) {
+        last.after = after;
+        redoStackRef.current = [];
+        return;
+      }
+      const current = () => noteRef.current.strokesByPage[pageId] ?? [];
+      const cmd: UndoCommand = {
         description: label,
         pageId,
-        undo: () => apply(rebaseStrokeEdit(noteRef.current.strokesByPage[pageId] ?? [], after, before)),
-        redo: () => apply(rebaseStrokeEdit(noteRef.current.strokesByPage[pageId] ?? [], before, after)),
-      });
+        undo: () => apply(rebaseStrokeEdit(current(), edit.after, before)),
+        redo: () => apply(rebaseStrokeEdit(current(), before, edit.after)),
+      };
+      const edit = { cmd, pageId, after, at: performance.now() };
+      lastEditRef.current = edit;
+      pushCommand(cmd);
     },
     [onUpdateNote, pushCommand, settings.defaultTemplate, settings.defaultPaperTheme]
   );
