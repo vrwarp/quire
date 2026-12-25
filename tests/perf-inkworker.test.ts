@@ -175,7 +175,9 @@ function scribble(n: number): Pt[] {
 describe.each(['pen', 'highlighter'] as const)('ink worker incremental wet %s stroke', (tool) => {
   const color = tool === 'pen' ? '#18181b' : '#facc15';
   const width = tool === 'pen' ? 2.8 : 14;
-  const all = scribble(400);
+  // Opens with a dwell: identical coordinates, so the first tangent only appears later
+  const body = scribble(400);
+  const all = [...Array.from({ length: 8 }, (_, i) => pt(body[0].x, body[0].y, i)), ...body];
   const start: InkWorkerMessage = {
     type: 'wet-start',
     seq: 1,

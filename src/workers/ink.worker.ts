@@ -423,6 +423,8 @@ function updateWetOutline(predicted: StrokePoint[]) {
   vertCount = frozenVerts;
   let tanX = frozenTanX;
   let tanY = frozenTanY;
+  // Vertices can only be frozen once the tangent leading points borrow is itself final
+  let tanFinal = frozenVertDense > 0;
   if (frozenVertDense === 0) {
     tanX = 1;
     tanY = 0;
@@ -433,6 +435,7 @@ function updateWetOutline(predicted: StrokePoint[]) {
       if (len >= 1e-4) {
         tanX = dx / len;
         tanY = dy / len;
+        tanFinal = i + 1 < frozenDense;
         break;
       }
     }
@@ -493,7 +496,7 @@ function updateWetOutline(predicted: StrokePoint[]) {
       const miterHw = hw / Math.max(0.65, ny * outX - nx * outY);
       pushVert(x + nx * miterHw, y + ny * miterHw, x - nx * miterHw, y - ny * miterHw);
     }
-    if (i + 1 < frozenDense) {
+    if (tanFinal && i + 1 < frozenDense) {
       frozenVertDense = i + 1;
       frozenVerts = vertCount;
       frozenTanX = tanX;
