@@ -895,7 +895,10 @@ class QuireStorage {
       merged.set(part, offset);
       offset += part.byteLength;
     }
-    await this.saveBlob(key, merged);
+    await this.saveBlob(key, merged).catch((err) => {
+      existing.pop(); // the recorder retries failed chunks; keeping this one would duplicate it
+      throw err;
+    });
     return totalLen;
   }
 

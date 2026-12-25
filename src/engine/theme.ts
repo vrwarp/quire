@@ -59,7 +59,8 @@ export function resolveEffectivePaperTheme(
     if (resolvedUiTheme === 'dark' && nightCanvasMode !== 'off') {
       return 'dark';
     }
-    return source.theme;
+    // Imported archives are not validated: an unknown theme has no palette and would crash the page
+    return source.theme === 'cream' || source.theme === 'dark' ? source.theme : 'light';
   }
   if (resolvedUiTheme === 'dark' && nightCanvasMode === 'paper-and-pdf') {
     return 'dark';
