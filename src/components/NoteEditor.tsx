@@ -1428,6 +1428,23 @@ export function NoteEditor({
   const getEraserRadiusPt = () =>
     (ERASER_SIZE_PX[settingsRef.current.eraserSize ?? 'medium'] ?? 16) / zoomRef.current;
 
+  /** Unpadded bounds of every point, without materializing one page-sized point array. */
+  const computeStrokesBBox = (strokes: VectorStroke[]): BBox => {
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    for (const s of strokes) {
+      if (s.points.length === 0) continue;
+      const b = computeBBox(s.points, 0);
+      if (b.minX < minX) minX = b.minX;
+      if (b.minY < minY) minY = b.minY;
+      if (b.maxX > maxX) maxX = b.maxX;
+      if (b.maxY > maxY) maxY = b.maxY;
+    }
+    return { minX, minY, maxX, maxY };
+  };
+
   const commitLassoMarquee = (page: PageDescriptor, pageEl: HTMLDivElement, cancelled = false) => {
     const cleanup = lassoWindowCleanupRef.current;
     lassoWindowCleanupRef.current = null;
@@ -1457,8 +1474,7 @@ export function NoteEditor({
       const matched = candidates.filter((s) => strokeInLasso(s, poly));
       if (matched.length > 0) {
         const ids = matched.map((s) => s.id);
-        const allPts = matched.flatMap((s) => s.points);
-        const box = computeBBox(allPts, 0);
+        const box = computeStrokesBBox(matched);
         lassoBBoxRef.current = box;
         lassoDragRef.current.anchorX = (box.minX + box.maxX) / 2;
         lassoDragRef.current.anchorY = (box.minY + box.maxY) / 2;
@@ -2070,9 +2086,8 @@ export function NoteEditor({
             (prev) => prev.map((s) => updatedMap.get(s.id) ?? s),
             'Transform Lasso selection'
           );
-          const allPts = updatedLifted.flatMap((s) => s.points);
-          if (allPts.length > 0) {
-            const newBox = computeBBox(allPts, 0);
+          if (updatedLifted.some((s) => s.points.length > 0)) {
+            const newBox = computeStrokesBBox(updatedLifted);
             lassoBBoxRef.current = newBox;
             lassoDragRef.current.anchorX = (newBox.minX + newBox.maxX) / 2;
             lassoDragRef.current.anchorY = (newBox.minY + newBox.maxY) / 2;
