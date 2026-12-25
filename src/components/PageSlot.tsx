@@ -1,3 +1,4 @@
+import { memo } from 'preact/compat';
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
 import type {
   ImageItem,
@@ -62,7 +63,30 @@ interface PageSlotProps {
   onDropFile: (file: File, pageId: string, xPt: number, yPt: number) => void;
 }
 
-export function PageSlot({
+/**
+ * Narrows the editor-wide props (tool, selection) to what this page actually shows, so a tool or
+ * selection change does not re-render every slot of a 300-page note.
+ */
+export const PageSlot = memo(function PageSlot(props: PageSlotProps) {
+  const { isVisible, activeTool, fingerDrawMode, textBoxes, images, selectedTextBoxId, selectedImageId } =
+    props;
+  const drawingActive = activeTool !== 'pan' && activeTool !== 'text' && fingerDrawMode;
+  const ownsTextBox =
+    isVisible && selectedTextBoxId !== null && textBoxes.some((b) => b.id === selectedTextBoxId);
+  const ownsImage = isVisible && selectedImageId !== null && images.some((i) => i.id === selectedImageId);
+
+  return (
+    <PageSlotBody
+      {...props}
+      // Off-window slots only depend on whether touches draw, not on which tool draws
+      activeTool={isVisible ? activeTool : drawingActive ? 'pen' : 'pan'}
+      selectedTextBoxId={ownsTextBox ? selectedTextBoxId : null}
+      selectedImageId={ownsImage ? selectedImageId : null}
+    />
+  );
+});
+
+const PageSlotBody = memo(function PageSlotBody({
   page,
   pageIndex,
   zoom,
@@ -422,6 +446,8 @@ export function PageSlot({
     };
   }, [isVisible, images]);
 
+  const drawingActive = activeTool !== 'pan' && activeTool !== 'text' && fingerDrawMode;
+
   // Suppress iPadOS Scribble on stylus touchstart while keeping single-finger pan & 120 Hz touchmove asynchronous
   useEffect(() => {
     const el = slotRef.current;
@@ -444,15 +470,13 @@ export function PageSlot({
         }
       }
       if (e.targetTouches.length >= 2) return;
-      if (fingerDrawMode && activeTool !== 'pan' && activeTool !== 'text') {
+      if (drawingActive) {
         e.preventDefault();
       }
     };
     el.addEventListener('touchstart', onTouchStart, { passive: false });
     return () => el.removeEventListener('touchstart', onTouchStart);
-  }, [activeTool, fingerDrawMode]);
-
-  const drawingActive = activeTool !== 'pan' && activeTool !== 'text' && fingerDrawMode;
+  }, [drawingActive]);
 
   return (
     <div
@@ -803,4 +827,4 @@ export function PageSlot({
       <span class="page-number-badge">Page {pageIndex + 1}</span>
     </div>
   );
-}
+});
