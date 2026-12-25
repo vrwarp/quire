@@ -1,6 +1,11 @@
 import type { PageDescriptor, PaperTheme, TextBoxItem, VectorStroke } from '../types';
 import { drawPaperTemplateCanvas } from './paperTemplate';
-import { renderDryHighlighterLayer, renderDryPenLayer, resolveStrokeColor } from './canvasRenderer';
+import {
+  appendDryPenStroke,
+  renderDryHighlighterLayer,
+  renderDryPenLayer,
+  resolveStrokeColor,
+} from './canvasRenderer';
 import { pdfEngine } from './pdfEngine';
 import { quireStorage } from './storage';
 
@@ -11,6 +16,53 @@ import { quireStorage } from './storage';
 
 const memoryThumbUrls = new Map<string, string>();
 const inFlightThumbs = new Map<string, Promise<string | null>>();
+
+/** Frees the backing store now: WebKit keeps detached canvases against its memory cap until GC. */
+function releaseCanvas(canvas: HTMLCanvasElement): void {
+  canvas.width = 0;
+  canvas.height = 0;
+}
+
+// Pen layer of the page thumbnailed last, so refreshes while writing only draw the new strokes
+let penLayer: {
+  canvas: HTMLCanvasElement;
+  key: string;
+  strokes: VectorStroke[];
+} | null = null;
+
+// Not worth keeping in the background, where iPadOS may also discard the pixels we would append to
+if (typeof document !== 'undefined') {
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState !== 'hidden' || !penLayer) return;
+    releaseCanvas(penLayer.canvas);
+    penLayer = null;
+  });
+}
+
+function drawPenLayer(
+  page: PageDescriptor,
+  strokes: VectorStroke[],
+  scale: number,
+  paperTheme: PaperTheme
+): HTMLCanvasElement {
+  const key = `${page.pageId}:${page.widthPt}:${page.heightPt}:${paperTheme}`;
+  const pen = strokes.filter((s) => s.tool === 'pen');
+  const canvas = penLayer?.canvas ?? document.createElement('canvas');
+  const drawn = penLayer?.key === key ? penLayer.strokes : [];
+  penLayer = null;
+  const appended =
+    drawn.length > 0 &&
+    drawn.length <= pen.length &&
+    drawn.every((s, i) => s === pen[i]) &&
+    pen
+      .slice(drawn.length)
+      .every((s) => appendDryPenStroke(canvas, s, page.widthPt, page.heightPt, scale, paperTheme));
+  if (!appended) {
+    renderDryPenLayer(canvas, pen, page.widthPt, page.heightPt, scale, paperTheme);
+  }
+  penLayer = { canvas, key, strokes: pen };
+  return canvas;
+}
 
 export function getCachedThumbUrl(pageId: string): string | null {
   return memoryThumbUrls.get(pageId) ?? null;
@@ -85,9 +137,9 @@ export async function generateAndCacheThumbnail(
       ctx.drawImage(hlCanvas, 0, 0, w, h);
       ctx.restore();
     }
+    releaseCanvas(hlCanvas);
 
-    const penCanvas = document.createElement('canvas');
-    renderDryPenLayer(penCanvas, strokes, page.widthPt, page.heightPt, scale, paperTheme);
+    const penCanvas = drawPenLayer(page, strokes, scale, paperTheme);
     if (penCanvas.width > 1) {
       ctx.drawImage(penCanvas, 0, 0, w, h);
     }
@@ -109,6 +161,7 @@ export async function generateAndCacheThumbnail(
   const blob = await new Promise<Blob | null>((resolve) => {
     canvas.toBlob((b) => resolve(b), 'image/webp', 0.78);
   });
+  releaseCanvas(canvas);
   if (!blob) return null;
 
   const bytes = new Uint8Array(await blob.arrayBuffer());

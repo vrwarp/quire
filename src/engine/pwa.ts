@@ -30,7 +30,7 @@ let activeNotifyWaiting: ((waiting: ServiceWorker) => void) | null = null;
  * Registers the Workbox Service Worker with a safe update prompt lifecycle (never forces
  * reload mid-session/mid-recording), checks for updates immediately and whenever a
  * suspended PWA resumes (`visibilitychange`, `pageshow`, `online`, or periodically),
- * and warms Tier-2 offline assets (`pdfium.wasm` + Unicode export font) during idle time.
+ * and warms Tier-2 offline assets (`pdfium.wasm`, export chunks + Unicode export font) during idle time.
  */
 export function registerQuireServiceWorker(
   onUpdateReady: (controller: PwaUpdateController) => void,
@@ -167,8 +167,14 @@ export function registerQuireServiceWorker(
           typeof requestIdleCallback === 'function'
             ? requestIdleCallback
             : (cb: () => void) => window.setTimeout(cb, 2500);
-        scheduleIdle(() => {
-          if (!disposed) warmTier2(reg);
+        // On the very first visit `reg` is still installing here: wait for an active worker, or the
+        // warm-up message has no receiver and Tier-2 stays uncached until the next launch.
+        const whenActive = reg.active ? Promise.resolve(reg) : navigator.serviceWorker.ready;
+        void whenActive.then((activeReg) => {
+          if (disposed) return;
+          scheduleIdle(() => {
+            if (!disposed) warmTier2(activeReg);
+          });
         });
       })
       .catch((err) => {

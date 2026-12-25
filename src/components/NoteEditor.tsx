@@ -59,7 +59,8 @@ import {
   isPalmSizedTouch,
   unpackPointerSamples,
 } from '../engine/inputRouter';
-import { captureZoomAnchor, zoomAnchorOffset, type ZoomAnchor } from '../engine/zoomAnchor';
+import { captureNearbyZoomAnchor } from '../engine/nearbyZoomAnchor';
+import { zoomAnchorOffset, type ZoomAnchor } from '../engine/zoomAnchor';
 import { inputTraceRecorder } from '../engine/inputRecorder';
 import {
   ArbitrationDecision,
@@ -71,6 +72,7 @@ import { formatDuration, type RecordingState } from '../engine/audio';
 import { createBlankPage, createId, quireStorage } from '../engine/storage';
 import { drawVectorStroke, resolveStrokeColor } from '../engine/canvasRenderer';
 import { pdfEngine } from '../engine/pdfEngine';
+import { ReplayTimeTracker } from '../engine/replayTime';
 import { resolveEffectivePaperTheme, shouldInvertPdfCanvas } from '../engine/theme';
 import {
   DEFAULT_PEN_WIDTH_FACTOR,
@@ -83,6 +85,11 @@ import {
   findActivePageIndexBinary,
   type PageLayoutOffsets,
 } from '../engine/spatialIndex';
+import {
+  collectRevealTimes,
+  countRevealed,
+  createActiveStrokeLookup,
+} from '../engine/replayTimeline';
 import { generateAndCacheThumbnail } from '../engine/thumbnails';
 import type { InkWorkerMessage } from '../workers/ink.worker';
 import { FloatingToolbar } from './FloatingToolbar';
@@ -100,6 +107,14 @@ const EMPTY_HIDDEN_IDS = new Set<string>();
 const DOUBLE_TAP_PEN_QUIET_MS = 1000;
 /** Glide for whatever a released zoom gesture could not keep in place (an edge, Fit Width). */
 const ZOOM_SETTLE_MS = 200;
+/** How often playback refreshes the timeline UI; the ink replay itself runs every tick. */
+const PLAYBACK_UI_INTERVAL_MS = 100;
+/** Quiet time after the last viewport resize before the wet canvas is reallocated. */
+const WET_RESIZE_SETTLE_MS = 100;
+/** Pages whose stroke index is kept: the visible ones plus a few to come back to. */
+const MAX_SPATIAL_INDEXES = 8;
+/** Minimum time between updates of the live ink latency badge. */
+const TELEMETRY_BADGE_INTERVAL_MS = 250;
 
 // Last measured pen thickness factor (see `estimatePenWidthFactor`), kept across notes so a
 // blank note previews with the writer's usual pressure instead of the generic default.
@@ -169,6 +184,10 @@ export function NoteEditor({
   const workerRef = useRef<Worker | null>(null);
   const fallbackWetCtxRef = useRef<CanvasRenderingContext2D | null>(null);
   const wetDprRef = useRef(1);
+  // Main-thread fallback: device-px area last drawn, and the bounds of the points of stroke `seq`
+  const fallbackDirtyRef = useRef<{ x: number; y: number; w: number; h: number } | null>(null);
+  const fallbackBoundsRef = useRef<{ seq: number; counted: number; box: BBox } | null>(null);
+  const flushWetResizeRef = useRef<(() => void) | null>(null);
   const wetSeqRef = useRef(0);
   const governorRef = useRef<ProMotionGovernor | null>(null);
   const palmGuardRef = useRef(new PalmRejectionGuard(250));
@@ -208,8 +227,9 @@ export function NoteEditor({
   const captureViewAnchor = useCallback((clientX: number, clientY: number) => {
     const track = pagesTrackRef.current;
     if (!track) return null;
-    const rects = Array.from(track.children, (el) => el.getBoundingClientRect());
-    return captureZoomAnchor(rects, clientX, clientY);
+    const horizontal = noteRef.current.scrollDirection !== 'vertical';
+    const rectAt = (i: number) => track.children[i].getBoundingClientRect();
+    return captureNearbyZoomAnchor(track.children.length, rectAt, horizontal, clientX, clientY);
   }, []);
 
   /**
@@ -302,20 +322,22 @@ export function NoteEditor({
   const [sessionNameDraft, setSessionNameDraft] = useState('');
 
   // Precomputed O(log P) page layout offsets (avoids 300-node DOM getBoundingClientRect thrashing)
-  const layoutOffsetsRef = useRef<PageLayoutOffsets>(
-    computePageLayoutOffsets(note.pages, zoom, note.scrollDirection)
-  );
-  layoutOffsetsRef.current = useMemo(
+  const layoutOffsets = useMemo(
     () => computePageLayoutOffsets(note.pages, zoom, note.scrollDirection),
     [note.pages, zoom, note.scrollDirection]
   );
+  const layoutOffsetsRef = useRef<PageLayoutOffsets>(layoutOffsets);
+  layoutOffsetsRef.current = layoutOffsets;
 
   const getSpatialIndex = useCallback((pageId: string, strokes: VectorStroke[]) => {
-    let idx = spatialIndexMapRef.current.get(pageId);
-    if (!idx) {
-      idx = new PageSpatialIndex(48);
-      spatialIndexMapRef.current.set(pageId, idx);
-    }
+    // Most recently used last. Each index pins a page's whole stroke array, so pages that are
+    // no longer being edited (or were deleted) must not keep theirs for the editor's lifetime.
+    const map = spatialIndexMapRef.current;
+    let idx = map.get(pageId);
+    if (idx) map.delete(pageId);
+    else idx = new PageSpatialIndex(48);
+    map.set(pageId, idx);
+    if (map.size > MAX_SPATIAL_INDEXES) map.delete(map.keys().next().value!);
     idx.sync(strokes);
     return idx;
   }, []);
@@ -369,6 +391,8 @@ export function NoteEditor({
   );
 
   const sendToWetWorker = useCallback((msg: InkWorkerMessage) => {
+    // A bare clear needs no surface of the new size (every zoom step sends one)
+    if (msg.type !== 'clear') flushWetResizeRef.current?.();
     if (workerRef.current) {
       workerRef.current.postMessage(msg);
       return;
@@ -378,14 +402,30 @@ export function NoteEditor({
     const canvas = wetCanvasRef.current;
     if (!ctx || !canvas) return;
     const dpr = wetDprRef.current;
+    const clearDirty = () => {
+      const d = fallbackDirtyRef.current;
+      if (d) ctx.clearRect(d.x, d.y, d.w, d.h);
+      fallbackDirtyRef.current = null;
+    };
+    const markDirty = (minX: number, minY: number, maxX: number, maxY: number, pad: number) => {
+      const x = Math.floor((minX - pad) * dpr);
+      const y = Math.floor((minY - pad) * dpr);
+      fallbackDirtyRef.current = {
+        x,
+        y,
+        w: Math.ceil((maxX + pad) * dpr) - x,
+        h: Math.ceil((maxY + pad) * dpr) - y,
+      };
+    };
     if (msg.type === 'clear') {
       if (msg.seq !== undefined && msg.seq !== wetSeqRef.current) return;
-      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      clearDirty();
     } else if (msg.type === 'eraser-cursor') {
       const cx = msg.offsetX + msg.x * msg.zoom;
       const cy = msg.offsetY + msg.y * msg.zoom;
       const rCss = Math.max(4, msg.radiusPt * msg.zoom);
-      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      clearDirty();
+      markDirty(cx, cy, cx, cy, rCss + 6);
       ctx.save();
       ctx.scale(dpr, dpr);
       ctx.beginPath();
@@ -406,18 +446,51 @@ export function NoteEditor({
     ) {
       const cur = activeStrokeRef.current;
       if (!cur || msg.seq !== cur.seq) return;
-      const pts =
-        msg.type === 'wet-append' ? [...cur.points, ...msg.predicted] : cur.points;
-      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      const pts = cur.points;
+      const count = pts.length;
+      const predicted = msg.type === 'wet-append' ? msg.predicted : [];
+      let bounds = fallbackBoundsRef.current;
+      if (bounds?.seq !== cur.seq) {
+        bounds = {
+          seq: cur.seq,
+          counted: 0,
+          box: { minX: Infinity, minY: Infinity, maxX: -Infinity, maxY: -Infinity },
+        };
+        fallbackBoundsRef.current = bounds;
+      }
+      const grow = (box: BBox, p: StrokePoint) => {
+        if (p.x < box.minX) box.minX = p.x;
+        if (p.y < box.minY) box.minY = p.y;
+        if (p.x > box.maxX) box.maxX = p.x;
+        if (p.y > box.maxY) box.maxY = p.y;
+      };
+      for (let i = Math.min(bounds.counted, count); i < count; i++) grow(bounds.box, pts[i]);
+      bounds.counted = count;
+      const drawn = { ...bounds.box };
+      for (const p of predicted) grow(drawn, p);
+      clearDirty();
+      markDirty(
+        cur.offsetX + drawn.minX * msg.zoom,
+        cur.offsetY + drawn.minY * msg.zoom,
+        cur.offsetX + drawn.maxX * msg.zoom,
+        cur.offsetY + drawn.maxY * msg.zoom,
+        cur.width * msg.zoom + 8
+      );
       ctx.save();
       ctx.scale(dpr, dpr);
       ctx.translate(cur.offsetX, cur.offsetY);
       ctx.scale(msg.zoom, msg.zoom);
-      drawVectorStroke(
-        ctx,
-        { tool: cur.tool, color: cur.color, width: cur.width, points: pts },
-        cur.paperTheme
-      );
+      // Predicted points only join the live array for this draw, so nothing is copied
+      for (const p of predicted) pts.push(p);
+      try {
+        drawVectorStroke(
+          ctx,
+          { tool: cur.tool, color: cur.color, width: cur.width, points: pts },
+          cur.paperTheme
+        );
+      } finally {
+        pts.length = count;
+      }
       ctx.restore();
     }
   }, []);
@@ -459,6 +532,7 @@ export function NoteEditor({
           type: 'module',
           name: 'quire-ink-worker',
         });
+        let badgeAt = -Infinity;
         worker.onmessage = (ev) => {
           if (ev.data?.type === 'ready') {
             setTelemetry((prev) => ({
@@ -468,6 +542,11 @@ export function NoteEditor({
             }));
           } else if (ev.data?.type === 'telemetry') {
             // Update latency badge via direct DOM ref so active 120 Hz strokes cause ZERO Preact VDOM re-renders!
+            // Paced: a changed badge re-lays out the header, and a steady stroke can report
+            // on every frame.
+            const now = performance.now();
+            if (!hzPillRef.current || now - badgeAt < TELEMETRY_BADGE_INTERVAL_MS) return;
+            badgeAt = now;
             if (hzLatencySpanRef.current) {
               hzLatencySpanRef.current.textContent =
                 ev.data.renderMs > 0 ? ` · ${ev.data.renderMs}ms` : '';
@@ -493,16 +572,33 @@ export function NoteEditor({
       fallbackWetCtxRef.current = wetCanvas.getContext('2d');
     }
 
-    const resizeObs = new ResizeObserver(() => {
+    let wetResizeTimer = 0;
+    let wetSize = `${rect.width}x${rect.height}@${dpr}`;
+    const applyWetResize = () => {
+      window.clearTimeout(wetResizeTimer);
+      flushWetResizeRef.current = null;
       const r = wrapper.getBoundingClientRect();
       const curDpr = computeWetDpr(r.width, r.height);
       wetDprRef.current = curDpr;
+      // A size that bounced back must not reach the surface: the worker would forget what it
+      // last drew without reallocating, stranding those pixels.
+      const size = `${r.width}x${r.height}@${curDpr}`;
+      if (size === wetSize) return;
+      wetSize = size;
       if (workerRef.current) {
         workerRef.current.postMessage({ type: 'resize', width: r.width, height: r.height, dpr: curDpr });
       } else {
         wetCanvas.width = Math.max(1, Math.round(r.width * curDpr));
         wetCanvas.height = Math.max(1, Math.round(r.height * curDpr));
       }
+    };
+    const resizeObs = new ResizeObserver(() => {
+      pinch.fitZoom = -1;
+      // Resizing reallocates a full-viewport backing store (up to 17 MB), and the sidebar
+      // transition resizes on every frame. Wait until the size settles or ink is drawn.
+      flushWetResizeRef.current = applyWetResize;
+      window.clearTimeout(wetResizeTimer);
+      wetResizeTimer = window.setTimeout(applyWetResize, WET_RESIZE_SETTLE_MS);
       if (fitWidthModeRef.current) {
         const page = noteRef.current.pages[activePageIndexRef.current] ?? noteRef.current.pages[0];
         const pageW = page?.widthPt ?? 612;
@@ -540,7 +636,12 @@ export function NoteEditor({
 
     const onScroll = () => scrollBus.wake();
     scroller.addEventListener('scroll', onScroll, { passive: true });
-    scroller.addEventListener('touchstart', onScroll, { passive: true });
+    // A Pencil contact writes instead of scrolling: waking the bus for it would poll the scroll
+    // offsets at 240 Hz through every stroke start. A real scroll still wakes it by itself.
+    const onScrollTouchStart = (e: TouchEvent) => {
+      if (!hasStylusTouch(e.changedTouches)) scrollBus.wake();
+    };
+    scroller.addEventListener('touchstart', onScrollTouchStart, { passive: true });
     scroller.addEventListener('wheel', onScroll, { passive: true });
 
     // Pinch-to-Zoom (2-finger touch with temporary touchmove, Safari gesture*, and Ctrl+Wheel trackpad)
@@ -561,6 +662,10 @@ export function NoteEditor({
       landMidY: 0,
       maxScrollLeft: 0,
       maxScrollTop: 0,
+      // Fit Width zoom while previewing: measuring it per move forces a layout after every
+      // transform write. -1 = measure on the next move.
+      fitZoom: -1,
+      fitPageIndex: -1,
       source: 'none' as 'none' | 'touch' | 'gesture' | 'wheel',
       touchId0: -1,
       touchId1: -1,
@@ -599,6 +704,7 @@ export function NoteEditor({
       pinch.engaged = source !== 'touch';
       pinch.zooming = source !== 'touch';
       pinch.zoomDeadZone = 0;
+      pinch.fitZoom = -1;
       pinch.zoomCaughtUp = source !== 'touch';
       pinchActiveRef.current = true;
       pinch.source = source;
@@ -640,7 +746,11 @@ export function NoteEditor({
     const previewPinch = (nextZoomRaw: number, curMidX: number, curMidY: number) => {
       const track = pagesTrackRef.current;
       if (!track || !pinch.active) return;
-      const fitZoom = getFitWidthForScroller();
+      if (pinch.fitZoom < 0 || pinch.fitPageIndex !== activePageIndexRef.current) {
+        pinch.fitZoom = getFitWidthForScroller();
+        pinch.fitPageIndex = activePageIndexRef.current;
+      }
+      const fitZoom = pinch.fitZoom;
       // Never zoom out past Fit Width. If the view already sits below it (mixed page sizes,
       // rotation), it may stay there but go no further.
       const minZoom = Math.min(fitZoom, pinch.startZoom);
@@ -1104,12 +1214,21 @@ export function NoteEditor({
       document.removeEventListener('visibilitychange', onVisibilityChange);
       detachMultiFinger();
       scroller.removeEventListener('scroll', onScroll);
-      scroller.removeEventListener('touchstart', onScroll);
+      scroller.removeEventListener('touchstart', onScrollTouchStart);
       scroller.removeEventListener('wheel', onScroll);
       scrollBus.dispose();
       resizeObs.disconnect();
+      window.clearTimeout(wetResizeTimer);
+      flushWetResizeRef.current = null;
       workerRef.current?.terminate();
       workerRef.current = null;
+      if (fallbackWetCtxRef.current) {
+        // WebKit keeps a removed canvas's backing store until GC and counts it against the
+        // page's canvas memory limit
+        fallbackWetCtxRef.current = null;
+        wetCanvas.width = 1;
+        wetCanvas.height = 1;
+      }
       governor.dispose();
     };
   }, []);
@@ -1228,46 +1347,89 @@ export function NoteEditor({
     let stopped = false;
     const ch = new MessageChannel();
 
+    // Committing the time re-renders the editor and repaints the visible dry layers, so it
+    // happens only when a ghosted stroke turns solid or the timeline UI is due.
+    let sampledMs = -1;
+    let committedMs = -1;
+    let committedAt = -Infinity;
+    let revealSource: NoteDocument['strokesByPage'] | null = null;
+    let revealTimes: Float64Array = new Float64Array(0);
+    const commitTime = (ms: number) => {
+      const { strokesByPage, pages } = noteRef.current;
+      if (revealSource !== strokesByPage) {
+        revealSource = strokesByPage;
+        revealTimes = collectRevealTimes(
+          pages
+            .slice(Math.max(0, activePageIndex - 2), activePageIndex + 3)
+            .map((p) => strokesByPage[p.pageId]),
+          playbackSessionId
+        );
+      }
+      sampledMs = ms;
+      const now = performance.now();
+      if (
+        ms >= committedMs &&
+        now - committedAt < PLAYBACK_UI_INTERVAL_MS &&
+        countRevealed(revealTimes, ms) === countRevealed(revealTimes, committedMs)
+      ) {
+        return;
+      }
+      committedMs = ms;
+      committedAt = now;
+      setPlaybackTimeMs(ms);
+    };
+
+    let pageEl: HTMLDivElement | null = null;
+    let lookupStrokes: VectorStroke[] | null = null;
+    let activeStrokesAt = createActiveStrokeLookup(EMPTY_STROKES, playbackSessionId);
+    let replayShown = false;
+
     const step = () => {
       if (stopped) return;
       const el = audioElRef.current;
       if (el) {
         const ms = el.currentTime * 1000;
-        setPlaybackTimeMs(ms);
+        commitTime(ms);
         const curPage = noteRef.current.pages[activePageIndex];
-        const pageEl = scrollerRef.current?.querySelector<HTMLDivElement>(
-          `[data-page-id="${curPage?.pageId}"]`
-        );
-        const wrapRect = stageWrapperRef.current?.getBoundingClientRect();
-        if (curPage && pageEl && wrapRect) {
-          const pRect = pageEl.getBoundingClientRect();
-          const strokes = noteRef.current.strokesByPage[curPage.pageId] ?? [];
-          const activeStrokes = strokes
-            .filter(
-              (s) =>
-                s.audioSessionId === playbackSessionId &&
-                s.startAudioMs !== undefined &&
-                s.endAudioMs !== undefined &&
-                ms >= s.startAudioMs &&
-                ms <= s.endAudioMs + 120
-            )
-            .map((stroke) => ({
-              stroke,
-              elapsedDtMs: Math.max(0, ms - (stroke.startAudioMs ?? 0)),
-            }));
-          sendToWetWorker({
-            type: 'replay-frame',
-            offsetX: pRect.left - wrapRect.left,
-            offsetY: pRect.top - wrapRect.top,
-            zoom,
-            paperTheme: getEffectivePaperTheme(curPage),
-            activeStrokes,
-          });
+        const strokes = (curPage && noteRef.current.strokesByPage[curPage.pageId]) ?? EMPTY_STROKES;
+        if (lookupStrokes !== strokes) {
+          lookupStrokes = strokes;
+          activeStrokesAt = createActiveStrokeLookup(strokes, playbackSessionId);
+        }
+        const active = activeStrokesAt(ms);
+        // Nothing being written now and nothing left on the wet layer: no frame to send.
+        if (curPage && (active.length > 0 || replayShown)) {
+          if (!pageEl?.isConnected || pageEl.dataset.pageId !== curPage.pageId) {
+            pageEl =
+              scrollerRef.current?.querySelector<HTMLDivElement>(
+                `[data-page-id="${curPage.pageId}"]`
+              ) ?? null;
+          }
+          const wrapRect = stageWrapperRef.current?.getBoundingClientRect();
+          if (pageEl && wrapRect) {
+            const pRect = pageEl.getBoundingClientRect();
+            replayShown = active.length > 0;
+            sendToWetWorker({
+              type: 'replay-frame',
+              offsetX: pRect.left - wrapRect.left,
+              offsetY: pRect.top - wrapRect.top,
+              zoom,
+              paperTheme: getEffectivePaperTheme(curPage),
+              activeStrokes: active.map((stroke) => ({
+                stroke,
+                elapsedDtMs: Math.max(0, ms - (stroke.startAudioMs ?? 0)),
+              })),
+            });
+          }
         }
       }
-      window.setTimeout(() => {
-        if (!stopped) ch.port2.postMessage(null);
-      }, 8);
+      // Media paused from outside (call, Siri, refused play()) holds its position: poll slowly.
+      window.setTimeout(
+        () => {
+          if (!stopped) ch.port2.postMessage(null);
+        },
+        el?.paused ? PLAYBACK_UI_INTERVAL_MS : 8
+      );
     };
 
     ch.port1.onmessage = step;
@@ -1278,6 +1440,8 @@ export function NoteEditor({
       stopped = true;
       ch.port1.close();
       ch.port2.close();
+      // Pausing leaves the timeline on the last sampled position, not the last UI refresh.
+      if (sampledMs !== committedMs) setPlaybackTimeMs(sampledMs);
       governorRef.current?.setPinned(false);
       sendToWetWorker({ type: 'clear' });
     };
@@ -1328,8 +1492,29 @@ export function NoteEditor({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [performUndo, performRedo]);
 
+  const thumbPendingRef = useRef(new Map<string, () => void>());
+
+  // Built outside mutatePageStrokes on purpose: closures sharing a scope share their captured
+  // variables, so an inline version would pin `before`/`after` on the Add stroke entries too.
+  const snapshotCommand = (
+    description: string,
+    apply: (list: VectorStroke[]) => void,
+    before: VectorStroke[],
+    after: VectorStroke[]
+  ): UndoCommand => ({
+    description,
+    undo: () => apply(before),
+    redo: () => apply(after),
+  });
+
   const mutatePageStrokes = useCallback(
-    (pageId: string, updater: (prev: VectorStroke[]) => VectorStroke[], label: string) => {
+    (
+      pageId: string,
+      updater: (prev: VectorStroke[]) => VectorStroke[],
+      label: string,
+      /** Set when `updater` only appends this stroke: undo then keeps it, not two page snapshots. */
+      appended?: VectorStroke
+    ) => {
       const before = noteRef.current.strokesByPage[pageId] ?? [];
       const after = updater(before);
       const apply = (list: VectorStroke[]) => {
@@ -1376,21 +1561,43 @@ export function NoteEditor({
         const targetPageDesc = nextPages.find((p) => p.pageId === pageId);
         if (targetPageDesc) {
           window.clearTimeout(thumbTimerRef.current);
-          thumbTimerRef.current = window.setTimeout(() => {
+          // Kept per page: a deferred refresh must survive a later edit on another page.
+          thumbPendingRef.current.set(pageId, () => {
             void generateAndCacheThumbnail(
               targetPageDesc,
               nextStrokesByPage[pageId] ?? [],
               nextTextBoxesByPage[pageId] ?? []
             );
-          }, 900);
+          });
+          const refreshThumb = () => {
+            // Redrawing a dense page here would drop frames under a stroke, erase or lasso still
+            // in contact: wait for a quiet moment.
+            if (
+              activeStrokeRef.current ||
+              lassoDrawingRef.current ||
+              lassoDragRef.current.active
+            ) {
+              thumbTimerRef.current = window.setTimeout(refreshThumb, 900);
+              return;
+            }
+            thumbPendingRef.current.forEach((run) => run());
+            thumbPendingRef.current.clear();
+          };
+          thumbTimerRef.current = window.setTimeout(refreshThumb, 900);
         }
       };
       apply(after);
-      pushCommand({
-        description: label,
-        undo: () => apply(before),
-        redo: () => apply(after),
-      });
+      if (appended) {
+        const others = () =>
+          (noteRef.current.strokesByPage[pageId] ?? []).filter((s) => s.id !== appended.id);
+        pushCommand({
+          description: label,
+          undo: () => apply(others()),
+          redo: () => apply([...others(), appended]),
+        });
+        return;
+      }
+      pushCommand(snapshotCommand(label, apply, before, after));
     },
     [onUpdateNote, pushCommand, settings.defaultTemplate, settings.defaultPaperTheme]
   );
@@ -1401,8 +1608,74 @@ export function NoteEditor({
     return { offsetX: pRect.left - wrapRect.left, offsetY: pRect.top - wrapRect.top, pRect };
   };
 
+  // Page geometry for the lasso's per-move path. Anything that can move the page drops it: a
+  // re-render (zoom, layout), any scroll, a resize, or a new contact (see handlePointerDown).
+  const lassoGeomRef = useRef<
+    (ReturnType<typeof getPageOffsets> & { pageEl: HTMLDivElement }) | null
+  >(null);
+  lassoGeomRef.current = null;
+  useEffect(() => {
+    const drop = () => {
+      lassoGeomRef.current = null;
+    };
+    window.addEventListener('scroll', drop, { capture: true, passive: true });
+    window.addEventListener('resize', drop);
+    return () => {
+      window.removeEventListener('scroll', drop, { capture: true });
+      window.removeEventListener('resize', drop);
+    };
+  }, []);
+  const getLassoPageOffsets = (pageEl: HTMLDivElement) => {
+    // A pinch or its settle glide transforms the track every frame: always measure then.
+    if (pinchActiveRef.current || zoomSettleRef.current) return getPageOffsets(pageEl);
+    const cached = lassoGeomRef.current;
+    if (cached && cached.pageEl === pageEl) return cached;
+    return (lassoGeomRef.current = { ...getPageOffsets(pageEl), pageEl });
+  };
+
+  // Lifted selection, cached so a drag does not re-filter the whole page on every pointermove.
+  const lassoLiftedRef = useRef<{
+    strokes: VectorStroke[];
+    ids: Set<string>;
+    lifted: VectorStroke[];
+  } | null>(null);
+  const getLassoLiftedStrokes = (pageId: string): VectorStroke[] => {
+    const strokes = noteRef.current.strokesByPage[pageId] ?? EMPTY_STROKES;
+    const cached = lassoLiftedRef.current;
+    if (cached && cached.strokes === strokes && cached.ids === hiddenStrokeIds) {
+      return cached.lifted;
+    }
+    // Every drag message structured-clones these points, so leave out the per-point stylus angles
+    // and timing that the overlay never draws.
+    const lifted = strokes
+      .filter((s) => hiddenStrokeIds.has(s.id))
+      .map((s) => ({
+        ...s,
+        points: s.points.map((p) => ({ x: p.x, y: p.y, pressure: p.pressure }) as StrokePoint),
+      }));
+    lassoLiftedRef.current = { strokes, ids: hiddenStrokeIds, lifted };
+    return lifted;
+  };
+
   const getEraserRadiusPt = () =>
     (ERASER_SIZE_PX[settingsRef.current.eraserSize ?? 'medium'] ?? 16) / zoomRef.current;
+
+  /** Unpadded bounds of every point, without materializing one page-sized point array. */
+  const computeStrokesBBox = (strokes: VectorStroke[]): BBox => {
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    for (const s of strokes) {
+      if (s.points.length === 0) continue;
+      const b = computeBBox(s.points, 0);
+      if (b.minX < minX) minX = b.minX;
+      if (b.minY < minY) minY = b.minY;
+      if (b.maxX > maxX) maxX = b.maxX;
+      if (b.maxY > maxY) maxY = b.maxY;
+    }
+    return { minX, minY, maxX, maxY };
+  };
 
   const commitLassoMarquee = (page: PageDescriptor, pageEl: HTMLDivElement, cancelled = false) => {
     const cleanup = lassoWindowCleanupRef.current;
@@ -1433,8 +1706,7 @@ export function NoteEditor({
       const matched = candidates.filter((s) => strokeInLasso(s, poly));
       if (matched.length > 0) {
         const ids = matched.map((s) => s.id);
-        const allPts = matched.flatMap((s) => s.points);
-        const box = computeBBox(allPts, 0);
+        const box = computeStrokesBBox(matched);
         lassoBBoxRef.current = box;
         lassoDragRef.current.anchorX = (box.minX + box.maxX) / 2;
         lassoDragRef.current.anchorY = (box.minY + box.maxY) / 2;
@@ -1472,6 +1744,7 @@ export function NoteEditor({
     governorRef.current?.wake();
     // Page rects are measured below; a zoom glide still in flight would offset them.
     cancelZoomSettle();
+    lassoGeomRef.current = null;
 
     if (pinchActiveRef.current) {
       inputTraceRecorder.recordDecision(
@@ -1539,7 +1812,21 @@ export function NoteEditor({
       return;
     }
 
-    setClosePopoverSignal((n) => n + 1);
+    // Bumping the signal re-renders the whole editor in the middle of a pen-down, so only do it
+    // when the toolbar actually has a popover or edit mode to dismiss.
+    if (
+      document.getElementsByClassName('toolbar-popover').length > 0 ||
+      document.getElementsByClassName('is-editing').length > 0
+    ) {
+      setClosePopoverSignal((n) => n + 1);
+    }
+
+    // Plain panning needs no page coordinates: do not force layout at the start of a scroll.
+    if (tool === 'pan' && !playbackSessionId) {
+      setSelectedTextBoxId(null);
+      setSelectedImageId(null);
+      return;
+    }
 
     const { offsetX, offsetY, pRect } = getPageOffsets(pageEl);
     const xPt = (e.clientX - pRect.left) / zoom;
@@ -1709,7 +1996,8 @@ export function NoteEditor({
       lassoWindowCleanupRef.current?.();
       lassoWindowCleanupRef.current = null;
       setLassoPageId(page.pageId);
-      setLassoStrokeIds([]);
+      // A fresh [] would re-render the whole editor on every marquee pen-down.
+      setLassoStrokeIds((prev) => (prev.length === 0 ? prev : []));
       lassoPolygonRef.current = [{ x: xPt, y: yPt }];
       lassoDrawingRef.current = true;
       lassoPointerIdRef.current = e.pointerId;
@@ -1720,9 +2008,11 @@ export function NoteEditor({
       const onWinMove = (we: PointerEvent) => {
         if (!lassoDrawingRef.current || we.pointerId !== drawPointerId) return;
         if (pageEl.contains(we.target as Node | null)) return;
-        const { offsetX: ox, offsetY: oy, pRect: pr } = getPageOffsets(pageEl);
+        const { offsetX: ox, offsetY: oy, pRect: pr } = getLassoPageOffsets(pageEl);
         const curZoom = zoomRef.current;
         const pt = { x: (we.clientX - pr.left) / curZoom, y: (we.clientY - pr.top) / curZoom };
+        const last = lassoPolygonRef.current[lassoPolygonRef.current.length - 1];
+        if (last && last.x === pt.x && last.y === pt.y) return;
         lassoPolygonRef.current.push(pt);
         sendToWetWorker({
           type: 'lasso-overlay',
@@ -1833,6 +2123,13 @@ export function NoteEditor({
     });
   };
 
+  const lastEraserSampleRef = useRef<{
+    stroke: object | null;
+    ink: VectorStroke[] | undefined;
+    x: number;
+    y: number;
+  }>({ stroke: null, ink: undefined, x: 0, y: 0 });
+
   const handlePointerMove = (e: PointerEvent, page: PageDescriptor, pageEl: HTMLDivElement) => {
     if (e.pointerType === 'touch' && palmGuardRef.current.shouldRejectTouch(e)) return;
 
@@ -1856,11 +2153,15 @@ export function NoteEditor({
 
     // Active Lasso marquee, move, or corner resize
     if (tool === 'lasso') {
-      const { offsetX, offsetY, pRect } = getPageOffsets(pageEl);
+      // Hovering (Pencil or mouse) with no drag or marquee in progress: nothing to measure.
+      if (!lassoDragRef.current.active && !lassoDrawingRef.current) return;
+      const pageMayHaveMoved = lassoGeomRef.current === null || pinchActiveRef.current;
+      const { offsetX, offsetY, pRect } = getLassoPageOffsets(pageEl);
       const pt = { x: (e.clientX - pRect.left) / zoom, y: (e.clientY - pRect.top) / zoom };
       const paperTheme: PaperTheme = getEffectivePaperTheme(page);
       if (lassoDragRef.current.active) {
         if (lassoDragRef.current.pointerId !== e.pointerId) return;
+        const { dx: sentDx, dy: sentDy, scale: sentScale } = lassoDragRef.current;
         if (lassoDragRef.current.mode === 'resize') {
           const curDist = Math.max(
             8,
@@ -1877,16 +2178,24 @@ export function NoteEditor({
           lassoDragRef.current.dy = pt.y - lassoDragRef.current.startY;
           lassoDragRef.current.scale = 1;
         }
-        const lifted = (noteRef.current.strokesByPage[page.pageId] ?? []).filter((s) =>
-          lassoStrokeIds.includes(s.id)
-        );
+        // Pressure/tilt-only moves would re-send and redraw the identical overlay.
+        if (
+          !pageMayHaveMoved &&
+          lassoDragRef.current.dx === sentDx &&
+          lassoDragRef.current.dy === sentDy &&
+          lassoDragRef.current.scale === sentScale
+        ) {
+          return;
+        }
+        const lifted = getLassoLiftedStrokes(page.pageId);
         sendToWetWorker({
           type: 'lasso-overlay',
           offsetX,
           offsetY,
           zoom,
           paperTheme,
-          polygon: lassoPolygonRef.current,
+          // The marquee is not drawn while strokes are lifted: do not clone it on every move.
+          polygon: lifted.length > 0 && lassoBBoxRef.current ? [] : lassoPolygonRef.current,
           bbox: lassoBBoxRef.current,
           liftedStrokes: lifted,
           dx: lassoDragRef.current.dx,
@@ -1902,6 +2211,9 @@ export function NoteEditor({
         lassoPointerIdRef.current === e.pointerId &&
         lassoPolygonRef.current.length > 0
       ) {
+        // A Pencil held still keeps firing pressure/tilt moves: they add nothing to the outline.
+        const last = lassoPolygonRef.current[lassoPolygonRef.current.length - 1];
+        if (last.x === pt.x && last.y === pt.y) return;
         lassoPolygonRef.current.push(pt);
         sendToWetWorker({
           type: 'lasso-overlay',
@@ -1935,6 +2247,19 @@ export function NoteEditor({
     // Active Eraser sweep + live 120 Hz circular cursor ring
     if (active.color === 'eraser') {
       const pt = toPageCoords(e.clientX, e.clientY);
+      // Pressure/tilt-only moves of a still Pencil: this exact spot was just swept, so there is
+      // nothing left to test, commit or redraw unless the page's ink changed since.
+      const inkNow = noteRef.current.strokesByPage[page.pageId];
+      const swept = lastEraserSampleRef.current;
+      if (
+        swept.stroke === active &&
+        swept.ink === inkNow &&
+        swept.x === pt.x &&
+        swept.y === pt.y
+      ) {
+        return;
+      }
+      lastEraserSampleRef.current = { stroke: active, ink: inkNow, x: pt.x, y: pt.y };
       applyEraserAt(page.pageId, pt.x, pt.y);
       sendToWetWorker({
         type: 'eraser-cursor',
@@ -1975,10 +2300,12 @@ export function NoteEditor({
       const prev = active.points[active.points.length - 1];
       const d = Math.hypot(fx - prev.x, fy - prev.y);
       if (d >= 0.35) {
-        const accepted: StrokePoint = { ...raw, x: fx, y: fy };
-        active.points.push(accepted);
-        newPoints.push(accepted);
-        predictorRef.current.pushSample(accepted, item.exactTimeMs);
+        // `raw` was built for this batch alone, so keep it instead of copying every 240 Hz sample.
+        raw.x = fx;
+        raw.y = fy;
+        active.points.push(raw);
+        newPoints.push(raw);
+        predictorRef.current.pushSample(raw, item.exactTimeMs);
       }
     }
 
@@ -2021,6 +2348,7 @@ export function NoteEditor({
         const { dx, dy, scale, anchorX, anchorY } = lassoDragRef.current;
         lassoDragRef.current.active = false;
         lassoDragRef.current.pointerId = null;
+        lassoLiftedRef.current = null;
         const idSet = new Set(lassoStrokeIds);
         let updatedLifted: VectorStroke[] = (noteRef.current.strokesByPage[page.pageId] ?? []).filter(
           (s) => idSet.has(s.id)
@@ -2040,9 +2368,8 @@ export function NoteEditor({
             (prev) => prev.map((s) => updatedMap.get(s.id) ?? s),
             'Transform Lasso selection'
           );
-          const allPts = updatedLifted.flatMap((s) => s.points);
-          if (allPts.length > 0) {
-            const newBox = computeBBox(allPts, 0);
+          if (updatedLifted.some((s) => s.points.length > 0)) {
+            const newBox = computeStrokesBBox(updatedLifted);
             lassoBBoxRef.current = newBox;
             lassoDragRef.current.anchorX = (newBox.minX + newBox.maxX) / 2;
             lassoDragRef.current.anchorY = (newBox.minY + newBox.maxY) / 2;
@@ -2137,7 +2464,7 @@ export function NoteEditor({
       endAudioMs,
     };
 
-    mutatePageStrokes(page.pageId, (prev) => [...prev, committed], 'Add stroke');
+    mutatePageStrokes(page.pageId, (prev) => [...prev, committed], 'Add stroke', committed);
 
     // Clear Wet OffscreenCanvas in a post-rAF macrotask strictly AFTER WebKit flushes the Dry CommitLayerTree
     window.requestAnimationFrame(() => {
@@ -2147,14 +2474,27 @@ export function NoteEditor({
     });
   };
 
+  const liveStrokesRef = useRef<{ list: VectorStroke[]; set: Set<VectorStroke> } | null>(null);
+
   const applyEraserAt = (pageId: string, xPt: number, yPt: number) => {
     const radius = getEraserRadiusPt();
     const strokes = noteRef.current.strokesByPage[pageId] ?? [];
     if (strokes.length === 0) return;
 
     // O(1) spatial hash lookup so 5,000+ stroke pages erase at 120 FPS (<0.15ms)
-    const candidates = getSpatialIndex(pageId, strokes).queryPoint(xPt, yPt, radius);
+    let candidates = getSpatialIndex(pageId, strokes).queryPoint(xPt, yPt, radius);
     if (candidates.length === 0) return;
+    // The index's append shortcut can keep objects that were since replaced (recolor or move,
+    // then write): rebuild it rather than clip stale geometry. The set is built once per edit.
+    let live = liveStrokesRef.current;
+    if (live?.list !== strokes) {
+      liveStrokesRef.current = live = { list: strokes, set: new Set(strokes) };
+    }
+    const { set } = live;
+    if (candidates.some((c) => !set.has(c))) {
+      spatialIndexMapRef.current.delete(pageId);
+      candidates = getSpatialIndex(pageId, strokes).queryPoint(xPt, yPt, radius);
+    }
 
     if (settingsRef.current.eraserMode === 'stroke') {
       const hitIds = new Set<string>();
@@ -2168,25 +2508,21 @@ export function NoteEditor({
         'Erase stroke'
       );
     } else {
-      const candidateIds = new Set(candidates.map((c) => c.id));
-      let changed = false;
+      // Clip the few candidates first: most sweep moves only pass near ink, and must not
+      // rebuild the whole 5,000-stroke list just to find out nothing changed.
+      let splits: Map<VectorStroke, VectorStroke[]> | null = null;
+      for (const s of candidates) {
+        const split = partialEraseStroke(s, xPt, yPt, radius, () => createId('str'));
+        if (split !== null) (splits ??= new Map()).set(s, split);
+      }
+      if (splits === null) return;
       const next: VectorStroke[] = [];
       for (const s of strokes) {
-        if (!candidateIds.has(s.id)) {
-          next.push(s);
-          continue;
-        }
-        const split = partialEraseStroke(s, xPt, yPt, radius, () => createId('str'));
-        if (split !== null) {
-          changed = true;
-          next.push(...split);
-        } else {
-          next.push(s);
-        }
+        const split = splits.get(s);
+        if (split === undefined) next.push(s);
+        else next.push(...split);
       }
-      if (changed) {
-        mutatePageStrokes(pageId, () => next, 'Partial vector erase');
-      }
+      mutatePageStrokes(pageId, () => next, 'Partial vector erase');
     }
   };
 
@@ -2313,6 +2649,11 @@ export function NoteEditor({
       audioElRef.current.pause();
       audioElRef.current.src = '';
       delete audioElRef.current.dataset.sessionId;
+      // Otherwise the deleted recording's bytes stay in memory until the editor closes.
+      if (audioObjectUrlRef.current) {
+        URL.revokeObjectURL(audioObjectUrlRef.current);
+        audioObjectUrlRef.current = null;
+      }
       setIsPlaying(false);
     }
     const remaining = noteRef.current.audioSessions.filter((s) => s.id !== sessionId);
@@ -2356,7 +2697,8 @@ export function NoteEditor({
       if (audioObjectUrlRef.current) {
         URL.revokeObjectURL(audioObjectUrlRef.current);
       }
-      const url = URL.createObjectURL(new Blob([new Uint8Array(bytes)], { type: session.mimeType }));
+      // No intermediate copy: an hour-long recording is tens of MB.
+      const url = URL.createObjectURL(new Blob([bytes as BlobPart], { type: session.mimeType }));
       audioObjectUrlRef.current = url;
       el.src = url;
       el.dataset.sessionId = sessionId;
@@ -2419,11 +2761,14 @@ export function NoteEditor({
       crop: { x: 0, y: 0, w: 1, h: 1 },
     };
     const prev = noteRef.current.imagesByPage[page.pageId] ?? [];
-    onUpdateNote({
-      ...noteRef.current,
-      updatedAt: Date.now(),
-      imagesByPage: { ...noteRef.current.imagesByPage, [page.pageId]: [...prev, newImg] },
-    });
+    onUpdateNote(
+      {
+        ...noteRef.current,
+        updatedAt: Date.now(),
+        imagesByPage: { ...noteRef.current.imagesByPage, [page.pageId]: [...prev, newImg] },
+      },
+      [page.pageId]
+    );
     setSelectedImageId(newImg.id);
     onToast('Inserted image onto page');
   };
@@ -2477,6 +2822,188 @@ export function NoteEditor({
     }
     setTool(nextTool);
   };
+
+  /** Pages mounted with canvases on either side of the active one. */
+  const PAGE_WINDOW = 2;
+
+  // PageSlot and FloatingToolbar are memo()'d: hand them callbacks that never change identity and
+  // read this render's handlers through a ref, or every tick, keystroke and scrolled-past page
+  // would re-render all 300 slots.
+  const handlers = {
+    onUpdateNote,
+    handlePointerDown,
+    handlePointerMove,
+    handlePointerUp,
+    handleInsertImageFile,
+    handleSelectPreset,
+    handleSelectUtilityTool,
+    getPenWidthFactor,
+    performUndo,
+    performRedo,
+  };
+  const handlersRef = useRef(handlers);
+  handlersRef.current = handlers;
+  const stable = useMemo(() => {
+    const updatePageTextBoxes = (pid: string, edit: (prev: TextBoxItem[]) => TextBoxItem[]) => {
+      const cur = noteRef.current;
+      handlersRef.current.onUpdateNote(
+        {
+          ...cur,
+          updatedAt: Date.now(),
+          textBoxesByPage: {
+            ...cur.textBoxesByPage,
+            [pid]: edit(cur.textBoxesByPage[pid] ?? []),
+          },
+        },
+        [pid]
+      );
+    };
+    const updatePageImages = (pid: string, edit: (prev: ImageItem[]) => ImageItem[]) => {
+      const cur = noteRef.current;
+      handlersRef.current.onUpdateNote(
+        {
+          ...cur,
+          updatedAt: Date.now(),
+          imagesByPage: { ...cur.imagesByPage, [pid]: edit(cur.imagesByPage[pid] ?? []) },
+        },
+        [pid]
+      );
+    };
+    return {
+      pointerDown: (e: PointerEvent, page: PageDescriptor, el: HTMLDivElement) =>
+        handlersRef.current.handlePointerDown(e, page, el),
+      pointerMove: (e: PointerEvent, page: PageDescriptor, el: HTMLDivElement) =>
+        handlersRef.current.handlePointerMove(e, page, el),
+      pointerUp: (e: PointerEvent, page: PageDescriptor, el: HTMLDivElement, cancelled?: boolean) =>
+        handlersRef.current.handlePointerUp(e, page, el, cancelled),
+      updateTextBox: (pid: string, box: TextBoxItem) =>
+        updatePageTextBoxes(pid, (prev) => prev.map((b) => (b.id === box.id ? box : b))),
+      deleteTextBox: (pid: string, id: string) => {
+        updatePageTextBoxes(pid, (prev) => prev.filter((b) => b.id !== id));
+        setSelectedTextBoxId(null);
+      },
+      updateImage: (pid: string, img: ImageItem) =>
+        updatePageImages(pid, (prev) => prev.map((i) => (i.id === img.id ? img : i))),
+      deleteImage: (pid: string, id: string) => {
+        updatePageImages(pid, (prev) => prev.filter((i) => i.id !== id));
+        setSelectedImageId(null);
+      },
+      jumpToPdfPage: (pdfPageNum: number) => {
+        const targetIdx = noteRef.current.pages.findIndex(
+          (p) => p.source.kind === 'pdf' && p.source.pdfPageNumber === pdfPageNum
+        );
+        if (targetIdx >= 0) {
+          const slot = scrollerRef.current?.querySelector<HTMLElement>(
+            `[data-page-index="${targetIdx}"]`
+          );
+          slot?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        }
+      },
+      dropFile: (file: File, pid: string, xPt: number, yPt: number) => {
+        if (file.type.startsWith('image/')) {
+          void handlersRef.current.handleInsertImageFile(file, pid, xPt, yPt);
+        }
+      },
+      getPenWidthFactor: () => handlersRef.current.getPenWidthFactor(),
+      selectPreset: (preset: ToolPreset, skipSettingsUpdate?: boolean) =>
+        handlersRef.current.handleSelectPreset(preset, skipSettingsUpdate),
+      selectUtilityTool: (next: 'eraser' | 'lasso' | 'text' | 'pan') =>
+        handlersRef.current.handleSelectUtilityTool(next),
+      undo: () => handlersRef.current.performUndo(),
+      redo: () => handlersRef.current.performRedo(),
+    };
+  }, []);
+
+  // Pages with no ink from the playing session keep a null replay session and are left alone.
+  const replayTrackerRef = useRef<ReplayTimeTracker | null>(null);
+  const replayTimes = (replayTrackerRef.current ??= new ReplayTimeTracker()).resolve(
+    isPlaying
+      ? note.pages
+          .slice(Math.max(0, activePageIndex - PAGE_WINDOW), activePageIndex + PAGE_WINDOW + 1)
+          .map((p) => p.pageId)
+      : [],
+    note.strokesByPage,
+    isPlaying ? playbackSessionId : null,
+    playbackTimeMs
+  );
+
+  // Pages outside the window use the tool only to decide whether a finger draws or scrolls, so
+  // switching between ink tools (or the eraser's auto-return) need not touch all 300 of them.
+  const { fingerDrawMode, nightCanvasMode } = settings;
+  const offWindowTool: ToolKind =
+    fingerDrawMode && tool !== 'pan' && tool !== 'text' ? 'pen' : 'pan';
+
+  // Same vnodes, no diff: playback and recording ticks, title/tag typing, popovers and audio-bar
+  // state re-render this component without changing anything a page shows.
+  const { pages, strokesByPage, textBoxesByPage, imagesByPage } = note;
+  const pageSlots = useMemo(
+    () => (
+      <>
+        {pages.map((page, idx) => {
+          const isVisible = Math.abs(idx - activePageIndex) <= PAGE_WINDOW;
+          const textBoxes = textBoxesByPage[page.pageId] ?? EMPTY_TEXTBOXES;
+          const images = imagesByPage[page.pageId] ?? EMPTY_IMAGES;
+          const effectivePaperTheme = getEffectivePaperTheme(page);
+          const invertPdf = shouldInvertPdfCanvas(page.source, resolvedTheme, nightCanvasMode);
+          return (
+            <PageSlot
+              key={page.pageId}
+              page={page}
+              pageIndex={idx}
+              zoom={zoom}
+              isVisible={isVisible}
+              effectivePaperTheme={effectivePaperTheme}
+              invertPdf={invertPdf}
+              activeTool={isVisible ? tool : offWindowTool}
+              fingerDrawMode={fingerDrawMode}
+              strokes={strokesByPage[page.pageId] ?? EMPTY_STROKES}
+              textBoxes={textBoxes}
+              images={images}
+              hiddenStrokeIds={page.pageId === lassoPageId ? hiddenStrokeIds : EMPTY_HIDDEN_IDS}
+              selectedTextBoxId={
+                textBoxes.some((b) => b.id === selectedTextBoxId) ? selectedTextBoxId : null
+              }
+              selectedImageId={images.some((i) => i.id === selectedImageId) ? selectedImageId : null}
+              replaySessionId={replayTimes[page.pageId] !== undefined ? playbackSessionId : null}
+              replayTimeMs={replayTimes[page.pageId] ?? 0}
+              onPointerDown={stable.pointerDown}
+              onPointerMove={stable.pointerMove}
+              onPointerUp={stable.pointerUp}
+              onSelectTextBox={setSelectedTextBoxId}
+              onUpdateTextBox={stable.updateTextBox}
+              onDeleteTextBox={stable.deleteTextBox}
+              onSelectImage={setSelectedImageId}
+              onUpdateImage={stable.updateImage}
+              onDeleteImage={stable.deleteImage}
+              onJumpToPdfPage={stable.jumpToPdfPage}
+              onDropFile={stable.dropFile}
+            />
+          );
+        })}
+      </>
+    ),
+    [
+      pages,
+      strokesByPage,
+      textBoxesByPage,
+      imagesByPage,
+      zoom,
+      activePageIndex,
+      resolvedTheme,
+      nightCanvasMode,
+      getEffectivePaperTheme,
+      tool,
+      offWindowTool,
+      fingerDrawMode,
+      lassoPageId,
+      hiddenStrokeIds,
+      selectedTextBoxId,
+      selectedImageId,
+      playbackSessionId,
+      replayTimes,
+      stable,
+    ]
+  );
 
   return (
     <div ref={editorShellRef} class="editor-shell">
@@ -2718,13 +3245,13 @@ export function NoteEditor({
         activePreset={activePreset}
         activePagePaperTheme={activePagePaperTheme}
         zoom={zoom}
-        getPenWidthFactor={getPenWidthFactor}
+        getPenWidthFactor={stable.getPenWidthFactor}
         closePopoverSignal={closePopoverSignal}
-        onSelectPreset={handleSelectPreset}
-        onSelectUtilityTool={handleSelectUtilityTool}
+        onSelectPreset={stable.selectPreset}
+        onSelectUtilityTool={stable.selectUtilityTool}
         onUpdateSettings={onUpdateSettings}
-        onUndo={() => performUndo()}
-        onRedo={() => performRedo()}
+        onUndo={stable.undo}
+        onRedo={stable.redo}
       />
 
       {/* Lasso Contextual Actions */}
@@ -2782,103 +3309,7 @@ export function NoteEditor({
               !fitWidthMode && zoom > computeFitWidthZoom() * 1.03 ? 'is-zoomed-in' : ''
             }`}
           >
-            {note.pages.map((page, idx) => {
-              const isVisible = Math.abs(idx - activePageIndex) <= 2;
-              const effectivePaperTheme = getEffectivePaperTheme(page);
-              const invertPdf = shouldInvertPdfCanvas(
-                page.source,
-                resolvedTheme,
-                settings.nightCanvasMode
-              );
-              return (
-                <PageSlot
-                  key={page.pageId}
-                  page={page}
-                  pageIndex={idx}
-                  zoom={zoom}
-                  isVisible={isVisible}
-                  effectivePaperTheme={effectivePaperTheme}
-                  invertPdf={invertPdf}
-                  activeTool={tool}
-                  fingerDrawMode={settings.fingerDrawMode}
-                  strokes={note.strokesByPage[page.pageId] ?? EMPTY_STROKES}
-                  textBoxes={note.textBoxesByPage[page.pageId] ?? EMPTY_TEXTBOXES}
-                  images={note.imagesByPage[page.pageId] ?? EMPTY_IMAGES}
-                  hiddenStrokeIds={page.pageId === lassoPageId ? hiddenStrokeIds : EMPTY_HIDDEN_IDS}
-                  selectedTextBoxId={selectedTextBoxId}
-                  selectedImageId={selectedImageId}
-                  replaySessionId={isPlaying ? playbackSessionId : null}
-                  replayTimeMs={playbackTimeMs}
-                  onPointerDown={handlePointerDown}
-                  onPointerMove={handlePointerMove}
-                  onPointerUp={handlePointerUp}
-                  onSelectTextBox={setSelectedTextBoxId}
-                  onUpdateTextBox={(pid, box) => {
-                    const prev = noteRef.current.textBoxesByPage[pid] ?? [];
-                    onUpdateNote({
-                      ...noteRef.current,
-                      updatedAt: Date.now(),
-                      textBoxesByPage: {
-                        ...noteRef.current.textBoxesByPage,
-                        [pid]: prev.map((b) => (b.id === box.id ? box : b)),
-                      },
-                    });
-                  }}
-                  onDeleteTextBox={(pid, id) => {
-                    const prev = noteRef.current.textBoxesByPage[pid] ?? [];
-                    onUpdateNote({
-                      ...noteRef.current,
-                      updatedAt: Date.now(),
-                      textBoxesByPage: {
-                        ...noteRef.current.textBoxesByPage,
-                        [pid]: prev.filter((b) => b.id !== id),
-                      },
-                    });
-                    setSelectedTextBoxId(null);
-                  }}
-                  onSelectImage={setSelectedImageId}
-                  onUpdateImage={(pid, img) => {
-                    const prev = noteRef.current.imagesByPage[pid] ?? [];
-                    onUpdateNote({
-                      ...noteRef.current,
-                      updatedAt: Date.now(),
-                      imagesByPage: {
-                        ...noteRef.current.imagesByPage,
-                        [pid]: prev.map((i) => (i.id === img.id ? img : i)),
-                      },
-                    });
-                  }}
-                  onDeleteImage={(pid, id) => {
-                    const prev = noteRef.current.imagesByPage[pid] ?? [];
-                    onUpdateNote({
-                      ...noteRef.current,
-                      updatedAt: Date.now(),
-                      imagesByPage: {
-                        ...noteRef.current.imagesByPage,
-                        [pid]: prev.filter((i) => i.id !== id),
-                      },
-                    });
-                    setSelectedImageId(null);
-                  }}
-                  onJumpToPdfPage={(pdfPageNum) => {
-                    const targetIdx = note.pages.findIndex(
-                      (p) => p.source.kind === 'pdf' && p.source.pdfPageNumber === pdfPageNum
-                    );
-                    if (targetIdx >= 0) {
-                      const slot = scrollerRef.current?.querySelector<HTMLElement>(
-                        `[data-page-index="${targetIdx}"]`
-                      );
-                      slot?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-                    }
-                  }}
-                  onDropFile={(file, pid, xPt, yPt) => {
-                    if (file.type.startsWith('image/')) {
-                      void handleInsertImageFile(file, pid, xPt, yPt);
-                    }
-                  }}
-                />
-              );
-            })}
+            {pageSlots}
           </div>
         </div>
       </div>

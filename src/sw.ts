@@ -11,17 +11,86 @@ declare const self: ServiceWorkerGlobalScope & {
 const TIER2_CACHE = 'quire-tier2-assets-v1';
 const SHARE_STAGING_CACHE = 'quire-share-staging-v1';
 
+// The pdf-lib + fontkit export chunks (~2.3 MB) are Tier-2: a first install must not pull them in
+// next to the app shell. Unknown chunk names simply stay in the Tier-1 precache.
+const EXPORT_CHUNK_RE = /\/(?:exportEngine|export\.worker|pdfVectorBuilder)-[^/]+\.js$/;
+
+const precacheEntries: Array<PrecacheEntry | string> = [];
+const exportChunkUrls: string[] = [];
+for (const entry of self.__WB_MANIFEST) {
+  const href = new URL(typeof entry === 'string' ? entry : entry.url, self.location.href).href;
+  if (EXPORT_CHUNK_RE.test(href)) exportChunkUrls.push(href);
+  else precacheEntries.push(entry);
+}
+
 // Tier-1 eager precache (App Shell, InkWorker, StorageWorker, sqlite3.wasm, icons)
 cleanupOutdatedCaches();
-precacheAndRoute(self.__WB_MANIFEST);
+precacheAndRoute(precacheEntries);
 clientsClaim();
 
-// Tier-2 runtime cache for PDFium-WASM and Unicode export fonts (warmed in requestIdleCallback)
+// Tier-2 downloads in progress. The warm-up and the PDF workers can ask for the same 4.6 MB file at
+// once; late callers wait for the first download and then read it from the cache.
+const tier2InFlight = new Map<string, Promise<unknown>>();
+
+function trackTier2(href: string, download: Promise<unknown>): void {
+  const settled = download
+    .catch(() => undefined)
+    .then(() => {
+      if (tier2InFlight.get(href) === settled) tier2InFlight.delete(href);
+    });
+  tier2InFlight.set(href, settled);
+}
+
+function cacheTier2(href: string): Promise<void> {
+  const inFlight = tier2InFlight.get(href);
+  const download = (async () => {
+    await inFlight;
+    const cache = await caches.open(TIER2_CACHE);
+    if (await cache.match(href)) return;
+    const resp = await fetch(href);
+    if (!resp.ok) throw new Error(`Tier-2 fetch failed (${resp.status}): ${href}`);
+    await cache.put(href, resp);
+  })();
+  trackTier2(href, download);
+  return download;
+}
+
+// Hashed Tier-2 files of earlier releases (up to 7 MB each time) are never requested again. A pending
+// update shares this cache, so leave it alone until that update has taken over.
+async function pruneTier2(wanted: Set<string>): Promise<void> {
+  const cache = await caches.open(TIER2_CACHE);
+  const keys = await cache.keys();
+  // Checked after listing: an update that starts installing later cannot have its files in `keys`.
+  if (self.registration.installing || self.registration.waiting) return;
+  for (const req of keys) {
+    if (!wanted.has(req.url)) await cache.delete(req);
+  }
+}
+
+// An update may be applied right before going offline, so it only installs once its export chunks
+// are cached too (content-hashed: unchanged chunks are not downloaded again).
+self.addEventListener('install', (event) => {
+  if (!self.registration.active) return;
+  event.waitUntil(Promise.all(exportChunkUrls.map(cacheTier2)));
+});
+
+// Tier-2 runtime cache for PDFium-WASM, export chunks and Unicode export fonts (warmed in requestIdleCallback)
+const tier2Strategy = new CacheFirst({ cacheName: TIER2_CACHE });
 registerRoute(
   ({ url }) =>
     url.origin === self.location.origin &&
-    (url.pathname.endsWith('.wasm') || url.pathname.includes('/fonts/')),
-  new CacheFirst({ cacheName: TIER2_CACHE })
+    (url.pathname.endsWith('.wasm') ||
+      url.pathname.includes('/fonts/') ||
+      exportChunkUrls.includes(url.href)),
+  async (options) => {
+    const href = options.url.href;
+    // Loop: several requests can be waiting, and the first to resume may have started a new download.
+    let pending: Promise<unknown> | undefined;
+    while ((pending = tier2InFlight.get(href))) await pending;
+    const [response, done] = tier2Strategy.handleAll(options);
+    trackTier2(href, done);
+    return response;
+  }
 );
 
 // Same-origin assets fallback (stale-while-revalidate)
@@ -52,7 +121,8 @@ self.addEventListener('fetch', (event) => {
               'Content-Type': file.type || 'application/octet-stream',
               'X-Quire-File-Name': encodeURIComponent(file.name || 'shared-file'),
             });
-            await cache.put(stagedUrl, new Response(await file.arrayBuffer(), { headers }));
+            // Pass the File itself: reading a large PDF into an ArrayBuffer first copies it all into memory.
+            await cache.put(stagedUrl, new Response(file, { headers }));
           }
         } catch {
           // Non-fatal; redirect back to app
@@ -76,18 +146,17 @@ self.addEventListener('message', (event) => {
   if (data.type === 'WARM_TIER2' && Array.isArray(data.urls)) {
     event.waitUntil(
       (async () => {
-        const cache = await caches.open(TIER2_CACHE);
-        for (const u of data.urls!) {
+        let complete = true;
+        const wanted = new Set([...exportChunkUrls, ...data.urls!]);
+        for (const u of wanted) {
           try {
-            const existing = await cache.match(u);
-            if (!existing) {
-              const resp = await fetch(u);
-              if (resp.ok) await cache.put(u, resp);
-            }
+            await cacheTier2(u);
           } catch {
+            complete = false;
             // Retry next online session
           }
         }
+        if (complete) await pruneTier2(wanted);
       })()
     );
   }
