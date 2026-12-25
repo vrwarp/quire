@@ -640,10 +640,12 @@ export function ExportModal({
             <div style={{ height: '6px', borderRadius: '99px', background: 'var(--surface-2)', overflow: 'hidden' }}>
               <div
                 style={{
-                  width: `${progress.pct}%`,
+                  // transform, not width: animates on the compositor while the export is busy
+                  transform: `scaleX(${progress.pct / 100})`,
+                  transformOrigin: 'left',
                   height: '100%',
                   background: 'var(--accent)',
-                  transition: 'width 120ms ease',
+                  transition: 'transform 120ms ease',
                 }}
               />
             </div>
