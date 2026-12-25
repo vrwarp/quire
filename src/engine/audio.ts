@@ -239,21 +239,24 @@ export class AudioSyncRecorder {
       }
     });
 
-    await this.pendingFlushChain;
-    if (this.blobKey) {
-      await quireStorage.finalizeBlobStream(this.blobKey);
-    }
-
+    // The last chunk has been delivered: power the mic down now rather than after the storage writes
+    this.stream?.getTracks().forEach((t) => t.stop());
+    this.stream = null;
     if (this.visibilityListener && typeof document !== 'undefined') {
       document.removeEventListener('visibilitychange', this.visibilityListener);
       this.visibilityListener = null;
     }
 
-    this.stream?.getTracks().forEach((t) => t.stop());
-    this.stream = null;
-    this.mediaRecorder = null;
-    this.state = 'idle';
-    await this.releaseWakeLock();
+    try {
+      await this.pendingFlushChain;
+      if (this.blobKey) {
+        await quireStorage.finalizeBlobStream(this.blobKey);
+      }
+      this.mediaRecorder = null;
+      this.state = 'idle';
+    } finally {
+      await this.releaseWakeLock();
+    }
 
     const finalDuration = Math.round(this.accumulatedMs);
     const finalSegments = [...this.segments];

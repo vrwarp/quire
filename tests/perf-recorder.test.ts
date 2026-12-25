@@ -11,6 +11,7 @@ vi.mock('../src/engine/storage', () => ({
 
 import { gunzipSync, strFromU8 } from 'fflate';
 import { AudioSyncRecorder } from '../src/engine/audio';
+import { quireStorage } from '../src/engine/storage';
 import { InputTraceRecorder } from '../src/engine/inputRecorder';
 import {
   ArbitrationDecision,
@@ -134,6 +135,37 @@ describe('AudioSyncRecorder power usage', () => {
     const rec = new AudioSyncRecorder();
     await expect(rec.start(0, 'note')).rejects.toThrow('NotSupportedError');
     expect(track.stop).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe('AudioSyncRecorder.stop', () => {
+  it('releases mic and wake lock even when finalizing storage fails, and can be retried', async () => {
+    const stopTrack = vi.fn();
+    const track = { stop: stopTrack, onmute: null };
+    const lock = new FakeSentinel();
+    FakeMediaRecorder.failConstruct = false;
+    vi.stubGlobal('MediaRecorder', FakeMediaRecorder);
+    Object.defineProperty(navigator, 'mediaDevices', {
+      configurable: true,
+      value: {
+        getUserMedia: async () => ({ getTracks: () => [track], getAudioTracks: () => [track] }),
+      },
+    });
+    Object.defineProperty(navigator, 'wakeLock', {
+      configurable: true,
+      value: { request: async () => lock },
+    });
+    const rec = new AudioSyncRecorder();
+    await rec.start(0, 'note');
+    vi.mocked(quireStorage.finalizeBlobStream).mockRejectedValueOnce(new Error('disk full'));
+    await expect(rec.stop()).rejects.toThrow('disk full');
+    expect(stopTrack).toHaveBeenCalledTimes(1);
+    expect(lock.released).toBe(true);
+    await rec.stop();
+    expect(rec.recordingState).toBe('idle');
+    vi.unstubAllGlobals();
+    Reflect.deleteProperty(navigator, 'mediaDevices');
+    Reflect.deleteProperty(navigator, 'wakeLock');
   });
 });
 
