@@ -60,8 +60,8 @@ const openDocs = new Map<string, OpenDocEntry>();
 const MAX_OPEN_DOCS = 2;
 /** PDFium reports the file's own /Count, which a damaged PDF can overstate by orders of magnitude. */
 const MAX_IMPORT_PAGES = 20_000;
-/** iPadOS refuses canvases above 16,777,216 px, and larger rasters risk exhausting WASM memory. */
-const MAX_TILE_PIXELS = 4096 * 4096;
+/** Just under iPadOS's 16,777,216 px canvas limit (leaves room for rounding); larger rasters also risk OOM. */
+const MAX_TILE_PIXELS = 16_700_000;
 
 function getPdfium(): Promise<WrappedPdfiumModule> {
   if (!pdfiumPromise) {

@@ -153,7 +153,7 @@ describe('pdf.worker (real PDFium)', () => {
     doc.addPage([14400, 7200]);
     const res = await call('renderTile', { blobKey: 'h', bytes: await doc.save(), pageNumber: 1, scale: 1 });
     const { width, height } = res.result as { width: number; height: number };
-    expect(width * height).toBeLessThanOrEqual(4096 * 4096 * 1.001);
+    expect(width * height).toBeLessThanOrEqual(4096 * 4096);
     expect(width / height).toBeCloseTo(2, 2);
   });
 
