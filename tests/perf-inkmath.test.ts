@@ -5,7 +5,6 @@ import {
   computeBBox,
   densifyStrokePoints,
   hitTestStroke,
-  pointInPolygon,
   pointToSegmentDistSq,
   strokeHalfWidth,
   strokeInLasso,
@@ -177,10 +176,23 @@ function refOutline(
   return { left, right };
 }
 
+function refPointInPolygon(x: number, y: number, polygon: Array<{ x: number; y: number }>): boolean {
+  let inside = false;
+  for (let i = 0, j = polygon.length - 1; i < polygon.length; j = i++) {
+    const xi = polygon[i].x;
+    const yi = polygon[i].y;
+    const xj = polygon[j].x;
+    const yj = polygon[j].y;
+    const intersect = yi > y !== yj > y && x < ((xj - xi) * (y - yi)) / (yj - yi + 1e-9) + xi;
+    if (intersect) inside = !inside;
+  }
+  return inside;
+}
+
 function refStrokeInLasso(stroke: VectorStroke, polygon: Array<{ x: number; y: number }>): boolean {
   if (polygon.length < 3 || stroke.points.length === 0) return false;
   if (stroke.points.length === 1) {
-    return pointInPolygon(stroke.points[0].x, stroke.points[0].y, polygon);
+    return refPointInPolygon(stroke.points[0].x, stroke.points[0].y, polygon);
   }
 
   let hits = 0;
@@ -194,14 +206,14 @@ function refStrokeInLasso(stroke: VectorStroke, polygon: Array<{ x: number; y: n
     for (let s = 0; s < subSteps; s++) {
       const t = s / subSteps;
       checked++;
-      if (pointInPolygon(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, polygon)) {
+      if (refPointInPolygon(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, polygon)) {
         hits++;
       }
     }
   }
   const last = stroke.points[stroke.points.length - 1];
   checked++;
-  if (pointInPolygon(last.x, last.y, polygon)) {
+  if (refPointInPolygon(last.x, last.y, polygon)) {
     hits++;
   }
 

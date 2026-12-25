@@ -588,13 +588,19 @@ export function partialEraseStroke(
  */
 export function pointInPolygon(x: number, y: number, polygon: Array<{ x: number; y: number }>): boolean {
   let inside = false;
-  for (let i = 0, j = polygon.length - 1; i < polygon.length; j = i++) {
-    const xi = polygon[i].x;
-    const yi = polygon[i].y;
-    const xj = polygon[j].x;
-    const yj = polygon[j].y;
-    const intersect = yi > y !== yj > y && x < ((xj - xi) * (y - yi)) / (yj - yi + 1e-9) + xi;
-    if (intersect) inside = !inside;
+  const n = polygon.length;
+  if (n === 0) return false;
+  let xj = polygon[n - 1].x;
+  let yj = polygon[n - 1].y;
+  for (let i = 0; i < n; i++) {
+    const p = polygon[i];
+    const xi = p.x;
+    const yi = p.y;
+    if (yi > y !== yj > y && x < ((xj - xi) * (y - yi)) / (yj - yi + 1e-9) + xi) {
+      inside = !inside;
+    }
+    xj = xi;
+    yj = yi;
   }
   return inside;
 }
@@ -629,12 +635,14 @@ export function strokeInLasso(stroke: VectorStroke, polygon: Array<{ x: number; 
   const edges = lassoEdgeBuf;
   let edgeFloats = 0;
   let mayCrossStroke = false;
-  let xj = polygon[vertexCount - 1].x;
-  let yj = polygon[vertexCount - 1].y;
+  let prev = polygon[vertexCount - 1];
+  let yj = prev.y;
   for (let i = 0; i < vertexCount; i++) {
-    const xi = polygon[i].x;
-    const yi = polygon[i].y;
+    const vertex = polygon[i];
+    const yi = vertex.y;
     if (!((yi > maxY && yj > maxY) || (yi <= minY && yj <= minY))) {
+      const xi = vertex.x;
+      const xj = prev.x;
       // Slack for the 1e-9 divide guard in the crossing formula; near-flat edges are always kept
       const slack = Math.abs(yj - yi) > 1e-6 ? Math.abs(xj - xi) * 0.002 + 1e-6 : Infinity;
       if (!(Math.max(xi, xj) + slack < minX)) {
@@ -646,7 +654,7 @@ export function strokeInLasso(stroke: VectorStroke, polygon: Array<{ x: number; 
         if (!(Math.min(xi, xj) - slack > maxX)) mayCrossStroke = true;
       }
     }
-    xj = xi;
+    prev = vertex;
     yj = yi;
   }
   if (edgeFloats === 0) return false;
