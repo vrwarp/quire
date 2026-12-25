@@ -153,4 +153,19 @@ describe('SettingsModal restore', () => {
     expect(onImport).toHaveBeenCalledTimes(2);
     await settle();
   });
+
+  it('reports a backup file that cannot be read and allows a retry', async () => {
+    const onImport = vi
+      .fn<(file: File) => Promise<void>>()
+      .mockRejectedValueOnce(new Error('NotReadable'))
+      .mockResolvedValue(undefined);
+    mount(settingsModal(onImport));
+    pick();
+    await settle();
+    expect(root.querySelector('[role="alert"]')?.textContent).toContain('NotReadable');
+    pick();
+    await settle();
+    expect(onImport).toHaveBeenCalledTimes(2);
+    expect(root.querySelector('[role="alert"]')).toBeNull();
+  });
 });

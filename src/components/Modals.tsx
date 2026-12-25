@@ -36,6 +36,7 @@ import {
   buildDiagnosticsReport,
   clearDiagnostics,
   getDiagnostics,
+  logDiagnostic,
 } from '../engine/diagnostics';
 import { inputTraceRecorder } from '../engine/inputRecorder';
 import { MULTI_FINGER_TAP_MAX_MS } from '../engine/inputRouter';
@@ -672,6 +673,7 @@ export function SettingsModal({
   onClose: () => void;
 }) {
   const [busy, setBusy] = useState(restoreJob !== null);
+  const [restoreError, setRestoreError] = useState<string | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [traceBusy, setTraceBusy] = useState(false);
   const [traceStats, setTraceStats] = useState<InputRecorderStats | null>(null);
@@ -701,10 +703,17 @@ export function SettingsModal({
 
   const handleRestore = (file: File) => {
     setBusy(true);
-    restoreJob = onImportFullBackup(file).finally(() => {
-      restoreJob = null;
-      setBusy(false);
-    });
+    setRestoreError(null);
+    const job = onImportFullBackup(file)
+      .catch((err: unknown) => {
+        logDiagnostic('error', 'import', 'Could not read backup file', err);
+        setRestoreError(`Restore failed: ${(err as Error).message}`);
+      })
+      .finally(() => {
+        restoreJob = null;
+        setBusy(false);
+      });
+    restoreJob = job;
   };
 
   const handleDownloadDiag = () => {
@@ -1050,6 +1059,11 @@ export function SettingsModal({
                   }}
                 />
               </label>
+              {restoreError && (
+                <div role="alert" style={{ fontSize: '12px', color: 'var(--danger)' }}>
+                  {restoreError}
+                </div>
+              )}
 
               {settings.backup.lastBackupAt && (
                 <div style={{ fontSize: '11.5px', color: 'var(--text-secondary)' }}>
