@@ -1,8 +1,10 @@
 import {
+  PDFArray,
   PDFDocument,
   PDFName,
   PDFPage,
   BlendMode,
+  ParseSpeeds,
   StandardFonts,
   degrees,
   rgb,
@@ -285,6 +287,29 @@ async function drawKnockoutHighlighterGroup(
   });
 }
 
+/**
+ * Copies every needed page of one source PDF in a single pass. pdf-lib de-duplicates
+ * shared objects (fonts, images, link targets) only within one `copyPages` call.
+ */
+async function copySourcePages(
+  outPdf: PDFDocument,
+  srcDoc: PDFDocument,
+  pageNumbers: number[]
+): Promise<PDFPage[]> {
+  const copied = await outPdf.copyPages(
+    srcDoc,
+    pageNumbers.map((n) => n - 1)
+  );
+  for (const page of copied) {
+    // Ink is appended to Contents, so pages must never share one array instance.
+    const contents = page.node.Contents();
+    if (contents instanceof PDFArray) {
+      page.node.set(PDFName.of('Contents'), contents.clone(outPdf.context));
+    }
+  }
+  return copied;
+}
+
 export async function buildVectorPdfBytes(input: VectorPdfBuildInput): Promise<Uint8Array> {
   const { note, blobs, includeBackground, pageIndices, unicodeFontBytes, onProgress } = input;
   const outPdf = await PDFDocument.create();
@@ -306,7 +331,8 @@ export async function buildVectorPdfBytes(input: VectorPdfBuildInput): Promise<U
   const times = await outPdf.embedFont(StandardFonts.TimesRoman);
   const courier = await outPdf.embedFont(StandardFonts.Courier);
 
-  const loadedSourcePdfs = new Map<string, PDFDocument>();
+  // Remaining copied pages per source blob, in export order (null = blob missing).
+  const copiedSourcePages = new Map<string, { pageCount: number; queue: PDFPage[] } | null>();
   const indices =
     pageIndices && pageIndices.length > 0
       ? pageIndices.filter((i) => i >= 0 && i < note.pages.length)
@@ -323,16 +349,35 @@ export async function buildVectorPdfBytes(input: VectorPdfBuildInput): Promise<U
     let pdfPage: PDFPage;
 
     if (desc.source.kind === 'pdf') {
-      let srcDoc = loadedSourcePdfs.get(desc.source.blobKey);
-      if (!srcDoc) {
-        const bytes = blobs[desc.source.blobKey];
+      const { blobKey, pdfPageNumber } = desc.source;
+      let source = copiedSourcePages.get(blobKey);
+      if (source === undefined) {
+        const bytes = blobs[blobKey];
+        source = null;
         if (bytes) {
-          srcDoc = await PDFDocument.load(bytes, { ignoreEncryption: true });
-          loadedSourcePdfs.set(desc.source.blobKey, srcDoc);
+          // ParseSpeeds.Slow (the default) sleeps on a timer after every 100 objects.
+          const srcDoc = await PDFDocument.load(bytes, {
+            ignoreEncryption: true,
+            parseSpeed: ParseSpeeds.Fastest,
+          });
+          const pageCount = srcDoc.getPageCount();
+          const wanted: number[] = [];
+          for (const i of indices.slice(step)) {
+            const src = note.pages[i].source;
+            if (src.kind === 'pdf' && src.blobKey === blobKey && src.pdfPageNumber <= pageCount) {
+              wanted.push(src.pdfPageNumber);
+            }
+          }
+          source = {
+            pageCount,
+            queue: wanted.length > 0 ? await copySourcePages(outPdf, srcDoc, wanted) : [],
+          };
         }
+        copiedSourcePages.set(blobKey, source);
       }
-      if (srcDoc && desc.source.pdfPageNumber <= srcDoc.getPageCount()) {
-        const [copied] = await outPdf.copyPages(srcDoc, [desc.source.pdfPageNumber - 1]);
+      const copied =
+        source && pdfPageNumber <= source.pageCount ? source.queue.shift() : undefined;
+      if (copied) {
         if (desc.source.rotation) {
           copied.setRotation(degrees(desc.source.rotation));
         }
@@ -538,7 +583,8 @@ export async function buildVectorPdfBytes(input: VectorPdfBuildInput): Promise<U
   }
 
   onProgress?.(96, 'Finalizing PDF stream…');
-  const out = await outPdf.save();
+  // The default yields to a timer every 50 objects, which only adds idle time here.
+  const out = await outPdf.save({ objectsPerTick: Infinity });
   onProgress?.(100, 'Done');
   return out;
 }
