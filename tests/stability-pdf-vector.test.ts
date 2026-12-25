@@ -76,6 +76,24 @@ describe('pdfVectorBuilder stability', () => {
     expect((await PDFDocument.load(outOfRange)).getPageCount()).toBe(3);
   });
 
+  it('still exports when a source page has malformed annotations, and keeps blank source pages', async () => {
+    const src = await PDFDocument.create();
+    const malformed = src.addPage([200, 300]);
+    malformed.drawText('one');
+    malformed.node.set(PDFName.of('Annots'), src.context.obj({ Bad: true }));
+    const blank = src.addPage([200, 300]);
+    blank.node.delete(PDFName.of('Contents'));
+    const note = pdfNote([1, 2]);
+    note.strokesByPage = {
+      p0: [stroke([pt(10, 10), pt(50, 50)])],
+      p1: [stroke([pt(10, 10), pt(50, 50)])],
+    };
+    const out = await build(note, { src: await src.save() });
+    expect(await pageContent(out, 0)).toMatch(/ c\n/);
+    expect(await pageContent(out, 1)).toMatch(/ c\n/);
+    expect(await pageContent(out, 1)).not.toContain('Tj');
+  });
+
   it('does not copy undecryptable streams from an encrypted source PDF', async () => {
     const src = await PDFDocument.create();
     src.addPage([200, 300]).drawText('SECRETMARK');
