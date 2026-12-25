@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { PDFArray, PDFContentStream, PDFDocument, PDFName, PDFRawStream, decodePDFRawStream, degrees } from 'pdf-lib';
-import { buildVectorPdfBytes } from '../src/engine/pdfVectorBuilder';
+import { buildVectorPdfBytes, readJpegOrientation } from '../src/engine/pdfVectorBuilder';
 import { createNewNote, DEFAULT_SETTINGS } from '../src/engine/storage';
 import { getPaperTemplateGeometry, getPaperTemplateSvgDataUri } from '../src/engine/paperTemplate';
 import type { NoteDocument, PaperTheme, StrokePoint, VectorStroke } from '../src/types';
@@ -416,5 +416,36 @@ describe('pdfVectorBuilder damaged input', () => {
     const out = await build(note);
 
     expect((await PDFDocument.load(out)).getPageCount()).toBe(note.pages.length);
+  });
+});
+
+describe('JPEG orientation', () => {
+  /** SOI, a JFIF segment, then an Exif segment holding only the orientation tag. */
+  const jpeg = (orientation: number, little: boolean): Uint8Array => {
+    const u16 = (n: number) => (little ? [n & 255, n >> 8] : [n >> 8, n & 255]);
+    const u32 = (n: number) => (little ? [...u16(n), 0, 0] : [0, 0, ...u16(n)]);
+    const tiff = [
+      ...(little ? [0x49, 0x49] : [0x4d, 0x4d]), ...u16(42), ...u32(8), ...u16(1),
+      ...u16(0x0112), ...u16(3), ...u32(1), ...u16(orientation), 0, 0, ...u32(0),
+    ];
+    const exif = [0x45, 0x78, 0x69, 0x66, 0, 0, ...tiff];
+    return new Uint8Array([
+      0xff, 0xd8, 0xff, 0xe0, 0, 4, 1, 2, 0xff, 0xe1, 0, exif.length + 2, ...exif, 0xff, 0xda, 0, 2,
+    ]);
+  };
+
+  it('is read in both byte orders', () => {
+    expect(readJpegOrientation(jpeg(6, true))).toBe(6);
+    expect(readJpegOrientation(jpeg(8, false))).toBe(8);
+  });
+
+  it('defaults to upright for missing, invalid or truncated metadata', () => {
+    expect(readJpegOrientation(new Uint8Array())).toBe(1);
+    expect(readJpegOrientation(PNG_1PX)).toBe(1);
+    expect(readJpegOrientation(jpeg(99, true))).toBe(1);
+    const full = jpeg(6, true);
+    for (let n = 0; n < full.length; n++) {
+      expect([1, 6]).toContain(readJpegOrientation(full.subarray(0, n)));
+    }
   });
 });

@@ -172,7 +172,46 @@ function drawPaperTemplatePdf(page: PDFPage, desc: PageDescriptor): void {
 const MAX_RASTER_SIDE_PX = 4096;
 
 /**
- * Normalizes cropped or WebP images to PNG bytes via OffscreenCanvas when available.
+ * EXIF orientation of a JPEG (1 = upright). Cameras store portrait photos sideways plus this tag;
+ * browsers apply it, but a PDF viewer draws the embedded JPEG exactly as stored.
+ */
+export function readJpegOrientation(bytes: Uint8Array): number {
+  const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength);
+  try {
+    if (view.getUint16(0) !== 0xffd8) return 1;
+    let pos = 2;
+    while (view.getUint8(pos) === 0xff) {
+      const marker = view.getUint8(pos + 1);
+      if (marker === 0xff) {
+        pos++; // Fill byte
+        continue;
+      }
+      if (marker === 0xda || marker === 0xd9) return 1; // Pixel data: no metadata follows
+      const length = view.getUint16(pos + 2);
+      // APP1 starting with "Exif\0\0"
+      if (marker === 0xe1 && view.getUint32(pos + 4) === 0x45786966) {
+        const tiff = pos + 10;
+        const little = view.getUint16(tiff) === 0x4949;
+        const ifd = tiff + view.getUint32(tiff + 4, little);
+        const count = view.getUint16(ifd, little);
+        for (let i = 0; i < count; i++) {
+          const entry = ifd + 2 + i * 12;
+          if (view.getUint16(entry, little) !== 0x0112) continue;
+          const value = view.getUint16(entry + 8, little);
+          return value >= 1 && value <= 8 ? value : 1;
+        }
+        return 1;
+      }
+      pos += 2 + length;
+    }
+  } catch {
+    // Truncated or malformed metadata: treat as upright
+  }
+  return 1;
+}
+
+/**
+ * Normalizes cropped, WebP and EXIF-rotated images via OffscreenCanvas when available.
  */
 async function prepareImageForPdf(
   bytes: Uint8Array,
@@ -182,7 +221,9 @@ async function prepareImageForPdf(
   const isJpg = bytes[0] === 0xff && bytes[1] === 0xd8;
   const needsCrop = crop.x > 0.001 || crop.y > 0.001 || crop.w < 0.999 || crop.h < 0.999;
 
-  if (!needsCrop && (isPng || isJpg)) {
+  const isRotatedPhoto = isJpg && readJpegOrientation(bytes) !== 1;
+
+  if (!needsCrop && !isRotatedPhoto && (isPng || isJpg)) {
     return { bytes, isPng };
   }
 
@@ -202,10 +243,14 @@ async function prepareImageForPdf(
       if (ctx) {
         ctx.drawImage(bmp, sx, sy, sw, sh, 0, 0, outW, outH);
         bmp.close();
-        const blob = await canvas.convertToBlob({ type: 'image/png' });
+        // An uncropped photo stays a JPEG: as PNG a camera original would grow the PDF tenfold
+        const asJpeg = isRotatedPhoto && !needsCrop;
+        const blob = await canvas.convertToBlob(
+          asJpeg ? { type: 'image/jpeg', quality: 0.92 } : { type: 'image/png' }
+        );
         // WebKit counts canvas memory against a small budget until GC runs; hand it back now.
         canvas.width = canvas.height = 0;
-        return { bytes: new Uint8Array(await blob.arrayBuffer()), isPng: true };
+        return { bytes: new Uint8Array(await blob.arrayBuffer()), isPng: !asJpeg };
       }
       bmp.close();
     } catch {
