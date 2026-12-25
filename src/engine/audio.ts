@@ -27,8 +27,8 @@ const MAX_FLUSH_FAILURES = 3;
 const CAPTURE_LOST_MESSAGE =
   'The microphone was disconnected. Stop the recording to save the audio captured so far.';
 
-/** The recorder holding (or requesting) the microphone; a second one would leak a live mic. */
-let micOwner: AudioSyncRecorder | null = null;
+/** True while some recorder holds or requests the microphone; a second one would leak a live mic. */
+let micInUse = false;
 
 export class AudioSyncRecorder {
   private mediaRecorder: MediaRecorder | null = null;
@@ -100,12 +100,12 @@ export class AudioSyncRecorder {
     if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
       throw new Error('Microphone access is unavailable in this browser context.');
     }
-    if (micOwner) throw new Error('A recording is already in progress.');
-    micOwner = this;
+    if (micInUse) throw new Error('A recording is already in progress.');
+    micInUse = true;
     try {
       return await this.startCapture(existingSessionCount, noteId);
     } catch (err) {
-      micOwner = null;
+      micInUse = false;
       // e.g. MediaRecorder rejected the format after the mic was granted: do not leave it live
       if (this.visibilityListener) {
         document.removeEventListener('visibilitychange', this.visibilityListener);
@@ -200,7 +200,8 @@ export class AudioSyncRecorder {
     // 10-second crash-safe streaming flush interval (PRD NFR 6.1)
     this.mediaRecorder.start(10_000);
     this.state = 'recording';
-    await this.acquireWakeLock();
+    // Not awaited: recording already runs, and the caller needs the session to be able to stop it
+    void this.acquireWakeLock();
 
     return {
       id: this.sessionId,
@@ -344,9 +345,9 @@ export class AudioSyncRecorder {
       this.visibilityListener = null;
     }
 
+    if (this.stream) micInUse = false;
     this.stream?.getTracks().forEach((t) => t.stop());
     this.stream = null;
-    if (micOwner === this) micOwner = null;
     await this.releaseWakeLock();
 
     await this.pendingFlushChain;
@@ -388,16 +389,30 @@ export class AudioSyncRecorder {
   }
 
   private async acquireWakeLock(): Promise<void> {
+    // Overwriting a held sentinel would leave it locked forever
+    if (this.wakeLock && !this.wakeLock.released) return;
     try {
       if ('wakeLock' in navigator && navigator.wakeLock?.request) {
-        this.wakeLock = await navigator.wakeLock.request('screen');
+        const lock = await navigator.wakeLock.request('screen');
+        if (!this.stream || (this.wakeLock && !this.wakeLock.released)) {
+          // Stopped, or another request won, while this one was pending
+          await lock.release();
+          return;
+        }
+        this.wakeLock = lock;
         return;
       }
     } catch {
       // Fall through to hidden video fallback for iPadOS <18.4
     }
 
-    if (typeof document !== 'undefined' && !this.fallbackVideoEl) {
+    if (!this.stream) return;
+    if (this.fallbackVideoEl) {
+      // iPadOS pauses the element while the app is in the background
+      await this.fallbackVideoEl.play().catch(() => {});
+      return;
+    }
+    if (typeof document !== 'undefined') {
       try {
         const video = document.createElement('video');
         video.setAttribute('playsinline', '');
@@ -407,8 +422,8 @@ export class AudioSyncRecorder {
         video.style.cssText =
           'position:fixed;width:1px;height:1px;opacity:0.001;pointer-events:none;top:0;left:0;';
         document.body.appendChild(video);
-        await video.play().catch(() => {});
         this.fallbackVideoEl = video;
+        await video.play().catch(() => {});
       } catch {
         // Non-fatal
       }

@@ -232,3 +232,44 @@ describe('AudioSyncRecorder start()', () => {
     await second.stop();
   });
 });
+
+describe('AudioSyncRecorder wake lock', () => {
+  it('holds one screen lock across pause/resume and releases it on stop', async () => {
+    const locks: { released: boolean; release: () => Promise<void> }[] = [];
+    vi.mocked(navigator.wakeLock.request).mockImplementation(async () => {
+      const lock = {
+        released: false,
+        release: async () => {
+          lock.released = true;
+        },
+      };
+      locks.push(lock);
+      return lock as unknown as WakeLockSentinel;
+    });
+    const rec = new AudioSyncRecorder();
+    await rec.start(0, 'n1');
+    await wait(1);
+    rec.pause();
+    rec.resume();
+    await wait(1);
+    await rec.stop();
+    expect(locks.length).toBeGreaterThan(0);
+    expect(locks.every((l) => l.released)).toBe(true);
+  });
+
+  it('starts even if the screen lock request never settles, and drops a late lock', async () => {
+    const lock = { released: false, release: vi.fn(async () => {}) };
+    let grant: (l: WakeLockSentinel) => void = () => {};
+    vi.mocked(navigator.wakeLock.request).mockReturnValue(
+      new Promise((resolve) => {
+        grant = resolve;
+      })
+    );
+    const rec = new AudioSyncRecorder();
+    await rec.start(0, 'n1');
+    await rec.stop();
+    grant(lock as unknown as WakeLockSentinel);
+    await wait(1);
+    expect(lock.release).toHaveBeenCalled();
+  });
+});
