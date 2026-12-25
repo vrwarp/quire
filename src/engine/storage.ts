@@ -286,7 +286,14 @@ class QuireStorage {
   private persistRequested = false;
   // Non-null while another window owns the OPFS lock; `promise` settles once we resume
   private resumeGate: { promise: Promise<void>; open: () => void } | null = null;
+  private pausedAt = 0;
+  private heldSavedTs = new Map<string, number>();
   private handoffEpoch = 0;
+  // Latest version of each note saved while paused, written once we own the lock again
+  private heldNotes = new Map<
+    string,
+    { note: NoteDocument; dirty: Set<string> | null; done: Promise<void>; settle: (err?: unknown) => void }
+  >();
 
   // Fallback IndexedDB handle (used in Private Browsing or Vitest/jsdom, and for v1 migration reads)
   private legacyDbPromise: Promise<IDBDatabase> | null = null;
@@ -713,6 +720,7 @@ class QuireStorage {
         open = resolve;
       });
       this.resumeGate = { promise, open };
+      this.pausedAt = Date.now();
     }
     try {
       await this.callWorker('pause');
@@ -738,10 +746,57 @@ class QuireStorage {
         if (epoch !== this.handoffEpoch) throw err;
       }
     }
+    while (this.heldNotes.size > 0 && epoch === this.handoffEpoch) await this.flushHeldNotes(epoch);
     if (epoch === this.handoffEpoch) this.openResumeGate();
   }
 
+  private holdNote(note: NoteDocument, dirtyPageIds?: string[]): Promise<void> {
+    const dirty = dirtyPageIds && dirtyPageIds.length > 0 ? new Set(dirtyPageIds) : null;
+    const held = this.heldNotes.get(note.id);
+    if (held) {
+      held.note = note;
+      if (dirty && held.dirty) dirty.forEach((id) => held.dirty!.add(id));
+      // A full save skips empty pages, so list them all in case one was erased while held
+      else if (dirty || held.dirty) held.dirty = new Set(note.pages.map((p) => p.pageId));
+      return held.done;
+    }
+    let settle: (err?: unknown) => void = () => {};
+    const done = new Promise<void>((resolve, reject) => {
+      settle = (err) => (err === undefined ? resolve() : reject(err));
+    });
+    this.heldNotes.set(note.id, { note, dirty, done, settle });
+    return done;
+  }
+
+  private async flushHeldNotes(epoch: number): Promise<void> {
+    for (const [id, held] of this.heldNotes) {
+      if (epoch !== this.handoffEpoch) return;
+      const { note, dirty, settle } = held;
+      this.heldNotes.delete(id);
+      try {
+        const current = await this.callWorker<NoteDocument | null>('loadNote', { noteId: id });
+        const theirs = current && current.hlc.ts !== this.heldSavedTs.get(id) ? current : null;
+        if (theirs && theirs.hlc.ts > this.pausedAt) {
+          // The other window edited this note meanwhile: keep both versions
+          await this.callWorker('saveNote', { note: copyRecoveredNote(note) });
+        } else {
+          await this.callWorker('saveNote', { note, dirtyPageIds: dirty ? [...dirty] : undefined });
+          this.heldSavedTs.set(id, note.hlc.ts);
+        }
+        settle();
+      } catch (err) {
+        if (epoch !== this.handoffEpoch && !this.heldNotes.has(id)) {
+          // Yielded again mid-flush: keep it for the next resume
+          this.heldNotes.set(id, held);
+          return;
+        }
+        settle(err);
+      }
+    }
+  }
+
   private openResumeGate(): void {
+    this.heldSavedTs.clear();
     this.resumeGate?.open();
     this.resumeGate = null;
   }
@@ -894,6 +949,7 @@ class QuireStorage {
   async saveNote(note: NoteDocument, dirtyPageIds?: string[]): Promise<void> {
     await this.init();
     if (this.backend === 'sqlite-opfs') {
+      if (this.resumeGate) return await this.holdNote(note, dirtyPageIds);
       await this.callWorker('saveNote', { note, dirtyPageIds });
       return;
     }

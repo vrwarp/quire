@@ -421,3 +421,25 @@ describe('normalizeLoadedSettings', () => {
     expect(out.predictionLookaheadMs).toBe(DEFAULT_SETTINGS.predictionLookaheadMs);
   });
 });
+
+describe('note saves while another window owns the lock', () => {
+  it('writes them on resume, as a copy if the other window changed the note', async () => {
+    const { meta, notes } = useCatalog();
+    meta.set('migrated_v1', true);
+    notes.set('a', makeNote('a', 'old'));
+    notes.set('b', makeNote('b', 'old'));
+    const { quireStorage } = await freshStorage();
+    await quireStorage.init();
+    await quireStorage.pauseForLockHandoff();
+    const saves = ['a', 'b'].map((id) => quireStorage.saveNote(makeNote(id, 'late stroke'), ['p']));
+    saves.forEach((s) => s.catch(() => {}));
+    await new Promise((r) => setTimeout(r, 5));
+    const theirs = { ts: Date.now() + 1000, counter: 0, deviceId: 'd' };
+    notes.set('b', { ...makeNote('b', 'theirs'), hlc: theirs });
+    await quireStorage.resumeAfterLockHandoff();
+    await Promise.all(saves);
+    expect(notes.get('a')?.title).toBe('late stroke');
+    expect(notes.get('b')?.title).toBe('theirs');
+    expect([...notes.values()].some((n) => n.title === 'late stroke (recovered)')).toBe(true);
+  });
+});
