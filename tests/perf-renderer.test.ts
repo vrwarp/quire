@@ -7,6 +7,7 @@ import {
   renderDryHighlighterLayer,
   renderDryPenLayer,
 } from '../src/engine/canvasRenderer';
+import { drawPaperTemplateCanvas, getPaperTemplateGeometry } from '../src/engine/paperTemplate';
 
 type Op = { op: string; args: number[]; fill?: string; alpha?: number };
 
@@ -376,4 +377,32 @@ describe('partial dry-layer repaint', () => {
     renderDryPenLayer(live.asCanvas(), strokes, 100, 740, 0.5, 'light', { ...opts, replayTimeMs: 100 });
     expect(live.ctx.painted).toBe(0);
   }, 30_000);
+});
+
+describe('dotted template canvas', () => {
+  it('fills every dot once, as separate subpaths of a single fill', () => {
+    const ctx = new FakeCtx();
+    drawPaperTemplateCanvas(
+      ctx as unknown as CanvasRenderingContext2D,
+      'dotted',
+      'cream',
+      612,
+      792,
+      1,
+      { fillBackground: false }
+    );
+    const geom = getPaperTemplateGeometry('dotted', 612, 792);
+    if (geom.kind !== 'dotted') throw new Error('expected dotted geometry');
+    const { radiusPt: r } = geom;
+    const expected = geom.ysPt.flatMap((y) =>
+      geom.xsPt.flatMap((x) => [
+        { op: 'moveTo', args: [x + r, y].map(Math.fround) },
+        { op: 'arc', args: [x, y, r, 0, Math.PI * 2].map(Math.fround) },
+      ])
+    );
+    expect(ctx.ops.map(({ op, args }) => ({ op, args }))).toEqual([
+      ...expected,
+      { op: 'fill', args: [] },
+    ]);
+  });
 });

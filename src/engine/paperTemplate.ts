@@ -327,14 +327,16 @@ export function drawPaperTemplateCanvas(
     }
     ctx.stroke();
   } else if (geom.kind === 'dotted') {
+    // Dots never overlap, so one path fills the same pixels as ~800 separate fills per page
     ctx.fillStyle = palette.ruleCss;
+    ctx.beginPath();
     for (const y of geom.ysPt) {
       for (const x of geom.xsPt) {
-        ctx.beginPath();
+        ctx.moveTo(x + geom.radiusPt, y);
         ctx.arc(x, y, geom.radiusPt, 0, Math.PI * 2);
-        ctx.fill();
       }
     }
+    ctx.fill();
   }
 
   ctx.restore();
