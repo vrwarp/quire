@@ -285,6 +285,20 @@ async function drawKnockoutHighlighterGroup(
   });
 }
 
+/**
+ * PDFium (the viewer) opens damaged and owner-password PDFs that pdf-lib cannot. pdf-lib never
+ * decrypts, so pages copied from an encrypted file would carry unreadable streams.
+ */
+async function loadSourcePdf(bytes: Uint8Array | undefined): Promise<PDFDocument | null> {
+  if (!bytes) return null;
+  try {
+    const doc = await PDFDocument.load(bytes, { ignoreEncryption: true });
+    return doc.isEncrypted ? null : doc;
+  } catch {
+    return null;
+  }
+}
+
 export async function buildVectorPdfBytes(input: VectorPdfBuildInput): Promise<Uint8Array> {
   const { note, blobs, includeBackground, pageIndices, unicodeFontBytes, onProgress } = input;
   const outPdf = await PDFDocument.create();
@@ -306,7 +320,8 @@ export async function buildVectorPdfBytes(input: VectorPdfBuildInput): Promise<U
   const times = await outPdf.embedFont(StandardFonts.TimesRoman);
   const courier = await outPdf.embedFont(StandardFonts.Courier);
 
-  const loadedSourcePdfs = new Map<string, PDFDocument>();
+  // `null` marks a source PDF that is missing or that pdf-lib cannot read (corrupt / encrypted).
+  const loadedSourcePdfs = new Map<string, PDFDocument | null>();
   const indices =
     pageIndices && pageIndices.length > 0
       ? pageIndices.filter((i) => i >= 0 && i < note.pages.length)
@@ -323,22 +338,35 @@ export async function buildVectorPdfBytes(input: VectorPdfBuildInput): Promise<U
     let pdfPage: PDFPage;
 
     if (desc.source.kind === 'pdf') {
-      let srcDoc = loadedSourcePdfs.get(desc.source.blobKey);
-      if (!srcDoc) {
-        const bytes = blobs[desc.source.blobKey];
-        if (bytes) {
-          srcDoc = await PDFDocument.load(bytes, { ignoreEncryption: true });
-          loadedSourcePdfs.set(desc.source.blobKey, srcDoc);
+      const { blobKey, pdfPageNumber, rotation } = desc.source;
+      let srcDoc = loadedSourcePdfs.get(blobKey);
+      if (srcDoc === undefined) {
+        srcDoc = await loadSourcePdf(blobs[blobKey]);
+        loadedSourcePdfs.set(blobKey, srcDoc);
+      }
+      let copied: PDFPage | null = null;
+      if (srcDoc) {
+        try {
+          [copied] = await outPdf.copyPages(srcDoc, [pdfPageNumber - 1]);
+          if (rotation) {
+            copied.setRotation(degrees(rotation));
+          }
+        } catch {
+          copied = null;
         }
       }
-      if (srcDoc && desc.source.pdfPageNumber <= srcDoc.getPageCount()) {
-        const [copied] = await outPdf.copyPages(srcDoc, [desc.source.pdfPageNumber - 1]);
-        if (desc.source.rotation) {
-          copied.setRotation(degrees(desc.source.rotation));
-        }
+      if (copied) {
         pdfPage = outPdf.addPage(copied);
       } else {
+        // Keep the user's annotations exportable, and say on the page itself what is missing.
         pdfPage = outPdf.addPage([desc.widthPt, desc.heightPt]);
+        pdfPage.drawText(`Original PDF page ${pdfPageNumber} could not be included in this export.`, {
+          x: 24,
+          y: Math.max(12, desc.heightPt - 24),
+          size: 9,
+          font: helvetica,
+          color: rgb(0.6, 0.1, 0.1),
+        });
       }
     } else {
       pdfPage = outPdf.addPage([desc.widthPt, desc.heightPt]);
