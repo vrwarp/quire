@@ -2415,11 +2415,14 @@ export function NoteEditor({
       crop: { x: 0, y: 0, w: 1, h: 1 },
     };
     const prev = noteRef.current.imagesByPage[page.pageId] ?? [];
-    onUpdateNote({
-      ...noteRef.current,
-      updatedAt: Date.now(),
-      imagesByPage: { ...noteRef.current.imagesByPage, [page.pageId]: [...prev, newImg] },
-    });
+    onUpdateNote(
+      {
+        ...noteRef.current,
+        updatedAt: Date.now(),
+        imagesByPage: { ...noteRef.current.imagesByPage, [page.pageId]: [...prev, newImg] },
+      },
+      [page.pageId]
+    );
     setSelectedImageId(newImg.id);
     onToast('Inserted image onto page');
   };
@@ -2811,49 +2814,61 @@ export function NoteEditor({
                   onSelectTextBox={setSelectedTextBoxId}
                   onUpdateTextBox={(pid, box) => {
                     const prev = noteRef.current.textBoxesByPage[pid] ?? [];
-                    onUpdateNote({
-                      ...noteRef.current,
-                      updatedAt: Date.now(),
-                      textBoxesByPage: {
-                        ...noteRef.current.textBoxesByPage,
-                        [pid]: prev.map((b) => (b.id === box.id ? box : b)),
+                    onUpdateNote(
+                      {
+                        ...noteRef.current,
+                        updatedAt: Date.now(),
+                        textBoxesByPage: {
+                          ...noteRef.current.textBoxesByPage,
+                          [pid]: prev.map((b) => (b.id === box.id ? box : b)),
+                        },
                       },
-                    });
+                      [pid]
+                    );
                   }}
                   onDeleteTextBox={(pid, id) => {
                     const prev = noteRef.current.textBoxesByPage[pid] ?? [];
-                    onUpdateNote({
-                      ...noteRef.current,
-                      updatedAt: Date.now(),
-                      textBoxesByPage: {
-                        ...noteRef.current.textBoxesByPage,
-                        [pid]: prev.filter((b) => b.id !== id),
+                    onUpdateNote(
+                      {
+                        ...noteRef.current,
+                        updatedAt: Date.now(),
+                        textBoxesByPage: {
+                          ...noteRef.current.textBoxesByPage,
+                          [pid]: prev.filter((b) => b.id !== id),
+                        },
                       },
-                    });
+                      [pid]
+                    );
                     setSelectedTextBoxId(null);
                   }}
                   onSelectImage={setSelectedImageId}
                   onUpdateImage={(pid, img) => {
                     const prev = noteRef.current.imagesByPage[pid] ?? [];
-                    onUpdateNote({
-                      ...noteRef.current,
-                      updatedAt: Date.now(),
-                      imagesByPage: {
-                        ...noteRef.current.imagesByPage,
-                        [pid]: prev.map((i) => (i.id === img.id ? img : i)),
+                    onUpdateNote(
+                      {
+                        ...noteRef.current,
+                        updatedAt: Date.now(),
+                        imagesByPage: {
+                          ...noteRef.current.imagesByPage,
+                          [pid]: prev.map((i) => (i.id === img.id ? img : i)),
+                        },
                       },
-                    });
+                      [pid]
+                    );
                   }}
                   onDeleteImage={(pid, id) => {
                     const prev = noteRef.current.imagesByPage[pid] ?? [];
-                    onUpdateNote({
-                      ...noteRef.current,
-                      updatedAt: Date.now(),
-                      imagesByPage: {
-                        ...noteRef.current.imagesByPage,
-                        [pid]: prev.filter((i) => i.id !== id),
+                    onUpdateNote(
+                      {
+                        ...noteRef.current,
+                        updatedAt: Date.now(),
+                        imagesByPage: {
+                          ...noteRef.current.imagesByPage,
+                          [pid]: prev.filter((i) => i.id !== id),
+                        },
                       },
-                    });
+                      [pid]
+                    );
                     setSelectedImageId(null);
                   }}
                   onJumpToPdfPage={(pdfPageNum) => {
