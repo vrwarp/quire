@@ -55,6 +55,16 @@ function cacheTier2(href: string): Promise<void> {
   return download;
 }
 
+// Hashed Tier-2 files of earlier releases (up to 7 MB each time) are never requested again. A pending
+// update shares this cache, so leave it alone until that update has taken over.
+async function pruneTier2(wanted: Set<string>): Promise<void> {
+  if (self.registration.installing || self.registration.waiting) return;
+  const cache = await caches.open(TIER2_CACHE);
+  for (const req of await cache.keys()) {
+    if (!wanted.has(req.url)) await cache.delete(req);
+  }
+}
+
 // An update may be applied right before going offline, so it only installs once its export chunks
 // are cached too (content-hashed: unchanged chunks are not downloaded again).
 self.addEventListener('install', (event) => {
@@ -131,13 +141,17 @@ self.addEventListener('message', (event) => {
   if (data.type === 'WARM_TIER2' && Array.isArray(data.urls)) {
     event.waitUntil(
       (async () => {
-        for (const u of [...exportChunkUrls, ...data.urls!]) {
+        let complete = true;
+        const wanted = new Set([...exportChunkUrls, ...data.urls!]);
+        for (const u of wanted) {
           try {
             await cacheTier2(u);
           } catch {
+            complete = false;
             // Retry next online session
           }
         }
+        if (complete) await pruneTier2(wanted);
       })()
     );
   }

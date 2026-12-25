@@ -69,7 +69,7 @@ describe('Service worker caching tiers', () => {
     `${origin}/quire/assets/export.worker-BoadN95z.js`,
   ];
 
-  async function loadServiceWorker(active: object | null) {
+  async function loadServiceWorker(active: object | null, waiting: object | null = null) {
     vi.resetModules();
     const precached: Array<{ url: string }> = [];
     const listeners = new Map<string, SwListener[]>();
@@ -103,12 +103,14 @@ describe('Service worker caching tiers', () => {
       open: async () => ({
         match: async (u: string) => store.get(u),
         put: async (u: string, r: Response) => void store.set(u, r),
+        keys: async () => [...store.keys()].map((url) => ({ url })),
+        delete: async (r: { url: string }) => store.delete(r.url),
       }),
     });
     vi.stubGlobal('self', {
       __WB_MANIFEST: manifest,
       location: new URL(`${origin}/quire/sw.js`),
-      registration: { active, scope: `${origin}/quire/` },
+      registration: { active, waiting, scope: `${origin}/quire/` },
       addEventListener: (type: string, cb: SwListener) =>
         listeners.set(type, [...(listeners.get(type) ?? []), cb]),
     });
@@ -167,5 +169,21 @@ describe('Service worker caching tiers', () => {
     await vi.waitFor(() => expect(sw.fetchMock).toHaveBeenCalled());
     await Promise.all([warm, sw.request(pdfium), sw.request(pdfium)]);
     expect(sw.fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('drops Tier-2 files of earlier releases, but not while an update is pending', async () => {
+    const pdfium = `${origin}/quire/assets/pdfium-2.wasm`;
+    const old = `${origin}/quire/assets/pdfium-1.wasm`;
+    const warm = { data: { type: 'WARM_TIER2', urls: [pdfium] } };
+
+    const pending = await loadServiceWorker({}, {});
+    pending.store.set(old, new Response('old'));
+    await pending.emit('message', warm);
+    expect(pending.store.has(old)).toBe(true);
+
+    const current = await loadServiceWorker({});
+    current.store.set(old, new Response('old'));
+    await current.emit('message', warm);
+    expect([...current.store.keys()].sort()).toEqual([...exportUrls, pdfium].sort());
   });
 });
