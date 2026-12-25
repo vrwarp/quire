@@ -327,6 +327,20 @@ class QuireStorage {
     });
   }
 
+  /** Read-modify-write in one transaction, so a save landing in between is never reverted. */
+  private updateLegacyNote(
+    noteId: string,
+    update: (existing: NoteDocument) => NoteDocument
+  ): Promise<void> {
+    return this.writeLegacy(STORE_NOTES, (tx) => {
+      const store = tx.objectStore(STORE_NOTES);
+      const req = store.get(noteId);
+      req.onsuccess = () => {
+        if (req.result) store.put(update(req.result as NoteDocument));
+      };
+    });
+  }
+
   private readLegacy<T>(
     storeName: string,
     request: (store: IDBObjectStore) => IDBRequest
@@ -750,10 +764,7 @@ class QuireStorage {
       await this.callWorker('saveNoteMetadata', { summary });
       return;
     }
-    const existing = await this.loadNote(summary.id);
-    if (existing) {
-      await this.saveNote({ ...existing, ...summary });
-    }
+    await this.updateLegacyNote(summary.id, (existing) => ({ ...existing, ...summary }));
   }
 
   async savePage(noteId: string, payload: PagePayload, compact = false): Promise<void> {
@@ -762,15 +773,12 @@ class QuireStorage {
       await this.callWorker('savePage', { noteId, payload, compact });
       return;
     }
-    const existing = await this.loadNote(noteId);
-    if (existing) {
-      await this.saveNote({
-        ...existing,
-        strokesByPage: { ...existing.strokesByPage, [payload.pageId]: payload.strokes },
-        textBoxesByPage: { ...existing.textBoxesByPage, [payload.pageId]: payload.textBoxes },
-        imagesByPage: { ...existing.imagesByPage, [payload.pageId]: payload.images },
-      });
-    }
+    await this.updateLegacyNote(noteId, (existing) => ({
+      ...existing,
+      strokesByPage: { ...existing.strokesByPage, [payload.pageId]: payload.strokes },
+      textBoxesByPage: { ...existing.textBoxesByPage, [payload.pageId]: payload.textBoxes },
+      imagesByPage: { ...existing.imagesByPage, [payload.pageId]: payload.images },
+    }));
   }
 
   async updateAudioSessionCheckpoint(
@@ -790,16 +798,13 @@ class QuireStorage {
       });
       return;
     }
-    const existing = await this.loadNote(noteId);
-    if (existing) {
-      await this.saveNote({
-        ...existing,
-        updatedAt: Date.now(),
-        audioSessions: existing.audioSessions.map((s) =>
-          s.id === sessionId ? { ...s, durationMs, segments } : s
-        ),
-      });
-    }
+    await this.updateLegacyNote(noteId, (existing) => ({
+      ...existing,
+      updatedAt: Date.now(),
+      audioSessions: existing.audioSessions.map((s) =>
+        s.id === sessionId ? { ...s, durationMs, segments } : s
+      ),
+    }));
   }
 
   async loadNoteSummaries(): Promise<NoteSummary[]> {

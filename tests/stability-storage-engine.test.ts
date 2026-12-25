@@ -215,7 +215,13 @@ class FakeIdb {
     return req;
   }
 
+  private tail: Promise<void> = Promise.resolve();
+
+  /** Transactions run strictly one after another, like overlapping readwrite ones do. */
   private begin(mode: string) {
+    let done = () => {};
+    const prev = this.tail;
+    this.tail = new Promise<void>((resolve) => (done = resolve));
     const ops: Array<() => void> = [];
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
     const tx: any = { error: null };
@@ -251,12 +257,14 @@ class FakeIdb {
         this.abortNextWrite = false;
         tx.error = new DOMException('quota', 'QuotaExceededError');
         tx.onabort?.();
+        done();
         return;
       }
       writes.forEach((w) => w());
+      done();
       tx.oncomplete?.();
     };
-    setTimeout(step, 0);
+    void prev.then(() => setTimeout(step, 0));
     return tx;
   }
 }
@@ -290,5 +298,18 @@ describe('IndexedDB fallback', () => {
     idb.connections[1].onclose?.();
     expect(await quireStorage.loadNote('n2')).not.toBeNull();
     expect(idb.opens).toBe(4);
+  }, 1500);
+
+  it('does not revert a save that lands during an audio checkpoint', async () => {
+    const idb = useFallback();
+    const { quireStorage } = await freshStorage();
+    await quireStorage.saveNote(makeNote('n1', 'old'));
+    await Promise.all([
+      quireStorage.updateAudioSessionCheckpoint('n1', 'aud', 1000, []),
+      new Promise((res) => setTimeout(res, 1)).then(() =>
+        quireStorage.saveNote(makeNote('n1', 'new'))
+      ),
+    ]);
+    expect((idb.stores.notes.get('n1') as NoteDocument).title).toBe('new');
   }, 1500);
 });
