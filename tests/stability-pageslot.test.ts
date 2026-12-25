@@ -166,6 +166,21 @@ describe('PageSlot PDF tile lifetime', () => {
   });
 });
 
+describe('PageSlot PDF tile failure', () => {
+  it('keeps highlights visible and retries when the tile cannot be rendered', async () => {
+    pdfEngine.renderPageTile.mockResolvedValueOnce(null);
+    await show({ strokes: [stroke('h1')] });
+    const hl = host.querySelector<HTMLCanvasElement>('.highlighter-layer')!;
+    expect(hl.style.display).toBe('');
+
+    await act(async () => void (await new Promise((r) => setTimeout(r, 1100))));
+    expect(pdfEngine.renderPageTile).toHaveBeenCalledTimes(2);
+    expect(draws.at(-1)).toMatchObject({ canvas: pdfCanvas(), op: 'multiply' });
+    await act(async () => {});
+    expect(hl.style.display).toBe('none');
+  });
+});
+
 describe('PageSlot huge PDF pages', () => {
   it('caps the tile of a 200-inch sheet instead of rasterizing it at 1x', async () => {
     await show({ page: { ...pdfPage, widthPt: 14400, heightPt: 14400 }, zoom: 0.5 });

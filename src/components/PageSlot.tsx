@@ -133,6 +133,10 @@ export function PageSlot({
   // Bumped to redraw layers whose pixels, tile or 2D context were lost
   const [redrawEpoch, setRedrawEpoch] = useState(0);
 
+  // No PDF tile to composite highlighters into: show their own layer instead
+  const [pdfTileMissing, setPdfTileMissing] = useState(false);
+  const pdfTileFailuresRef = useRef(0);
+
   const redrawTimerRef = useRef(0);
   const scheduleRedraw = useCallback(() => {
     window.clearTimeout(redrawTimerRef.current);
@@ -249,6 +253,7 @@ export function PageSlot({
   useEffect(() => {
     if (!isVisible || page.source.kind !== 'pdf') {
       pdfBitmapRef.current = null;
+      pdfTileFailuresRef.current = 0;
       return;
     }
     let cancelled = false;
@@ -263,7 +268,20 @@ export function PageSlot({
     const { blobKey, pdfPageNumber, rotation } = page.source;
 
     void pdfEngine.renderPageTile(blobKey, pdfPageNumber, renderScale, rotation).then((bitmap) => {
-      if (cancelled || !bitmap || !pdfCanvasRef.current) return;
+      if (cancelled || !pdfCanvasRef.current) return;
+      if (!bitmap) {
+        // Usually transient (PDFium out of memory, storage busy): retry with backoff, then give up
+        setPdfTileMissing(pdfBitmapRef.current === null);
+        if (pdfTileFailuresRef.current < 4) {
+          const delayMs = 1000 * 2 ** pdfTileFailuresRef.current++;
+          window.setTimeout(() => {
+            if (!cancelled) setRedrawEpoch((n) => n + 1);
+          }, delayMs);
+        }
+        return;
+      }
+      pdfTileFailuresRef.current = 0;
+      setPdfTileMissing(false);
       pdfBitmapRef.current = bitmap;
       compositePdfWithHighlighters((prevHlStateRef.current?.strokes.length ?? 0) > 0, invertPdf);
     });
@@ -722,7 +740,11 @@ export function PageSlot({
           <canvas
             ref={hlCanvasRef}
             class="page-layer highlighter-layer"
-            style={page.source.kind === 'pdf' && !invertPdf ? { display: 'none' } : undefined}
+            style={
+              page.source.kind === 'pdf' && !invertPdf && !pdfTileMissing
+                ? { display: 'none' }
+                : undefined
+            }
           />
 
           {/* Area-Antialiased Canonical Vector Paper Template (Zero Tile-Wrap Seam & Zero Beat Aliasing) */}
