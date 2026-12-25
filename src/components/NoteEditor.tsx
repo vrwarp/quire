@@ -260,6 +260,11 @@ export function NoteEditor({
   const lassoPointerIdRef = useRef<number | null>(null);
   const lassoWindowCleanupRef = useRef<(() => void) | null>(null);
   const lassoBBoxRef = useRef<BBox | null>(null);
+  const lassoPageIdRef = useRef(lassoPageId);
+  lassoPageIdRef.current = lassoPageId;
+  // Last overlay posted for a live selection: the lifted strokes are hidden on the page and exist
+  // on screen only there, so it is redrawn whenever the wet surface is cleared, resized or moved.
+  const lassoOverlayRef = useRef<Extract<InkWorkerMessage, { type: 'lasso-overlay' }> | null>(null);
   const lassoDragRef = useRef<{
     active: boolean;
     pointerId: number | null;
@@ -368,7 +373,7 @@ export function NoteEditor({
     [resolvedTheme, settings.nightCanvasMode]
   );
 
-  const sendToWetWorker = useCallback((msg: InkWorkerMessage) => {
+  const postToWetSurface = useCallback((msg: InkWorkerMessage) => {
     if (workerRef.current) {
       workerRef.current.postMessage(msg);
       return;
@@ -419,8 +424,97 @@ export function NoteEditor({
         cur.paperTheme
       );
       ctx.restore();
+    } else if (msg.type === 'lasso-overlay') {
+      // Selected strokes are hidden on the page, so they must be drawn here to stay visible.
+      const { bbox, anchorX, anchorY, dx, dy, scale } = msg;
+      const px = 1 / Math.max(0.5, msg.zoom);
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      ctx.save();
+      ctx.scale(dpr, dpr);
+      ctx.translate(msg.offsetX, msg.offsetY);
+      ctx.scale(msg.zoom, msg.zoom);
+      ctx.save();
+      ctx.translate(anchorX + dx, anchorY + dy);
+      ctx.scale(scale, scale);
+      ctx.translate(-anchorX, -anchorY);
+      for (const stroke of msg.liftedStrokes) drawVectorStroke(ctx, stroke, msg.paperTheme);
+      ctx.restore();
+      ctx.strokeStyle = '#c85a32';
+      ctx.lineWidth = 1.5 * px;
+      ctx.setLineDash([5 * px, 4 * px]);
+      ctx.beginPath();
+      if (msg.liftedStrokes.length > 0 && bbox) {
+        const pad = 6 * px;
+        ctx.rect(
+          anchorX + (bbox.minX - anchorX) * scale + dx - pad,
+          anchorY + (bbox.minY - anchorY) * scale + dy - pad,
+          (bbox.maxX - bbox.minX) * scale + pad * 2,
+          (bbox.maxY - bbox.minY) * scale + pad * 2
+        );
+      } else {
+        for (const p of msg.polygon) ctx.lineTo(p.x + dx, p.y + dy);
+      }
+      ctx.stroke();
+      ctx.restore();
     }
   }, []);
+
+  /** Redraws a live lasso selection where its page is now. */
+  const refreshLassoOverlay = useCallback(() => {
+    const overlay = lassoOverlayRef.current;
+    const wrapper = stageWrapperRef.current;
+    if (!overlay || !wrapper) return;
+    const pageEl = scrollerRef.current?.querySelector(
+      `[data-page-id="${lassoPageIdRef.current}"]`
+    );
+    if (!pageEl) return;
+    const wrapRect = wrapper.getBoundingClientRect();
+    const pRect = pageEl.getBoundingClientRect();
+    postToWetSurface({
+      ...overlay,
+      offsetX: pRect.left - wrapRect.left,
+      offsetY: pRect.top - wrapRect.top,
+      zoom: zoomRef.current,
+    });
+  }, [postToWetSurface]);
+
+  const sendToWetWorker = useCallback(
+    (msg: InkWorkerMessage) => {
+      postToWetSurface(msg);
+      if (msg.type === 'lasso-overlay') {
+        lassoOverlayRef.current = msg.liftedStrokes.length > 0 ? msg : null;
+      } else if (msg.type === 'clear') {
+        // Dismissing the selection drops its bounding box first; any other clear (zoom, page
+        // change, end of audio replay) must not take the selected strokes off the screen.
+        if (lassoBBoxRef.current === null) lassoOverlayRef.current = null;
+        else refreshLassoOverlay();
+      }
+    },
+    [postToWetSurface, refreshLassoOverlay]
+  );
+
+  /**
+   * Re-measures the page under a stroke in progress. handlePointerMove maps points with this cached
+   * geometry, so any scroll, resize or zoom mid-stroke must refresh it or the rest of the stroke
+   * is stored in the wrong place. Returns false when nothing is being drawn.
+   */
+  const syncActiveStrokeGeometry = useCallback(() => {
+    const active = activeStrokeRef.current;
+    const wrapper = stageWrapperRef.current;
+    if (!active || !wrapper) return false;
+    const wrapRect = wrapper.getBoundingClientRect();
+    const pRect = active.pageEl.getBoundingClientRect();
+    active.pageLeft = pRect.left;
+    active.pageTop = pRect.top;
+    active.offsetX = pRect.left - wrapRect.left;
+    active.offsetY = pRect.top - wrapRect.top;
+    return true;
+  }, []);
+
+  useLayoutEffect(() => {
+    syncActiveStrokeGeometry();
+    refreshLassoOverlay();
+  }, [zoom, syncActiveStrokeGeometry, refreshLassoOverlay]);
 
   // 1. Mount ProMotion 120 Hz Governor + O(1) Dirty-Rect 2D OffscreenCanvas Worker + 120 Hz Scroll Bus
   useEffect(() => {
@@ -448,14 +542,33 @@ export function NoteEditor({
     const dpr = computeWetDpr(rect.width, rect.height);
     wetDprRef.current = dpr;
 
+    // Main-thread 2D ink. A transferred canvas can never be sized or drawn from this thread again
+    // (both throw), so losing the worker after the transfer needs a fresh canvas in its place.
+    let fallbackCanvas = wetCanvas;
+    let canvasTransferred = false;
+    const startMainThreadInk = (width: number, height: number, inkDpr: number) => {
+      workerRef.current?.terminate();
+      workerRef.current = null;
+      if (canvasTransferred) {
+        fallbackCanvas = document.createElement('canvas');
+        fallbackCanvas.className = wetCanvas.className;
+        wetCanvas.style.display = 'none';
+        wetCanvas.after(fallbackCanvas);
+        wetCanvasRef.current = fallbackCanvas;
+      }
+      fallbackCanvas.width = Math.max(1, Math.round(width * inkDpr));
+      fallbackCanvas.height = Math.max(1, Math.round(height * inkDpr));
+      fallbackWetCtxRef.current = fallbackCanvas.getContext('2d');
+    };
+
     // Transfer wet canvas to Dedicated OffscreenCanvas Worker (120 Hz AsyncSetLayerContents path)
     if (
       typeof OffscreenCanvas !== 'undefined' &&
       typeof wetCanvas.transferControlToOffscreen === 'function'
     ) {
+      let worker: Worker | null = null;
       try {
-        const offscreen = wetCanvas.transferControlToOffscreen();
-        const worker = new Worker(new URL('../workers/ink.worker.ts', import.meta.url), {
+        worker = new Worker(new URL('../workers/ink.worker.ts', import.meta.url), {
           type: 'module',
           name: 'quire-ink-worker',
         });
@@ -477,20 +590,33 @@ export function NoteEditor({
             }
           }
         };
+        // Script failed to load (stale deploy, offline cache miss) or a draw threw and left the
+        // worker's canvas state unbalanced: live ink would stay invisible or misplaced.
+        worker.onerror = (ev) => {
+          console.warn('Ink worker failed; drawing live ink on the main thread:', ev.message);
+          if (worker !== workerRef.current) return;
+          const r = wrapper.getBoundingClientRect();
+          startMainThreadInk(r.width, r.height, wetDprRef.current);
+          refreshLassoOverlay();
+          setTelemetry((prev) => ({
+            ...prev,
+            offscreenCanvasActive: false,
+            rendererBackend: '2d-main',
+          }));
+        };
+        const offscreen = wetCanvas.transferControlToOffscreen();
+        canvasTransferred = true;
         worker.postMessage(
           { type: 'init', canvas: offscreen, width: rect.width, height: rect.height, dpr },
           [offscreen]
         );
         workerRef.current = worker;
       } catch {
-        wetCanvas.width = Math.max(1, Math.round(rect.width * dpr));
-        wetCanvas.height = Math.max(1, Math.round(rect.height * dpr));
-        fallbackWetCtxRef.current = wetCanvas.getContext('2d');
+        worker?.terminate();
+        startMainThreadInk(rect.width, rect.height, dpr);
       }
     } else {
-      wetCanvas.width = Math.max(1, Math.round(rect.width * dpr));
-      wetCanvas.height = Math.max(1, Math.round(rect.height * dpr));
-      fallbackWetCtxRef.current = wetCanvas.getContext('2d');
+      startMainThreadInk(rect.width, rect.height, dpr);
     }
 
     const resizeObs = new ResizeObserver(() => {
@@ -500,9 +626,11 @@ export function NoteEditor({
       if (workerRef.current) {
         workerRef.current.postMessage({ type: 'resize', width: r.width, height: r.height, dpr: curDpr });
       } else {
-        wetCanvas.width = Math.max(1, Math.round(r.width * curDpr));
-        wetCanvas.height = Math.max(1, Math.round(r.height * curDpr));
+        fallbackCanvas.width = Math.max(1, Math.round(r.width * curDpr));
+        fallbackCanvas.height = Math.max(1, Math.round(r.height * curDpr));
       }
+      syncActiveStrokeGeometry();
+      refreshLassoOverlay();
       if (fitWidthModeRef.current) {
         const page = noteRef.current.pages[activePageIndexRef.current] ?? noteRef.current.pages[0];
         const pageW = page?.widthPt ?? 612;
@@ -518,16 +646,8 @@ export function NoteEditor({
       read: () => ({ left: scroller.scrollLeft, top: scroller.scrollTop }),
       onReading: () => {
         governor.wake();
-        const active = activeStrokeRef.current;
-        if (active) {
-          const wrapRect = wrapper.getBoundingClientRect();
-          const pRect = active.pageEl.getBoundingClientRect();
-          active.pageLeft = pRect.left;
-          active.pageTop = pRect.top;
-          active.offsetX = pRect.left - wrapRect.left;
-          active.offsetY = pRect.top - wrapRect.top;
-          return;
-        }
+        if (syncActiveStrokeGeometry()) return;
+        refreshLassoOverlay();
         const dir = noteRef.current.scrollDirection;
         const viewportMidPx =
           dir === 'vertical'
@@ -719,7 +839,10 @@ export function NoteEditor({
       const fitZoom = getFitWidthForScroller();
       const snappedToFit = Math.abs(pinch.targetZoom - fitZoom) / fitZoom <= 0.06;
       const nextZoom = snappedToFit ? fitZoom : pinch.targetZoom;
-      const changed = Math.abs(nextZoom - pinch.startZoom) > 0.004;
+      // Also compared with the zoom on screen: a resize can refit it mid-pinch, and an anchor left
+      // pending by a zoom that changes nothing would yank the view on some later, unrelated zoom.
+      const changed =
+        Math.abs(nextZoom - pinch.startZoom) > 0.004 && nextZoom !== zoomRef.current;
       // Taken while the preview transform is still applied: the spot shown under the fingers.
       // The preview scales the whole track, gaps and padding included, but the real layout
       // only scales the pages, so the view is re-anchored on that spot rather than on a scaled
@@ -869,6 +992,8 @@ export function NoteEditor({
         wetSeqRef.current += 1;
         sendToWetWorker({ type: 'clear' });
       }
+      // Same for a finger lasso: left live, it would go on dragging the selection with the pinch.
+      cancelLivePointer();
       const t0 = scoped[0];
       const t1 = scoped[1];
       pinch.touchId0 = t0.identifier;
@@ -881,6 +1006,15 @@ export function NoteEditor({
       window.addEventListener('touchmove', onPinchTouchMove, { passive: false });
       window.addEventListener('touchend', onPinchTouchEnd, { passive: true });
       window.addEventListener('touchcancel', onPinchTouchEnd, { passive: true });
+    };
+
+    // Two resting fingers or knuckles arm a pinch without moving. The pencil landing next to them
+    // must win: a pinch still active when handlePointerDown runs would reject the whole stroke.
+    const onPenDownCapture = (e: PointerEvent) => {
+      if (e.pointerType === 'pen' && pinch.active && !pinch.engaged) {
+        detachTempTouchPinch();
+        endPinchState();
+      }
     };
 
     // Passive Single-Finger Double-Tap Zoom (toggles Fit Width <-> ~2x anchored on tap point)
@@ -951,7 +1085,8 @@ export function NoteEditor({
         const nextZoom = isNearFit ? clampZoom(fitZoom * 2) : fitZoom;
         setFitWidthMode(!isNearFit);
         // Keep the tapped spot under the finger as far as the new layout allows
-        pendingScrollRestoreRef.current = { anchor, settle: false };
+        pendingScrollRestoreRef.current =
+          nextZoom === curZoom ? null : { anchor, settle: false };
         setZoom(nextZoom);
         inputTraceRecorder.recordDecision(
           ArbitrationDecision.DOUBLE_TAP_ZOOM,
@@ -1042,21 +1177,68 @@ export function NoteEditor({
     const onWindowBlurOrHidden = () => {
       palmGuardRef.current.reset();
       touchContactCount = 0;
-      if (pinch.active && pinch.source === 'touch') {
+      // Any source: a trackpad pinch interrupted by an app switch never gets its `gestureend`,
+      // and a pinch left active makes handlePointerDown reject every pointer, pen included.
+      if (pinch.active) {
         detachTempTouchPinch();
         commitPinch();
       }
     };
-    const onVisibilityChange = () => {
-      if (document.visibilityState === 'hidden') {
-        onWindowBlurOrHidden();
+    // Suspending the app mid-contact can swallow the pointerup/pointercancel, and the next
+    // pointerdown would then overwrite the unfinished stroke. Replay the page's own pointercancel
+    // path instead: it commits pen ink, drops touch dots and releases the eraser or lasso.
+    const cancelLivePointer = () => {
+      const active = activeStrokeRef.current;
+      const drag = lassoDragRef.current;
+      if (active) {
+        active.pageEl.dispatchEvent(
+          new PointerEvent('pointercancel', {
+            pointerId: active.pointerId,
+            pointerType: active.pointerType,
+          })
+        );
+      } else if (drag.active && drag.pageEl && drag.pointerId !== null) {
+        drag.pageEl.dispatchEvent(
+          new PointerEvent('pointercancel', { pointerId: drag.pointerId })
+        );
+      } else if (lassoDrawingRef.current && lassoPointerIdRef.current !== null) {
+        window.dispatchEvent(
+          new PointerEvent('pointercancel', { pointerId: lassoPointerIdRef.current })
+        );
       }
+    };
+    // Safety net for a pointer capture WebKit dropped or refused: a release outside the page never
+    // reaches the slot, leaving the stroke uncommitted and the palm guard latched on "pen down"
+    // (which blocks every touch gesture). The slot's handler runs first, so normally this is idle.
+    const onWindowPointerEnd = (e: PointerEvent) => {
+      const active = activeStrokeRef.current;
+      const drag = lassoDragRef.current;
+      const liveEl =
+        active?.pointerId === e.pointerId
+          ? active.pageEl
+          : drag.active && drag.pointerId === e.pointerId
+          ? drag.pageEl
+          : null;
+      liveEl?.dispatchEvent(
+        new PointerEvent(e.type, { pointerId: e.pointerId, pointerType: e.pointerType })
+      );
+      if (e.pointerType === 'pen' && palmGuardRef.current.isPenActive()) {
+        palmGuardRef.current.notePenUp();
+      }
+    };
+    const onPageHide = () => {
+      cancelLivePointer();
+      onWindowBlurOrHidden();
+    };
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'hidden') onPageHide();
     };
 
     const contactOpts: AddEventListenerOptions = { capture: true, passive: true };
     window.addEventListener('touchstart', onTouchContactChange, contactOpts);
     window.addEventListener('touchend', onTouchContactChange, contactOpts);
     window.addEventListener('touchcancel', onTouchContactChange, contactOpts);
+    scroller.addEventListener('pointerdown', onPenDownCapture, contactOpts);
     scroller.addEventListener('touchstart', onPinchTouchStart, { passive: true });
     scroller.addEventListener('touchstart', onDoubleTapTouchStart, { passive: true });
     scroller.addEventListener('touchend', onDoubleTapTouchEnd, { passive: true });
@@ -1065,8 +1247,13 @@ export function NoteEditor({
     scroller.addEventListener('gesturechange', onGestureChange, { passive: false });
     scroller.addEventListener('gestureend', onGestureEnd, { passive: false });
     scroller.addEventListener('wheel', onPinchWheel, { passive: false });
+    window.addEventListener('pointerup', onWindowPointerEnd);
+    window.addEventListener('pointercancel', onWindowPointerEnd);
     window.addEventListener('blur', onWindowBlurOrHidden);
-    document.addEventListener('visibilitychange', onVisibilityChange);
+    // Window capture: must run before App's own hidden/pagehide listeners flush pending saves,
+    // so the stroke committed here is part of that flush.
+    window.addEventListener('visibilitychange', onVisibilityChange, true);
+    window.addEventListener('pagehide', onPageHide, true);
 
     const detachMultiFinger = attachMultiFingerUndoRedo(scroller, {
       onUndo: () => {
@@ -1092,6 +1279,7 @@ export function NoteEditor({
       window.removeEventListener('touchstart', onTouchContactChange, true);
       window.removeEventListener('touchend', onTouchContactChange, true);
       window.removeEventListener('touchcancel', onTouchContactChange, true);
+      scroller.removeEventListener('pointerdown', onPenDownCapture, true);
       scroller.removeEventListener('touchstart', onPinchTouchStart);
       scroller.removeEventListener('touchstart', onDoubleTapTouchStart);
       scroller.removeEventListener('touchend', onDoubleTapTouchEnd);
@@ -1100,8 +1288,11 @@ export function NoteEditor({
       scroller.removeEventListener('gesturechange', onGestureChange);
       scroller.removeEventListener('gestureend', onGestureEnd);
       scroller.removeEventListener('wheel', onPinchWheel);
+      window.removeEventListener('pointerup', onWindowPointerEnd);
+      window.removeEventListener('pointercancel', onWindowPointerEnd);
       window.removeEventListener('blur', onWindowBlurOrHidden);
-      document.removeEventListener('visibilitychange', onVisibilityChange);
+      window.removeEventListener('visibilitychange', onVisibilityChange, true);
+      window.removeEventListener('pagehide', onPageHide, true);
       detachMultiFinger();
       scroller.removeEventListener('scroll', onScroll);
       scroller.removeEventListener('touchstart', onScroll);
@@ -1110,6 +1301,7 @@ export function NoteEditor({
       resizeObs.disconnect();
       workerRef.current?.terminate();
       workerRef.current = null;
+      if (fallbackCanvas !== wetCanvas) fallbackCanvas.remove();
       governor.dispose();
     };
   }, []);
