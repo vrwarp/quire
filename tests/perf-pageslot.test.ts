@@ -1,6 +1,6 @@
 import { h, render } from 'preact';
 import { act } from 'preact/test-utils';
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { ImageItem, PageDescriptor, VectorStroke } from '../src/types';
 
 const calls = vi.hoisted(() => ({
@@ -29,6 +29,7 @@ vi.mock('../src/engine/canvasRenderer', async (importActual) => {
 });
 
 const { PageSlot } = await import('../src/components/PageSlot');
+const { pdfEngine } = await import('../src/engine/pdfEngine');
 const { quireStorage } = await import('../src/engine/storage');
 
 const page: PageDescriptor = {
@@ -108,6 +109,9 @@ describe('PageSlot dry layer redraw bounds', () => {
     host.remove();
     vi.restoreAllMocks();
   });
+
+  // Let Preact's 100 ms after-paint fallback timer drain before jsdom is torn down
+  afterAll(() => new Promise<void>((r) => setTimeout(r, 200)));
 
   it('appends every stroke of a multi-stroke commit instead of redrawing the page', () => {
     const strokes = [stroke('a', 50, 50), stroke('b', 300, 300)];
@@ -214,5 +218,26 @@ describe('PageSlot dry layer redraw bounds', () => {
     // Without `far`, pink composites before yellow everywhere: needs the full redraw
     update({ strokes: [pink, yellow, added] });
     expect(calls.hl).toEqual([['pink', 'yellow', 'added']]);
+  });
+
+  it('requests a PDF tile per quantized scale and links once, whatever the zoom step or theme', async () => {
+    const bitmap = { width: 1200, height: 1600, close: noop } as ImageBitmap;
+    const tile = vi.spyOn(pdfEngine, 'renderPageTile').mockResolvedValue(bitmap);
+    const links = vi.spyOn(pdfEngine, 'getPageLinks').mockResolvedValue([]);
+    const settle = () => act(async () => void (await new Promise((r) => setTimeout(r, 0))));
+    const pdfPage = {
+      ...page,
+      source: { kind: 'pdf', blobKey: 'k', pdfPageNumber: 1, rotation: 0, fileName: 'f' },
+    } as PageDescriptor;
+    for (const p of [{ zoom: 2 }, { zoom: 2.01 }, { zoom: 2.02 }, { zoom: 2.02, invertPdf: true }]) {
+      update({ page: pdfPage, ...p });
+      await settle();
+    }
+    expect(tile).toHaveBeenCalledTimes(1);
+    expect(links).toHaveBeenCalledTimes(1);
+    update({ page: pdfPage, zoom: 1 });
+    await settle();
+    expect(tile).toHaveBeenCalledTimes(2);
+    expect(links).toHaveBeenCalledTimes(1);
   });
 });
