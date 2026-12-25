@@ -1539,7 +1539,14 @@ export function NoteEditor({
       return;
     }
 
-    setClosePopoverSignal((n) => n + 1);
+    // Bumping the signal re-renders the whole editor in the middle of a pen-down, so only do it
+    // when the toolbar actually has a popover or edit mode to dismiss.
+    if (
+      document.getElementsByClassName('toolbar-popover').length > 0 ||
+      document.getElementsByClassName('is-editing').length > 0
+    ) {
+      setClosePopoverSignal((n) => n + 1);
+    }
 
     const { offsetX, offsetY, pRect } = getPageOffsets(pageEl);
     const xPt = (e.clientX - pRect.left) / zoom;
