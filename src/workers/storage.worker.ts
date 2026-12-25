@@ -758,6 +758,7 @@ async function handleRpc(method: string, params: Record<string, unknown> = {}): 
     }
 
     case 'savePage': {
+      if (!db) throw new Error('Storage is paused: page not saved');
       const noteId = String(params.noteId);
       const payload = params.payload as PagePayload;
       const compact = Boolean(params.compact);
@@ -768,6 +769,8 @@ async function handleRpc(method: string, params: Record<string, unknown> = {}): 
     case 'saveNote': {
       const note = params.note as NoteDocument;
       assertStorableNote(note);
+      // While paused the other tab owns the page files: writing ours would overwrite its newer ink
+      if (!db) throw new Error('Storage is paused: note not saved');
       const dirtyPageIds = params.dirtyPageIds as string[] | undefined;
       // One failing step must not discard the ink of the remaining pages: callers do not resend it
       const failures: unknown[] = [];
@@ -823,7 +826,7 @@ async function handleRpc(method: string, params: Record<string, unknown> = {}): 
       const segments = params.segments as AudioSession['segments'];
       const row = db.selectObject('SELECT audio_sessions_json FROM notes WHERE id = ?', [noteId]);
       if (!row) return false;
-      const sessions = JSON.parse(String(row.audio_sessions_json || '[]')) as AudioSession[];
+      const sessions = parseList<AudioSession>(row.audio_sessions_json);
       const updated = sessions.map((s) =>
         s.id === sessionId ? { ...s, durationMs, segments } : s
       );
