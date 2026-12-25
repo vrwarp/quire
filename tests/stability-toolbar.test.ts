@@ -123,6 +123,18 @@ describe('FloatingToolbar gesture stability', () => {
     act(() => second.click());
     expect(selected).toEqual([order()[1]]);
   });
+
+  it('leaves edit mode when tapping an element that stops pointerdown propagation', () => {
+    longPressFirstSlot();
+    fire(slots()[0], 'pointerup', 20, 20);
+    expect(host.querySelector('#btn-toolbar-edit-done')).not.toBeNull();
+    const textBox = document.createElement('div');
+    textBox.addEventListener('pointerdown', (e) => e.stopPropagation());
+    document.body.appendChild(textBox);
+    fire(textBox, 'pointerdown', 200, 300);
+    textBox.remove();
+    expect(host.querySelector('#btn-toolbar-edit-done')).toBeNull();
+  });
 });
 
 describe('corrupted persisted presets', () => {

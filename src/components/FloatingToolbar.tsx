@@ -197,10 +197,11 @@ export function FloatingToolbar({
       }
     };
 
-    window.addEventListener('pointerdown', handlePointerDown);
+    // Capture phase: canvas text boxes stop pointerdown from bubbling to window.
+    window.addEventListener('pointerdown', handlePointerDown, true);
     window.addEventListener('keydown', handleKeyDown);
     return () => {
-      window.removeEventListener('pointerdown', handlePointerDown);
+      window.removeEventListener('pointerdown', handlePointerDown, true);
       window.removeEventListener('keydown', handleKeyDown);
     };
   }, [openPopover, editMode]);
