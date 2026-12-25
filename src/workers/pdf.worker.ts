@@ -247,6 +247,10 @@ async function handleRequest(
     const pagePtr = mod.FPDF_LoadPage(entry.docPtr, pageNumber - 1);
     if (!pagePtr) return { result: null, transfer: [] };
 
+    // Copy the pixels out and release every PDFium handle before awaiting createImageBitmap:
+    // another request (evictAll on background, or opening a third PDF) can run during that
+    // await and close this document, after which FPDF_ClosePage would be a use-after-free.
+    let imageData: ImageData;
     try {
       const pageW = mod.FPDF_GetPageWidthF(pagePtr) || 612;
       const pageH = mod.FPDF_GetPageHeightF(pagePtr) || 792;
@@ -286,12 +290,7 @@ async function handleRequest(
           );
           const rgbaCopy = new Uint8ClampedArray(bufSize);
           rgbaCopy.set(getHeapU8(mod).subarray(bufPtr, bufPtr + bufSize));
-          const imageData = new ImageData(rgbaCopy, outW, outH);
-          const bitmap = await createImageBitmap(imageData);
-          return {
-            result: { bitmap, width: outW, height: outH },
-            transfer: [bitmap],
-          };
+          imageData = new ImageData(rgbaCopy, outW, outH);
         } finally {
           mod.FPDFBitmap_Destroy(bitmapPtr);
         }
@@ -301,6 +300,11 @@ async function handleRequest(
     } finally {
       mod.FPDF_ClosePage(pagePtr);
     }
+    const bitmap = await createImageBitmap(imageData);
+    return {
+      result: { bitmap, width: imageData.width, height: imageData.height },
+      transfer: [bitmap],
+    };
   }
 
   if (method === 'getPageLinks') {
