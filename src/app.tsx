@@ -984,6 +984,11 @@ export function App() {
     return filter.kind === 'recents' ? sorted.slice(0, 12) : sorted;
   }, [libraryVisible, noteSummaries, activeNotes, folders, filter, searchQuery, ftsMatchedIds, sortKey]);
 
+  const sidebarNotesRef = useRef(noteSummaries);
+  if (!sameSidebarNotes(sidebarNotesRef.current, noteSummaries)) {
+    sidebarNotesRef.current = noteSummaries;
+  }
+
   const filterTitle = useMemo(() => {
     switch (filter.kind) {
       case 'all':
@@ -1064,6 +1069,11 @@ export function App() {
     setSettingsOpen(true);
   }, [refreshStorageHealth]);
 
+  // The editor only prints m:ss for its own recording; the raw 200 ms ticks would re-render it 5x a second.
+  const editorRecordingElapsedMs =
+    recordingNoteId && recordingNoteId === activeNote?.id
+      ? Math.floor(recordingElapsedMs / 1000) * 1000
+      : 0;
   const getRecorderElapsedMs = useCallback(() => audioRecorderRef.current?.getElapsedMs() ?? 0, []);
   const handleToggleSidebar = useCallback(() => setSidebarCollapsed((c) => !c), []);
   const handleBackToLibrary = useCallback(() => void openNoteById(null), [openNoteById]);
@@ -1100,7 +1110,7 @@ export function App() {
 
       <LibrarySidebar
         collapsed={sidebarCollapsed}
-        notes={noteSummaries}
+        notes={sidebarNotesRef.current}
         folders={folders}
         filter={filter}
         searchQuery={searchQuery}
@@ -1174,7 +1184,7 @@ export function App() {
             recordingState={recordingState}
             recordingNoteId={recordingNoteId}
             recordingSessionId={recordingSessionId}
-            recordingElapsedMs={recordingElapsedMs}
+            recordingElapsedMs={editorRecordingElapsedMs}
             getRecordingElapsedMs={getRecorderElapsedMs}
             onToggleRecording={handleToggleRecording}
             onStopRecording={handleStopRecording}
@@ -1596,3 +1606,24 @@ const NO_NOTES: NoteSummary[] = [];
 
 // App re-renders on every toast, recording tick and modal toggle; none of those concern the open editor.
 const MemoNoteEditor = memo(NoteEditor);
+
+/**
+ * True when both lists look the same to the sidebar, which only derives counts and tags. Lets a
+ * stroke commit (new updatedAt/hlc on one summary) keep the previous array, so its memo() holds.
+ */
+export function sameSidebarNotes(prev: NoteSummary[], next: NoteSummary[]): boolean {
+  if (prev === next) return true;
+  if (prev.length !== next.length) return false;
+  return next.every((n, i) => {
+    const p = prev[i];
+    return (
+      p === n ||
+      (p.id === n.id &&
+        !p.deletedAt === !n.deletedAt &&
+        p.isFavorite === n.isFavorite &&
+        p.folderId === n.folderId &&
+        (p.tags === n.tags ||
+          (p.tags.length === n.tags.length && p.tags.every((t, j) => t === n.tags[j]))))
+    );
+  });
+}
