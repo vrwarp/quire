@@ -312,11 +312,57 @@ export async function checkForPwaUpdate(): Promise<PwaUpdateCheckResult> {
   return 'up-to-date';
 }
 
+let sharedFilesChecked = false;
+
+/** Imports every file staged by the Service Worker's share target, including ones left by a launch
+ * that was closed before it could import them. Runs once per page load. */
+async function consumeSharedFiles(
+  onFileReceived: (file: File) => void,
+  onError?: (message: string) => void
+): Promise<void> {
+  if (sharedFilesChecked) return;
+  sharedFilesChecked = true;
+
+  const url = new URL(window.location.href);
+  const shared = url.searchParams.get('shared');
+  if (shared !== null) {
+    // Clean the `?shared=` query param without reloading
+    url.searchParams.delete('shared');
+    window.history.replaceState(null, '', url.pathname + url.search + url.hash);
+  }
+  if (shared === 'failed') {
+    logDiagnostic('error', 'pwa.shareTarget', 'Service worker could not store the shared file');
+    onError?.('Could not receive the shared file. Free up some storage and share it again.');
+  }
+  if (typeof caches === 'undefined') return;
+
+  try {
+    if (!(await caches.has(SHARE_STAGING_CACHE))) return;
+    const cache = await caches.open(SHARE_STAGING_CACHE);
+    for (const key of await cache.keys()) {
+      const resp = await cache.match(key);
+      if (!resp) continue;
+      const rawName = resp.headers.get('X-Quire-File-Name');
+      const fileName = rawName ? decodeURIComponent(rawName) : 'shared-file.pdf';
+      const mime = resp.headers.get('Content-Type') || 'application/octet-stream';
+      const file = new File([await resp.blob()], fileName, { type: mime });
+      // Only the window that removes the entry imports it
+      if (await cache.delete(key)) onFileReceived(file);
+    }
+  } catch (err) {
+    logDiagnostic('warn', 'pwa.shareTarget', 'Failed to consume shared file', err);
+    onError?.('Could not open the shared file. Please share it again.');
+  }
+}
+
 /**
  * Consumes OS `file_handlers` (`window.launchQueue`) and Service Worker `POST ?share-target=1`
  * staged files so opening/sharing PDFs or `.quire` archives imports them directly.
  */
-export function attachOsFileHandlers(onFileReceived: (file: File) => void): void {
+export function attachOsFileHandlers(
+  onFileReceived: (file: File) => void,
+  onError?: (message: string) => void
+): void {
   if (typeof window === 'undefined') return;
 
   // 1. Desktop / ChromeOS / Android PWA `launchQueue` (`file_handlers`)
@@ -332,36 +378,14 @@ export function attachOsFileHandlers(onFileReceived: (file: File) => void): void
         void handle
           .getFile()
           .then((file) => onFileReceived(file))
-          .catch((err) => logDiagnostic('warn', 'pwa.launchQueue', 'Failed to read launched file', err));
+          .catch((err) => {
+            logDiagnostic('warn', 'pwa.launchQueue', 'Failed to read launched file', err);
+            onError?.('Could not read the opened file.');
+          });
       }
     });
   }
 
-  // 2. Service Worker `POST ?share-target=1` staged file (`/?shared=1`)
-  const params = new URLSearchParams(window.location.search);
-  if (params.get('shared') === '1' && typeof caches !== 'undefined') {
-    void (async () => {
-      try {
-        const cache = await caches.open(SHARE_STAGING_CACHE);
-        const stagedUrl = new URL('./__shared_file__', window.location.href).href;
-        const resp = await cache.match(stagedUrl);
-        if (resp) {
-          const rawName = resp.headers.get('X-Quire-File-Name');
-          const fileName = rawName ? decodeURIComponent(rawName) : 'shared-file.pdf';
-          const mime = resp.headers.get('Content-Type') || 'application/octet-stream';
-          const blob = await resp.blob();
-          const file = new File([blob], fileName, { type: mime });
-          await cache.delete(stagedUrl);
-          onFileReceived(file);
-        }
-      } catch (err) {
-        logDiagnostic('warn', 'pwa.shareTarget', 'Failed to consume shared file', err);
-      } finally {
-        // Clean `?shared=1` query param without reloading
-        const cleanUrl = new URL(window.location.href);
-        cleanUrl.searchParams.delete('shared');
-        window.history.replaceState(null, '', cleanUrl.pathname + cleanUrl.search + cleanUrl.hash);
-      }
-    })();
-  }
+  // 2. Service Worker `POST ?share-target=1` staged files (`/?shared=1`)
+  void consumeSharedFiles(onFileReceived, onError);
 }

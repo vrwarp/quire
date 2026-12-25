@@ -129,3 +129,51 @@ describe('service worker updates', () => {
     vi.unstubAllGlobals();
   });
 });
+
+describe('share target hand-off', () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  const stubCaches = (files: Record<string, string>) => {
+    const store = new Map(Object.entries(files));
+    vi.stubGlobal('caches', {
+      has: async () => true,
+      open: async () => ({
+        keys: async () => [...store.keys()],
+        match: async (key: string) =>
+          store.has(key)
+            ? {
+                headers: new Headers({ 'X-Quire-File-Name': encodeURIComponent(store.get(key)!) }),
+                blob: async () => new Blob(['x']),
+              }
+            : undefined,
+        delete: async (key: string) => store.delete(key),
+      }),
+    });
+    return store;
+  };
+
+  it('imports every staged file once, including ones left by an earlier launch', async () => {
+    vi.resetModules();
+    const { attachOsFileHandlers } = await import('../src/engine/pwa');
+    const store = stubCaches({ '/__shared_file__-a': 'a.pdf', '/__shared_file__-b': 'b.pdf' });
+    window.history.replaceState(null, '', '/#/note/n1');
+    const names: string[] = [];
+    attachOsFileHandlers((f) => names.push(f.name));
+    attachOsFileHandlers((f) => names.push(f.name)); // re-attached by the app when its callback changes
+    await vi.waitFor(() => expect(store.size).toBe(0));
+    await new Promise((r) => setTimeout(r, 0));
+    expect(names).toEqual(['a.pdf', 'b.pdf']);
+    expect(window.location.hash).toBe('#/note/n1');
+  });
+
+  it('tells the user when the service worker could not store the shared file', async () => {
+    vi.resetModules();
+    const { attachOsFileHandlers } = await import('../src/engine/pwa');
+    stubCaches({});
+    window.history.replaceState(null, '', '/?shared=failed');
+    const onError = vi.fn();
+    attachOsFileHandlers(() => {}, onError);
+    expect(onError).toHaveBeenCalledTimes(1);
+    expect(window.location.search).toBe('');
+  });
+});

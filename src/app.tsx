@@ -691,7 +691,7 @@ export function App() {
     if (!hydrated) return;
     attachOsFileHandlers((file) => {
       void handleImportFile(file);
-    });
+    }, showToast);
   }, [hydrated, handleImportFile]);
 
   // Folder CRUD (FR-ORG-02) with recursive subfolder deletion

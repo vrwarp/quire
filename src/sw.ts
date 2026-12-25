@@ -45,12 +45,18 @@ self.addEventListener('fetch', (event) => {
   ) {
     event.respondWith(
       (async () => {
+        let outcome = '1';
         try {
           const formData = await request.formData();
-          const file = formData.get('file');
-          if (file instanceof File) {
-            const cache = await caches.open(SHARE_STAGING_CACHE);
-            const stagedUrl = new URL('./__shared_file__', self.registration.scope).href;
+          const files = formData.getAll('file').filter((f): f is File => f instanceof File);
+          const cache = await caches.open(SHARE_STAGING_CACHE);
+          for (const file of files) {
+            // Unique key per file: a multi-file share, or a second share made before the app
+            // imported the first, must not overwrite an earlier file.
+            const stagedUrl = new URL(
+              `./__shared_file__-${crypto.randomUUID()}`,
+              self.registration.scope
+            ).href;
             const headers = new Headers({
               'Content-Type': file.type || 'application/octet-stream',
               'X-Quire-File-Name': encodeURIComponent(file.name || 'shared-file'),
@@ -58,9 +64,10 @@ self.addEventListener('fetch', (event) => {
             await cache.put(stagedUrl, new Response(await file.arrayBuffer(), { headers }));
           }
         } catch {
-          // Non-fatal; redirect back to app
+          // Unreadable upload or storage quota: tell the app so it can tell the user
+          outcome = 'failed';
         }
-        return Response.redirect(new URL('./?shared=1', self.registration.scope).href, 303);
+        return Response.redirect(new URL(`./?shared=${outcome}`, self.registration.scope).href, 303);
       })()
     );
   }
