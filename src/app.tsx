@@ -813,6 +813,15 @@ export function App() {
     });
   };
 
+  // Page dialogs belong to the note they were opened on: swipe-back must not carry a page index
+  // (or a pending "Delete Page") over to the next note.
+  useLayoutEffect(() => {
+    setPageManagerPageIdx(null);
+    setExportPageIdx(null);
+    setJumpToPageRequest(null);
+    setConfirmDialog(null);
+  }, [activeNoteId]);
+
   // Page Manager actions (FR-PDF-04, FR-INK-07)
   const handleInsertPageAfter = (
     index: number,
@@ -897,16 +906,21 @@ export function App() {
 
   const handleDeletePage = (index: number) => {
     if (!activeNote || activeNote.pages.length <= 1) return;
+    const noteId = activeNote.id;
+    const pageId = activeNote.pages[index]?.pageId;
+    if (!pageId) return;
     setConfirmDialog({
       title: `Delete Page ${index + 1}?`,
       message: 'This removes the page and any ink or text boxes drawn on it.',
       confirmLabel: 'Delete Page',
       onConfirm: () => {
-        const cur = activeNoteRef.current;
-        if (!cur || cur.pages.length <= 1) return;
-        const nextPages = cur.pages.filter((_, i) => i !== index);
-        persistNote({ ...cur, updatedAt: Date.now(), pages: nextPages }, undefined, true);
         setConfirmDialog(null);
+        // The open note or its pages can change while the dialog is up (swipe-back, tab handoff)
+        const cur = activeNoteRef.current;
+        if (!cur || cur.id !== noteId || cur.pages.length <= 1) return;
+        const nextPages = cur.pages.filter((p) => p.pageId !== pageId);
+        if (nextPages.length === cur.pages.length) return;
+        persistNote({ ...cur, updatedAt: Date.now(), pages: nextPages }, undefined, true);
       },
     });
   };

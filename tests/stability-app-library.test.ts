@@ -202,4 +202,38 @@ describe('App library stability', () => {
     expect(db.get(note.id)!.deletedAt).toBeTruthy();
     expect(root.querySelector('#editor-stub')).toBeNull();
   });
+
+  it('never carries page dialogs or a pending page delete over to another note', async () => {
+    const a = makeNote('A', 3);
+    const b = makeNote('B', 3);
+    window.history.replaceState(null, '', `#/note/${a.id}`);
+    await mount();
+    editor.props!.onOpenPageManager(2);
+    await settle();
+    button('Delete page 2').click();
+    await settle();
+    expect(root.querySelector('#btn-confirm-action')).toBeTruthy();
+    window.history.replaceState(null, '', `#/note/${b.id}`);
+    window.dispatchEvent(new PopStateEvent('popstate'));
+    await settle(60);
+    expect(editor.props!.note.id).toBe(b.id);
+    expect(root.querySelector('#btn-confirm-action')).toBeNull();
+    expect(root.querySelector('[aria-label="Page Manager"]')).toBeNull();
+  });
+
+  it('deletes the page that was confirmed, even if the page order changed meanwhile', async () => {
+    const note = makeNote('A', 3);
+    window.history.replaceState(null, '', `#/note/${note.id}`);
+    await mount();
+    const [p1, p2, p3] = note.pages;
+    editor.props!.onOpenPageManager(0);
+    await settle();
+    button('Delete page 2').click();
+    await settle();
+    editor.props!.onUpdateNote({ ...note, pages: [p2, p1, p3] });
+    await settle();
+    (root.querySelector('#btn-confirm-action') as HTMLButtonElement).click();
+    await settle();
+    expect(db.get(note.id)!.pages.map((p) => p.pageId)).toEqual([p1.pageId, p3.pageId]);
+  });
 });
