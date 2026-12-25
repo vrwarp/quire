@@ -71,6 +71,7 @@ import { formatDuration, type RecordingState } from '../engine/audio';
 import { createBlankPage, createId, quireStorage } from '../engine/storage';
 import { drawVectorStroke, resolveStrokeColor } from '../engine/canvasRenderer';
 import { pdfEngine } from '../engine/pdfEngine';
+import { ReplayTimeTracker } from '../engine/replayTime';
 import { resolveEffectivePaperTheme, shouldInvertPdfCanvas } from '../engine/theme';
 import {
   DEFAULT_PEN_WIDTH_FACTOR,
@@ -2489,6 +2490,9 @@ export function NoteEditor({
     setTool(nextTool);
   };
 
+  /** Pages mounted with canvases on either side of the active one. */
+  const PAGE_WINDOW = 2;
+
   // PageSlot and FloatingToolbar are memo()'d: hand them callbacks that never change identity and
   // read this render's handlers through a ref, or every tick, keystroke and scrolled-past page
   // would re-render all 300 slots.
@@ -2576,6 +2580,19 @@ export function NoteEditor({
       redo: () => handlersRef.current.performRedo(),
     };
   }, []);
+
+  // Pages with no ink from the playing session keep a null replay session and are left alone.
+  const replayTrackerRef = useRef<ReplayTimeTracker | null>(null);
+  const replayTimes = (replayTrackerRef.current ??= new ReplayTimeTracker()).resolve(
+    isPlaying
+      ? note.pages
+          .slice(Math.max(0, activePageIndex - PAGE_WINDOW), activePageIndex + PAGE_WINDOW + 1)
+          .map((p) => p.pageId)
+      : [],
+    note.strokesByPage,
+    isPlaying ? playbackSessionId : null,
+    playbackTimeMs
+  );
 
   return (
     <div ref={editorShellRef} class="editor-shell">
@@ -2882,7 +2899,7 @@ export function NoteEditor({
             }`}
           >
             {note.pages.map((page, idx) => {
-              const isVisible = Math.abs(idx - activePageIndex) <= 2;
+              const isVisible = Math.abs(idx - activePageIndex) <= PAGE_WINDOW;
               const effectivePaperTheme = getEffectivePaperTheme(page);
               const invertPdf = shouldInvertPdfCanvas(
                 page.source,
@@ -2906,8 +2923,8 @@ export function NoteEditor({
                   hiddenStrokeIds={page.pageId === lassoPageId ? hiddenStrokeIds : EMPTY_HIDDEN_IDS}
                   selectedTextBoxId={selectedTextBoxId}
                   selectedImageId={selectedImageId}
-                  replaySessionId={isPlaying ? playbackSessionId : null}
-                  replayTimeMs={playbackTimeMs}
+                  replaySessionId={replayTimes[page.pageId] !== undefined ? playbackSessionId : null}
+                  replayTimeMs={replayTimes[page.pageId] ?? 0}
                   onPointerDown={stable.pointerDown}
                   onPointerMove={stable.pointerMove}
                   onPointerUp={stable.pointerUp}
