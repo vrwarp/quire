@@ -952,7 +952,8 @@ export function NoteEditor({
         const nextZoom = isNearFit ? clampZoom(fitZoom * 2) : fitZoom;
         setFitWidthMode(!isNearFit);
         // Keep the tapped spot under the finger as far as the new layout allows
-        pendingScrollRestoreRef.current = { anchor, settle: false };
+        // (at the zoom limit nothing changes: an unused anchor would misplace the next zoom)
+        if (nextZoom !== curZoom) pendingScrollRestoreRef.current = { anchor, settle: false };
         setZoom(nextZoom);
         inputTraceRecorder.recordDecision(
           ArbitrationDecision.DOUBLE_TAP_ZOOM,
@@ -1189,6 +1190,24 @@ export function NoteEditor({
       sidebarEl?.removeEventListener('transitionend', onTransitionEnd);
     };
   }, [sidebarCollapsed, computeFitWidthZoom]);
+
+  // Zoom changes that bring no anchor of their own (rotation, sidebar, Fit and zoom buttons) must
+  // hold the place too. Left alone, the scroll offset would point at a page many pages away, and
+  // as it does not change no scroll event would report that page active: it would stay blank.
+  // During render the DOM still has the old layout, so this records what is on screen now.
+  const laidOutZoomRef = useRef(zoom);
+  if (laidOutZoomRef.current !== zoom && !pendingScrollRestoreRef.current) {
+    const scroller = scrollerRef.current;
+    if (scroller && (scroller.scrollTop > 0 || scroller.scrollLeft > 0)) {
+      const view = scroller.getBoundingClientRect();
+      const anchor = captureViewAnchor(
+        view.left + view.width / 2,
+        note.scrollDirection === 'vertical' ? view.top : view.top + view.height / 2
+      );
+      if (anchor) pendingScrollRestoreRef.current = { anchor, settle: false };
+    }
+  }
+  laidOutZoomRef.current = zoom;
 
   // Restore scroll anchor synchronously after a pinch-to-zoom or double-tap zoom commit updates page layout
   useLayoutEffect(() => {
