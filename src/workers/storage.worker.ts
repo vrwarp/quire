@@ -363,7 +363,7 @@ function collectBlobKeysFromNote(
   return keys;
 }
 
-async function loadPagePayload(pageId: string): Promise<PagePayload> {
+async function loadPagePayload(pageId: string, salvage = false): Promise<PagePayload> {
   await ensureOpfsDirs();
   // Check WAL first for uncompacted latest frames
   const walBytes = await readOpfsSync(walDir!, `${pageId}.wal`, true);
@@ -373,7 +373,15 @@ async function loadPagePayload(pageId: string): Promise<PagePayload> {
   }
   const qbinBytes = await readOpfsSync(pagesDir!, `${pageId}.qbin`, true);
   if (qbinBytes && qbinBytes.byteLength > 0) {
-    return decodePageQbin(qbinBytes);
+    try {
+      return decodePageQbin(qbinBytes);
+    } catch (err) {
+      if (!salvage) throw err;
+      // One torn page must not lock the user out of the rest of the note. Keep the damaged bytes
+      // aside, because the next save of this page replaces the file.
+      console.error(`Page ${pageId} is damaged and opens blank`, err);
+      await writeOpfsSync(pagesDir!, `${pageId}.corrupt`, qbinBytes);
+    }
   }
   return { pageId, strokes: [], textBoxes: [], images: [] };
 }
@@ -640,7 +648,7 @@ async function handleRpc(method: string, params: Record<string, unknown> = {}): 
       const textBoxesByPage: NoteDocument['textBoxesByPage'] = {};
       const imagesByPage: NoteDocument['imagesByPage'] = {};
       for (const p of summary.pages) {
-        const payload = await loadPagePayload(p.pageId);
+        const payload = await loadPagePayload(p.pageId, true);
         strokesByPage[p.pageId] = payload.strokes;
         textBoxesByPage[p.pageId] = payload.textBoxes;
         imagesByPage[p.pageId] = payload.images;
@@ -787,6 +795,7 @@ async function handleRpc(method: string, params: Record<string, unknown> = {}): 
       await ensureOpfsDirs();
       for (const pid of pageIds) {
         await deleteOpfsFile(pagesDir!, `${pid}.qbin`);
+        await deleteOpfsFile(pagesDir!, `${pid}.corrupt`);
         await deleteOpfsFile(walDir!, `${pid}.wal`);
         await deleteOpfsFile(thumbsDir!, `${pid}.webp`);
       }

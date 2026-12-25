@@ -316,3 +316,14 @@ describe('storage worker: blob GC and permanent deletion', () => {
     expect(quireDir('wal').files.size).toBe(0);
   });
 });
+
+describe('storage worker: damaged data', () => {
+  it('opens a note with one torn page and keeps the damaged bytes', async () => {
+    await rpc('saveNote', { note: note('n1', [page('p1', 'a'), page('p2', 'b')]) });
+    const file = quireDir('pages').files.get('p1.qbin')!;
+    file.bytes = file.bytes.slice(0, 20);
+    expect(await strokeIds('n1', 'p2')).toEqual(['b']);
+    expect(await strokeIds('n1', 'p1')).toEqual([]);
+    expect(quireDir('pages').files.get('p1.corrupt')!.bytes.length).toBe(20);
+  });
+});
