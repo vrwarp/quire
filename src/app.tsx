@@ -539,7 +539,8 @@ export function App() {
             activeNoteRef.current?.id === noteId
               ? activeNoteRef.current
               : ((await loadLatestNote(noteId).catch(() => null)) ?? target);
-          setRecordingState('recording');
+          // An interruption during start-up has already paused the recorder
+          setRecordingState(rec.recordingState);
           setRecordingNoteId(noteId);
           setRecordingSessionId(session.id);
           setRecordingElapsedMs(0);
