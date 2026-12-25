@@ -318,13 +318,14 @@ export function FloatingToolbar({
   const handlePresetPointerDown = (preset: ToolPreset, e: PointerEvent) => {
     if (e.button !== 0 && e.pointerType === 'mouse') return;
     clearTimers();
+    // A long press or drag may end without a click, so a leftover flag must not eat this tap.
+    suppressNextClickRef.current = false;
     const target = e.currentTarget as HTMLButtonElement;
     const startX = e.clientX;
     const startY = e.clientY;
     const pointerId = e.pointerId;
 
     if (editModeRef.current) {
-      suppressNextClickRef.current = false;
       try {
         target.setPointerCapture(pointerId);
       } catch {

@@ -111,6 +111,18 @@ describe('FloatingToolbar gesture stability', () => {
     fire(slots()[0], 'pointerup', 20, 300);
     expect(order()).toEqual(before.slice(1));
   });
+
+  it('does not swallow the first preset tap after a long press that produced no click', () => {
+    longPressFirstSlot();
+    // iPadOS sends no click after a long press.
+    fire(slots()[0], 'pointerup', 20, 20);
+    act(() => host.querySelector<HTMLElement>('#btn-toolbar-edit-done')!.click());
+    const second = slots()[1];
+    fire(second, 'pointerdown', 60, 20);
+    fire(second, 'pointerup', 60, 20);
+    act(() => second.click());
+    expect(selected).toEqual([order()[1]]);
+  });
 });
 
 describe('corrupted persisted presets', () => {
