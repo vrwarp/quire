@@ -1,5 +1,6 @@
 import { Component, type ComponentChildren } from 'preact';
 import { buildDiagnosticsReport, logDiagnostic } from '../engine/diagnostics';
+import { quireStorage } from '../engine/storage';
 
 interface ErrorBoundaryState {
   error: Error | null;
@@ -49,6 +50,30 @@ export class ErrorBoundary extends Component<{ children: ComponentChildren }, Er
     a.click();
     a.remove();
     window.setTimeout(() => URL.revokeObjectURL(url), 4000);
+  };
+
+  /**
+   * Reloads into the library. Launch restores the note named by the URL hash or by
+   * `lastOpenedNoteId`, so when that note is what crashed, a plain reload crashes again on
+   * every launch. The storage round-trip also lets saves flushed by the crashed UI finish.
+   */
+  private handleReload = async () => {
+    const forgetOpenNote = async () => {
+      const settings = await quireStorage.loadSettings();
+      if (settings.lastOpenedNoteId) {
+        await quireStorage.saveSettings({ ...settings, lastOpenedNoteId: null });
+      }
+    };
+    try {
+      await Promise.race([
+        forgetOpenNote(),
+        new Promise<void>((resolve) => window.setTimeout(resolve, 3000)),
+      ]);
+    } catch (err) {
+      logDiagnostic('warn', 'ErrorBoundary', 'Could not clear the last opened note', err);
+    }
+    window.history.replaceState(null, '', window.location.pathname + window.location.search);
+    window.location.reload();
   };
 
   render() {
@@ -112,7 +137,7 @@ export class ErrorBoundary extends Component<{ children: ComponentChildren }, Er
             <button
               type="button"
               class="btn-secondary"
-              onClick={() => window.location.reload()}
+              onClick={() => void this.handleReload()}
             >
               Reload Quire
             </button>
