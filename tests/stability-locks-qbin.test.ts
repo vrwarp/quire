@@ -278,4 +278,11 @@ describe('mergeNoteVersions never drops ink', () => {
     const bare = { ...local, strokesByPage: undefined, hlc: null } as unknown as NoteDocument;
     expect(mergeNoteVersions(local, bare)).toEqual({ merged: local, conflictCopy: null });
   });
+
+  it('restores a page that was lost locally from a backup of the very same version', () => {
+    const backup = version({}, { [p1]: ['a'], pg_second: ['b'] });
+    const damaged = version({}, { [p1]: ['a'], pg_second: [] });
+    expect(mergeNoteVersions(damaged, backup)).toEqual({ merged: backup, conflictCopy: null });
+    expect(mergeNoteVersions(backup, damaged)).toEqual({ merged: backup, conflictCopy: null });
+  });
 });

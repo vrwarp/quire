@@ -53,9 +53,16 @@ export function mergeNoteVersions(local: NoteDocument, remote: NoteDocument): Sy
   const remoteHlc = readHLC(remote.hlc);
   // Take the newer version, unless that would silently drop ink, text or images: either content
   // stored on this device, or content that only the other device's older version has.
-  const remoteIsNewer =
-    remoteHlc.ts > localHlc.ts ||
-    (remoteHlc.ts === localHlc.ts && remoteHlc.counter > localHlc.counter);
+  // An identical clock means identical content, unless a page was lost on this device: then the
+  // backup is the only good version left.
+  const sameVersion =
+    remoteHlc.ts === localHlc.ts &&
+    remoteHlc.counter === localHlc.counter &&
+    remoteHlc.deviceId === localHlc.deviceId;
+  const remoteIsNewer = sameVersion
+    ? hasContentMissingFrom(remote, local)
+    : remoteHlc.ts > localHlc.ts ||
+      (remoteHlc.ts === localHlc.ts && remoteHlc.counter > localHlc.counter);
   const losesContent = remoteIsNewer
     ? hasContentMissingFrom(local, remote)
     : localHlc.deviceId !== remoteHlc.deviceId && hasContentMissingFrom(remote, local);
