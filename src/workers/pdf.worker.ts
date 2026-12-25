@@ -416,6 +416,12 @@ self.onmessage = async (ev: MessageEvent<PdfWorkerRequest>) => {
     const { result, transfer } = await handleRequest(method, params);
     self.postMessage({ id, ok: true, result } satisfies PdfWorkerResponse, transfer);
   } catch (err) {
+    if (err instanceof WebAssembly.RuntimeError) {
+      // A trap/abort (corrupt PDF, WASM OOM) leaves the PDFium instance unusable: start a fresh
+      // one on the next request and forget pointers into the dead heap.
+      pdfiumPromise = null;
+      openDocs.clear();
+    }
     self.postMessage({
       id,
       ok: false,
