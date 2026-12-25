@@ -161,11 +161,11 @@ export class AudioSyncRecorder {
     recorder.onerror = () => this.handleCaptureLost(recorder);
 
     this.mediaRecorder.onpause = () => {
-      if (this.state === 'recording') {
-        const segStart = Math.round(this.accumulatedMs);
-        this.accumulatedMs += performance.now() - this.segmentStartPerf;
-        this.segments.push({ startMs: segStart, endMs: Math.round(this.accumulatedMs) });
+      // The event is asynchronous: after a quick pause/resume it arrives while recording again
+      if (this.state === 'recording' && recorder.state === 'paused') {
+        this.closeActiveSegment();
         this.state = 'paused';
+        this.onInterruption?.('Audio input was interrupted. Recording paused safely.');
       }
     };
 

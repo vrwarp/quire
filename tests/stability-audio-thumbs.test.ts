@@ -273,3 +273,21 @@ describe('AudioSyncRecorder wake lock', () => {
     expect(lock.release).toHaveBeenCalled();
   });
 });
+
+describe('AudioSyncRecorder pause events', () => {
+  it('ignores a late pause event after resuming, but reports a pause by the browser', async () => {
+    const onInterruption = vi.fn();
+    const rec = new AudioSyncRecorder({ onInterruption });
+    await rec.start(0, 'n1');
+    rec.pause();
+    rec.resume();
+    lastRecorder().onpause?.();
+    expect(rec.recordingState).toBe('recording');
+    expect(onInterruption).not.toHaveBeenCalled();
+    lastRecorder().pause();
+    lastRecorder().onpause?.();
+    expect(rec.recordingState).toBe('paused');
+    expect(onInterruption).toHaveBeenCalledTimes(1);
+    await rec.stop();
+  });
+});
