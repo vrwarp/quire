@@ -122,6 +122,32 @@ describe('toolbar preset drag', () => {
     expect(host.querySelector('.preset-drag-ghost')).toBeNull();
   });
 
+  it('picks the same target as a scan over every slot, from any position to any coordinate', () => {
+    const ids = settings.toolPresets.map((p) => p.id);
+    const mid = (i: number) => i * SLOT + SLOT / 2;
+    const scan = (from: number, x: number) => {
+      let target = from;
+      for (let i = 0; i < ids.length; i++) {
+        if (i < from && x < mid(i)) return i;
+        if (i > from && x > mid(i)) target = i;
+      }
+      return target;
+    };
+    enterEditMode(ids[0], 20);
+    pointer(slot(ids[0]), 'pointermove', 30);
+    // A fixed walk that hits midpoints exactly and jumps across several slots at once
+    for (let step = 0; step < 60; step++) {
+      const x = (step * 70) % 180;
+      const before = order();
+      const from = before.indexOf(ids[0]);
+      const expected = before.slice();
+      expected.splice(scan(from, x), 0, ...expected.splice(from, 1));
+      pointer(slot(ids[0]), 'pointermove', x);
+      expect(order()).toEqual(expected);
+    }
+    pointer(slot(ids[0]), 'pointerup', 20);
+  });
+
   it('arms and performs the delete after holding outside the toolbar', () => {
     const ids = settings.toolPresets.map((p) => p.id);
     enterEditMode(ids[1], 60);
@@ -212,5 +238,21 @@ describe('custom color picker', () => {
     act(() => pick('#666666'));
     act(() => render(null, host));
     expect(settings.toolPresets[0].color).toBe('#666666');
+  });
+
+  it('applies a pending color when the page is hidden, without waiting for a frame', () => {
+    openPopover();
+    act(() => {
+      pick('#777777');
+      window.dispatchEvent(new Event('pagehide'));
+    });
+    expect(settings.toolPresets[0].color).toBe('#777777');
+
+    vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('hidden');
+    act(() => {
+      pick('#888888');
+      document.dispatchEvent(new Event('visibilitychange'));
+    });
+    expect(settings.toolPresets[0].color).toBe('#888888');
   });
 });

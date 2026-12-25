@@ -599,9 +599,18 @@ export const FloatingToolbar = memo(function FloatingToolbar({
     };
   }, [openPopover, editMode]);
 
-  // Cleanup timers on unmount
+  // Cleanup timers on unmount. Animation frames stop in a hidden page, which may then be killed,
+  // so a pending color is applied right away when that happens.
   useEffect(() => {
+    const flushIfHidden = () => {
+      if (document.visibilityState === 'hidden') actionsRef.current.flushCustomColor();
+    };
+    const flushNow = () => actionsRef.current.flushCustomColor();
+    document.addEventListener('visibilitychange', flushIfHidden);
+    window.addEventListener('pagehide', flushNow);
     return () => {
+      document.removeEventListener('visibilitychange', flushIfHidden);
+      window.removeEventListener('pagehide', flushNow);
       actionsRef.current.flushCustomColor();
       window.clearTimeout(longPressTimerRef.current);
       window.clearTimeout(deleteHoldTimerRef.current);
