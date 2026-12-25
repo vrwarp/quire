@@ -187,4 +187,50 @@ describe('NoteEditor page list', () => {
     expect(last.note.textBoxesByPage[ids[1]][0].plainText).toBe('hi');
     expect(last.dirty).toEqual([ids[1]]);
   });
+
+  it('partially erases the current stroke after it was replaced and new ink appended', () => {
+    const at = (id: string, x: number, y: number, color = '#000'): VectorStroke =>
+      stroke(id, undefined, undefined, {
+        pageId: ids[0],
+        color,
+        points: [x, x + 10].map((px) => ({ x: px, y, pressure: 0.5, altitude: 1, time: 0 })),
+        bbox: { minX: x, minY: y, maxX: x + 10, maxY: y },
+      } as Partial<VectorStroke>);
+    const settings = { ...DEFAULT_SETTINGS, eraserMode: 'partial' };
+    const withStrokes = (strokes: VectorStroke[]) =>
+      mount({ settings, note: { ...note, strokesByPage: { [ids[0]]: strokes } } });
+    const tap = (x: number, y: number) => {
+      const props = slotProps[ids[0]];
+      const zoom = props.zoom as number;
+      const event = {
+        pointerId: 1,
+        pointerType: 'pen',
+        clientX: x * zoom,
+        clientY: y * zoom,
+        timeStamp: 1,
+      };
+      act(() =>
+        (props.onPointerDown as (e: unknown, p: unknown, el: HTMLElement) => void)(
+          event,
+          props.page,
+          document.createElement('div')
+        )
+      );
+    };
+
+    const a = at('a', 20, 20);
+    const b = at('b', 300, 300);
+    withStrokes([a, b]);
+    act(() => host.querySelector<HTMLButtonElement>('[aria-label="Eraser Tool"]')!.click());
+    tap(500, 500); // builds the spatial index
+    const recolored = at('a', 20, 20, '#f00');
+    withStrokes([recolored, b]);
+    withStrokes([recolored, b, at('c', 400, 400)]);
+    updates.length = 0;
+    tap(25, 20);
+    const next = updates[updates.length - 1]?.note.strokesByPage[ids[0]];
+    expect(next).toBeDefined();
+    expect(next).not.toContain(recolored);
+    expect(next!.map((v) => v.id)).toContain('b');
+  });
 });
