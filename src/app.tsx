@@ -1075,8 +1075,8 @@ export function App() {
       showToast('Stop audio recording before updating Quire.');
       return;
     }
-    flushPendingSaves();
-    pwaUpdate.applyUpdate();
+    // applyUpdate reloads the page, which kills the storage worker and any write still running in it
+    void flushPendingSaves().finally(() => pwaUpdate.applyUpdate());
   }, [pwaUpdate, recordingState, showToast, flushPendingSaves]);
 
   const handleCheckForUpdates = useCallback(async () => {
