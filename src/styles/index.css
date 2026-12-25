@@ -1630,6 +1630,8 @@ select:focus-visible {
   display: flex;
   flex-direction: column;
   gap: 8px;
+  content-visibility: auto;
+  contain-intrinsic-height: auto 144px;
 }
 
 .page-thumb-card.active {
