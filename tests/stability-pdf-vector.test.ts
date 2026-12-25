@@ -175,4 +175,45 @@ describe('pdfVectorBuilder stability', () => {
     embedPng.mockRestore();
     for (const i of [0, 1, 2]) expect(await pageContent(out, i)).toMatch(/ Do\n/);
   });
+
+  it('exports the rest of the note when it contains non-finite coordinates or sizes', async () => {
+    const note = createNewNote(DEFAULT_SETTINGS, null, 'T');
+    note.pages = [note.pages[0], { ...note.pages[0], pageId: 'bad', widthPt: NaN }];
+    const bad = pt(NaN, 20);
+    note.strokesByPage = {
+      [note.pages[0].pageId]: [
+        stroke([pt(10, 10), bad, pt(90, 10)]),
+        stroke([bad]),
+        stroke([pt(10, 10), pt(50, 50)], { width: undefined as unknown as number }),
+        stroke([pt(10, 40), bad, pt(90, 40)], { tool: 'highlighter', color: '#facc15' }),
+        stroke([bad, bad], { tool: 'highlighter', color: '#00ff00' }),
+        stroke([pt(1, 1), pt(5, 5)], { color: undefined as unknown as string }),
+      ],
+    };
+    note.textBoxesByPage = {
+      bad: [
+        {
+          id: 't',
+          pageId: 'bad',
+          x: null as unknown as number,
+          y: 10,
+          width: 100,
+          height: 20,
+          plainText: 'hello',
+          fontFamily: 'sans',
+          fontSize: null as unknown as number,
+          color: '#000',
+          bold: false,
+          italic: false,
+          underline: false,
+          listMode: 'none',
+        },
+      ],
+    };
+    const out = await build(note);
+    const ink = await pageContent(out, 0);
+    expect(ink).toMatch(/ c\n/);
+    expect(ink).not.toContain('NaN');
+    expect(await pageContent(out, 1)).toContain('Tj');
+  });
 });

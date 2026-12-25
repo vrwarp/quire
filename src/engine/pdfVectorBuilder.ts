@@ -73,6 +73,31 @@ function appendSmoothCubicSvg(d: string[], pts: Array<{ x: number; y: number }>)
   }
 }
 
+function finiteOr(value: number, fallback: number): number {
+  return Number.isFinite(value) ? value : fallback;
+}
+
+/**
+ * One NaN or missing value (damaged or foreign `.quire` import) makes pdf-lib throw, which would
+ * cost the user the whole export. Drops only the unusable points of such a stroke.
+ */
+function sanitizeStroke(stroke: VectorStroke): VectorStroke {
+  const isValid = (p: { x: number; y: number }) => Number.isFinite(p.x) && Number.isFinite(p.y);
+  if (
+    typeof stroke.color === 'string' &&
+    Number.isFinite(stroke.width) &&
+    stroke.points.every(isValid)
+  ) {
+    return stroke;
+  }
+  return {
+    ...stroke,
+    color: typeof stroke.color === 'string' ? stroke.color : '#18181b',
+    width: finiteOr(stroke.width, 2),
+    points: stroke.points.filter(isValid),
+  };
+}
+
 function drawPaperTemplatePdf(page: PDFPage, desc: PageDescriptor): void {
   if (desc.source.kind !== 'template') return;
   const { template, theme } = desc.source;
@@ -431,7 +456,12 @@ export async function buildVectorPdfBytes(input: VectorPdfBuildInput): Promise<U
       `Rendering page ${step + 1} of ${indices.length}…`
     );
 
-    const desc = note.pages[idx];
+    const rawDesc = note.pages[idx];
+    const desc: PageDescriptor = {
+      ...rawDesc,
+      widthPt: rawDesc.widthPt > 0 ? finiteOr(rawDesc.widthPt, 612) : 612,
+      heightPt: rawDesc.heightPt > 0 ? finiteOr(rawDesc.heightPt, 792) : 792,
+    };
     let pdfPage: PDFPage;
     let displaySpace: DisplaySpace | null = null;
 
@@ -514,7 +544,7 @@ export async function buildVectorPdfBytes(input: VectorPdfBuildInput): Promise<U
       }
     }
 
-    const strokes = note.strokesByPage[desc.pageId] ?? [];
+    const strokes = (note.strokesByPage[desc.pageId] ?? []).map(sanitizeStroke);
     const hlOpacity = paperTheme === 'dark' ? 0.28 : 0.34;
     const hlBlend = paperTheme === 'dark' ? BlendMode.Screen : BlendMode.Multiply;
 
@@ -600,8 +630,16 @@ export async function buildVectorPdfBytes(input: VectorPdfBuildInput): Promise<U
 
     // 4. Typed text boxes (Unicode font + automatic 3x PNG fallback for CJK/emoji)
     const textBoxes = note.textBoxesByPage[desc.pageId] ?? [];
-    for (const box of textBoxes) {
-      if (!box.plainText.trim()) continue;
+    for (const rawBox of textBoxes) {
+      if (!rawBox.plainText?.trim()) continue;
+      const box = {
+        ...rawBox,
+        x: finiteOr(rawBox.x, 24),
+        y: finiteOr(rawBox.y, 24),
+        width: finiteOr(rawBox.width, 240),
+        fontSize: rawBox.fontSize > 0 ? finiteOr(rawBox.fontSize, 15) : 15,
+        color: typeof rawBox.color === 'string' ? rawBox.color : '#18181b',
+      };
       const stdFont =
         box.fontFamily === 'serif'
           ? times
