@@ -1401,6 +1401,23 @@ export function NoteEditor({
     return { offsetX: pRect.left - wrapRect.left, offsetY: pRect.top - wrapRect.top, pRect };
   };
 
+  // Lifted selection, cached so a drag does not re-filter the whole page on every pointermove.
+  const lassoLiftedRef = useRef<{
+    strokes: VectorStroke[];
+    ids: Set<string>;
+    lifted: VectorStroke[];
+  } | null>(null);
+  const getLassoLiftedStrokes = (pageId: string): VectorStroke[] => {
+    const strokes = noteRef.current.strokesByPage[pageId] ?? EMPTY_STROKES;
+    const cached = lassoLiftedRef.current;
+    if (cached && cached.strokes === strokes && cached.ids === hiddenStrokeIds) {
+      return cached.lifted;
+    }
+    const lifted = strokes.filter((s) => hiddenStrokeIds.has(s.id));
+    lassoLiftedRef.current = { strokes, ids: hiddenStrokeIds, lifted };
+    return lifted;
+  };
+
   const getEraserRadiusPt = () =>
     (ERASER_SIZE_PX[settingsRef.current.eraserSize ?? 'medium'] ?? 16) / zoomRef.current;
 
@@ -1884,9 +1901,7 @@ export function NoteEditor({
           lassoDragRef.current.dy = pt.y - lassoDragRef.current.startY;
           lassoDragRef.current.scale = 1;
         }
-        const lifted = (noteRef.current.strokesByPage[page.pageId] ?? []).filter((s) =>
-          lassoStrokeIds.includes(s.id)
-        );
+        const lifted = getLassoLiftedStrokes(page.pageId);
         sendToWetWorker({
           type: 'lasso-overlay',
           offsetX,
