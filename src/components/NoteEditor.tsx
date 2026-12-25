@@ -2096,10 +2096,12 @@ export function NoteEditor({
       const prev = active.points[active.points.length - 1];
       const d = Math.hypot(fx - prev.x, fy - prev.y);
       if (d >= 0.35) {
-        const accepted: StrokePoint = { ...raw, x: fx, y: fy };
-        active.points.push(accepted);
-        newPoints.push(accepted);
-        predictorRef.current.pushSample(accepted, item.exactTimeMs);
+        // `raw` was built for this batch alone, so keep it instead of copying every 240 Hz sample.
+        raw.x = fx;
+        raw.y = fy;
+        active.points.push(raw);
+        newPoints.push(raw);
+        predictorRef.current.pushSample(raw, item.exactTimeMs);
       }
     }
 
