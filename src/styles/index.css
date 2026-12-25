@@ -524,6 +524,9 @@ select:focus-visible {
   box-shadow: var(--shadow-sm);
   transition: transform 140ms ease, box-shadow 140ms ease;
   cursor: pointer;
+  /* Off-screen cards skip layout and paint; the intrinsic height is a grid card's content box. */
+  content-visibility: auto;
+  contain-intrinsic-height: auto 210px;
 }
 
 .note-card:hover {
@@ -536,6 +539,7 @@ select:focus-visible {
   align-items: center;
   justify-content: space-between;
   padding: 11px 16px;
+  contain-intrinsic-height: auto 34px;
 }
 
 .note-thumb {
