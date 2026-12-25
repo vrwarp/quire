@@ -385,7 +385,9 @@ function paintScene() {
 
 /** Paints right away, or once after the already queued messages when painting cannot keep up. */
 function requestPaint() {
-  if (lastPaintMs <= PAINT_BUDGET_MS) paintScene();
+  // During audio replay frames arrive on top of the pen's messages, so each gets half the budget
+  const budgetMs = replay ? PAINT_BUDGET_MS / 2 : PAINT_BUDGET_MS;
+  if (lastPaintMs <= budgetMs) paintScene();
   else if (catchUpTimer === 0) catchUpTimer = self.setTimeout(paintScene, 0);
 }
 

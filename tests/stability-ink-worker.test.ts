@@ -113,6 +113,8 @@ describe('ink worker stability', () => {
 
   beforeEach(async () => {
     vi.resetModules();
+    // Painting is instant unless a test says otherwise, so a slow host never defers a paint
+    vi.spyOn(performance, 'now').mockReturnValue(1000);
     scope.postMessage = () => undefined;
     await import('../src/workers/ink.worker');
     canvas = new FakeCanvas();
@@ -227,5 +229,25 @@ describe('ink worker stability', () => {
     send(wetAppend(2, 40));
     expect(paints() - settled).toBe(2);
     expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it('coalesces sooner during audio replay, when frames and pen messages share the worker', () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    let now = 1000;
+    vi.spyOn(performance, 'now').mockImplementation(() => now);
+    canvas.onFill = () => {
+      now += 3; // A two-point stroke paints in 6 ms: fine alone, too slow with replay on top
+    };
+    const paints = () => canvas.ops.filter((op) => op === 'clear').length;
+
+    send(wetStart(1));
+    send(wetAppend(1, 30));
+    send({ type: 'replay-frame', paperTheme: 'cream', activeStrokes: [], ...camera });
+    const before = paints();
+    for (let i = 0; i < 20; i++) send(wetAppend(1, 40 + i));
+    expect(paints() - before).toBe(0);
+    vi.runAllTimers();
+    expect(paints() - before).toBe(1);
+    expect(canvas.visible()).toContain(INK);
   });
 });
