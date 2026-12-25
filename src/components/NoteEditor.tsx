@@ -59,7 +59,8 @@ import {
   isPalmSizedTouch,
   unpackPointerSamples,
 } from '../engine/inputRouter';
-import { captureZoomAnchor, zoomAnchorOffset, type ZoomAnchor } from '../engine/zoomAnchor';
+import { captureNearbyZoomAnchor } from '../engine/nearbyZoomAnchor';
+import { zoomAnchorOffset, type ZoomAnchor } from '../engine/zoomAnchor';
 import { inputTraceRecorder } from '../engine/inputRecorder';
 import {
   ArbitrationDecision,
@@ -83,6 +84,11 @@ import {
   findActivePageIndexBinary,
   type PageLayoutOffsets,
 } from '../engine/spatialIndex';
+import {
+  collectRevealTimes,
+  countRevealed,
+  createActiveStrokeLookup,
+} from '../engine/replayTimeline';
 import { generateAndCacheThumbnail } from '../engine/thumbnails';
 import type { InkWorkerMessage } from '../workers/ink.worker';
 import { FloatingToolbar } from './FloatingToolbar';
@@ -100,6 +106,14 @@ const EMPTY_HIDDEN_IDS = new Set<string>();
 const DOUBLE_TAP_PEN_QUIET_MS = 1000;
 /** Glide for whatever a released zoom gesture could not keep in place (an edge, Fit Width). */
 const ZOOM_SETTLE_MS = 200;
+/** How often playback refreshes the timeline UI; the ink replay itself runs every tick. */
+const PLAYBACK_UI_INTERVAL_MS = 100;
+/** Quiet time after the last viewport resize before the wet canvas is reallocated. */
+const WET_RESIZE_SETTLE_MS = 100;
+/** Pages whose stroke index is kept: the visible ones plus a few to come back to. */
+const MAX_SPATIAL_INDEXES = 8;
+/** Minimum time between updates of the live ink latency badge. */
+const TELEMETRY_BADGE_INTERVAL_MS = 250;
 
 // Last measured pen thickness factor (see `estimatePenWidthFactor`), kept across notes so a
 // blank note previews with the writer's usual pressure instead of the generic default.
@@ -169,6 +183,10 @@ export function NoteEditor({
   const workerRef = useRef<Worker | null>(null);
   const fallbackWetCtxRef = useRef<CanvasRenderingContext2D | null>(null);
   const wetDprRef = useRef(1);
+  // Main-thread fallback: device-px area last drawn, and the bounds of the points of stroke `seq`
+  const fallbackDirtyRef = useRef<{ x: number; y: number; w: number; h: number } | null>(null);
+  const fallbackBoundsRef = useRef<{ seq: number; counted: number; box: BBox } | null>(null);
+  const flushWetResizeRef = useRef<(() => void) | null>(null);
   const wetSeqRef = useRef(0);
   const governorRef = useRef<ProMotionGovernor | null>(null);
   const palmGuardRef = useRef(new PalmRejectionGuard(250));
@@ -208,8 +226,9 @@ export function NoteEditor({
   const captureViewAnchor = useCallback((clientX: number, clientY: number) => {
     const track = pagesTrackRef.current;
     if (!track) return null;
-    const rects = Array.from(track.children, (el) => el.getBoundingClientRect());
-    return captureZoomAnchor(rects, clientX, clientY);
+    const horizontal = noteRef.current.scrollDirection !== 'vertical';
+    const rectAt = (i: number) => track.children[i].getBoundingClientRect();
+    return captureNearbyZoomAnchor(track.children.length, rectAt, horizontal, clientX, clientY);
   }, []);
 
   /**
@@ -302,20 +321,22 @@ export function NoteEditor({
   const [sessionNameDraft, setSessionNameDraft] = useState('');
 
   // Precomputed O(log P) page layout offsets (avoids 300-node DOM getBoundingClientRect thrashing)
-  const layoutOffsetsRef = useRef<PageLayoutOffsets>(
-    computePageLayoutOffsets(note.pages, zoom, note.scrollDirection)
-  );
-  layoutOffsetsRef.current = useMemo(
+  const layoutOffsets = useMemo(
     () => computePageLayoutOffsets(note.pages, zoom, note.scrollDirection),
     [note.pages, zoom, note.scrollDirection]
   );
+  const layoutOffsetsRef = useRef<PageLayoutOffsets>(layoutOffsets);
+  layoutOffsetsRef.current = layoutOffsets;
 
   const getSpatialIndex = useCallback((pageId: string, strokes: VectorStroke[]) => {
-    let idx = spatialIndexMapRef.current.get(pageId);
-    if (!idx) {
-      idx = new PageSpatialIndex(48);
-      spatialIndexMapRef.current.set(pageId, idx);
-    }
+    // Most recently used last. Each index pins a page's whole stroke array, so pages that are
+    // no longer being edited (or were deleted) must not keep theirs for the editor's lifetime.
+    const map = spatialIndexMapRef.current;
+    let idx = map.get(pageId);
+    if (idx) map.delete(pageId);
+    else idx = new PageSpatialIndex(48);
+    map.set(pageId, idx);
+    if (map.size > MAX_SPATIAL_INDEXES) map.delete(map.keys().next().value!);
     idx.sync(strokes);
     return idx;
   }, []);
@@ -369,6 +390,8 @@ export function NoteEditor({
   );
 
   const sendToWetWorker = useCallback((msg: InkWorkerMessage) => {
+    // A bare clear needs no surface of the new size (every zoom step sends one)
+    if (msg.type !== 'clear') flushWetResizeRef.current?.();
     if (workerRef.current) {
       workerRef.current.postMessage(msg);
       return;
@@ -378,14 +401,30 @@ export function NoteEditor({
     const canvas = wetCanvasRef.current;
     if (!ctx || !canvas) return;
     const dpr = wetDprRef.current;
+    const clearDirty = () => {
+      const d = fallbackDirtyRef.current;
+      if (d) ctx.clearRect(d.x, d.y, d.w, d.h);
+      fallbackDirtyRef.current = null;
+    };
+    const markDirty = (minX: number, minY: number, maxX: number, maxY: number, pad: number) => {
+      const x = Math.floor((minX - pad) * dpr);
+      const y = Math.floor((minY - pad) * dpr);
+      fallbackDirtyRef.current = {
+        x,
+        y,
+        w: Math.ceil((maxX + pad) * dpr) - x,
+        h: Math.ceil((maxY + pad) * dpr) - y,
+      };
+    };
     if (msg.type === 'clear') {
       if (msg.seq !== undefined && msg.seq !== wetSeqRef.current) return;
-      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      clearDirty();
     } else if (msg.type === 'eraser-cursor') {
       const cx = msg.offsetX + msg.x * msg.zoom;
       const cy = msg.offsetY + msg.y * msg.zoom;
       const rCss = Math.max(4, msg.radiusPt * msg.zoom);
-      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      clearDirty();
+      markDirty(cx, cy, cx, cy, rCss + 6);
       ctx.save();
       ctx.scale(dpr, dpr);
       ctx.beginPath();
@@ -406,18 +445,51 @@ export function NoteEditor({
     ) {
       const cur = activeStrokeRef.current;
       if (!cur || msg.seq !== cur.seq) return;
-      const pts =
-        msg.type === 'wet-append' ? [...cur.points, ...msg.predicted] : cur.points;
-      ctx.clearRect(0, 0, canvas.width, canvas.height);
+      const pts = cur.points;
+      const count = pts.length;
+      const predicted = msg.type === 'wet-append' ? msg.predicted : [];
+      let bounds = fallbackBoundsRef.current;
+      if (bounds?.seq !== cur.seq) {
+        bounds = {
+          seq: cur.seq,
+          counted: 0,
+          box: { minX: Infinity, minY: Infinity, maxX: -Infinity, maxY: -Infinity },
+        };
+        fallbackBoundsRef.current = bounds;
+      }
+      const grow = (box: BBox, p: StrokePoint) => {
+        if (p.x < box.minX) box.minX = p.x;
+        if (p.y < box.minY) box.minY = p.y;
+        if (p.x > box.maxX) box.maxX = p.x;
+        if (p.y > box.maxY) box.maxY = p.y;
+      };
+      for (let i = Math.min(bounds.counted, count); i < count; i++) grow(bounds.box, pts[i]);
+      bounds.counted = count;
+      const drawn = { ...bounds.box };
+      for (const p of predicted) grow(drawn, p);
+      clearDirty();
+      markDirty(
+        cur.offsetX + drawn.minX * msg.zoom,
+        cur.offsetY + drawn.minY * msg.zoom,
+        cur.offsetX + drawn.maxX * msg.zoom,
+        cur.offsetY + drawn.maxY * msg.zoom,
+        cur.width * msg.zoom + 8
+      );
       ctx.save();
       ctx.scale(dpr, dpr);
       ctx.translate(cur.offsetX, cur.offsetY);
       ctx.scale(msg.zoom, msg.zoom);
-      drawVectorStroke(
-        ctx,
-        { tool: cur.tool, color: cur.color, width: cur.width, points: pts },
-        cur.paperTheme
-      );
+      // Predicted points only join the live array for this draw, so nothing is copied
+      for (const p of predicted) pts.push(p);
+      try {
+        drawVectorStroke(
+          ctx,
+          { tool: cur.tool, color: cur.color, width: cur.width, points: pts },
+          cur.paperTheme
+        );
+      } finally {
+        pts.length = count;
+      }
       ctx.restore();
     }
   }, []);
@@ -459,6 +531,7 @@ export function NoteEditor({
           type: 'module',
           name: 'quire-ink-worker',
         });
+        let badgeAt = -Infinity;
         worker.onmessage = (ev) => {
           if (ev.data?.type === 'ready') {
             setTelemetry((prev) => ({
@@ -468,6 +541,11 @@ export function NoteEditor({
             }));
           } else if (ev.data?.type === 'telemetry') {
             // Update latency badge via direct DOM ref so active 120 Hz strokes cause ZERO Preact VDOM re-renders!
+            // Paced: a changed badge re-lays out the header, and a steady stroke can report
+            // on every frame.
+            const now = performance.now();
+            if (!hzPillRef.current || now - badgeAt < TELEMETRY_BADGE_INTERVAL_MS) return;
+            badgeAt = now;
             if (hzLatencySpanRef.current) {
               hzLatencySpanRef.current.textContent =
                 ev.data.renderMs > 0 ? ` · ${ev.data.renderMs}ms` : '';
@@ -493,16 +571,33 @@ export function NoteEditor({
       fallbackWetCtxRef.current = wetCanvas.getContext('2d');
     }
 
-    const resizeObs = new ResizeObserver(() => {
+    let wetResizeTimer = 0;
+    let wetSize = `${rect.width}x${rect.height}@${dpr}`;
+    const applyWetResize = () => {
+      window.clearTimeout(wetResizeTimer);
+      flushWetResizeRef.current = null;
       const r = wrapper.getBoundingClientRect();
       const curDpr = computeWetDpr(r.width, r.height);
       wetDprRef.current = curDpr;
+      // A size that bounced back must not reach the surface: the worker would forget what it
+      // last drew without reallocating, stranding those pixels.
+      const size = `${r.width}x${r.height}@${curDpr}`;
+      if (size === wetSize) return;
+      wetSize = size;
       if (workerRef.current) {
         workerRef.current.postMessage({ type: 'resize', width: r.width, height: r.height, dpr: curDpr });
       } else {
         wetCanvas.width = Math.max(1, Math.round(r.width * curDpr));
         wetCanvas.height = Math.max(1, Math.round(r.height * curDpr));
       }
+    };
+    const resizeObs = new ResizeObserver(() => {
+      pinch.fitZoom = -1;
+      // Resizing reallocates a full-viewport backing store (up to 17 MB), and the sidebar
+      // transition resizes on every frame. Wait until the size settles or ink is drawn.
+      flushWetResizeRef.current = applyWetResize;
+      window.clearTimeout(wetResizeTimer);
+      wetResizeTimer = window.setTimeout(applyWetResize, WET_RESIZE_SETTLE_MS);
       if (fitWidthModeRef.current) {
         const page = noteRef.current.pages[activePageIndexRef.current] ?? noteRef.current.pages[0];
         const pageW = page?.widthPt ?? 612;
@@ -540,7 +635,12 @@ export function NoteEditor({
 
     const onScroll = () => scrollBus.wake();
     scroller.addEventListener('scroll', onScroll, { passive: true });
-    scroller.addEventListener('touchstart', onScroll, { passive: true });
+    // A Pencil contact writes instead of scrolling: waking the bus for it would poll the scroll
+    // offsets at 240 Hz through every stroke start. A real scroll still wakes it by itself.
+    const onScrollTouchStart = (e: TouchEvent) => {
+      if (!hasStylusTouch(e.changedTouches)) scrollBus.wake();
+    };
+    scroller.addEventListener('touchstart', onScrollTouchStart, { passive: true });
     scroller.addEventListener('wheel', onScroll, { passive: true });
 
     // Pinch-to-Zoom (2-finger touch with temporary touchmove, Safari gesture*, and Ctrl+Wheel trackpad)
@@ -561,6 +661,10 @@ export function NoteEditor({
       landMidY: 0,
       maxScrollLeft: 0,
       maxScrollTop: 0,
+      // Fit Width zoom while previewing: measuring it per move forces a layout after every
+      // transform write. -1 = measure on the next move.
+      fitZoom: -1,
+      fitPageIndex: -1,
       source: 'none' as 'none' | 'touch' | 'gesture' | 'wheel',
       touchId0: -1,
       touchId1: -1,
@@ -599,6 +703,7 @@ export function NoteEditor({
       pinch.engaged = source !== 'touch';
       pinch.zooming = source !== 'touch';
       pinch.zoomDeadZone = 0;
+      pinch.fitZoom = -1;
       pinch.zoomCaughtUp = source !== 'touch';
       pinchActiveRef.current = true;
       pinch.source = source;
@@ -640,7 +745,11 @@ export function NoteEditor({
     const previewPinch = (nextZoomRaw: number, curMidX: number, curMidY: number) => {
       const track = pagesTrackRef.current;
       if (!track || !pinch.active) return;
-      const fitZoom = getFitWidthForScroller();
+      if (pinch.fitZoom < 0 || pinch.fitPageIndex !== activePageIndexRef.current) {
+        pinch.fitZoom = getFitWidthForScroller();
+        pinch.fitPageIndex = activePageIndexRef.current;
+      }
+      const fitZoom = pinch.fitZoom;
       // Never zoom out past Fit Width. If the view already sits below it (mixed page sizes,
       // rotation), it may stay there but go no further.
       const minZoom = Math.min(fitZoom, pinch.startZoom);
@@ -1104,12 +1213,21 @@ export function NoteEditor({
       document.removeEventListener('visibilitychange', onVisibilityChange);
       detachMultiFinger();
       scroller.removeEventListener('scroll', onScroll);
-      scroller.removeEventListener('touchstart', onScroll);
+      scroller.removeEventListener('touchstart', onScrollTouchStart);
       scroller.removeEventListener('wheel', onScroll);
       scrollBus.dispose();
       resizeObs.disconnect();
+      window.clearTimeout(wetResizeTimer);
+      flushWetResizeRef.current = null;
       workerRef.current?.terminate();
       workerRef.current = null;
+      if (fallbackWetCtxRef.current) {
+        // WebKit keeps a removed canvas's backing store until GC and counts it against the
+        // page's canvas memory limit
+        fallbackWetCtxRef.current = null;
+        wetCanvas.width = 1;
+        wetCanvas.height = 1;
+      }
       governor.dispose();
     };
   }, []);
@@ -1228,46 +1346,89 @@ export function NoteEditor({
     let stopped = false;
     const ch = new MessageChannel();
 
+    // Committing the time re-renders the editor and repaints the visible dry layers, so it
+    // happens only when a ghosted stroke turns solid or the timeline UI is due.
+    let sampledMs = -1;
+    let committedMs = -1;
+    let committedAt = -Infinity;
+    let revealSource: NoteDocument['strokesByPage'] | null = null;
+    let revealTimes: Float64Array = new Float64Array(0);
+    const commitTime = (ms: number) => {
+      const { strokesByPage, pages } = noteRef.current;
+      if (revealSource !== strokesByPage) {
+        revealSource = strokesByPage;
+        revealTimes = collectRevealTimes(
+          pages
+            .slice(Math.max(0, activePageIndex - 2), activePageIndex + 3)
+            .map((p) => strokesByPage[p.pageId]),
+          playbackSessionId
+        );
+      }
+      sampledMs = ms;
+      const now = performance.now();
+      if (
+        ms >= committedMs &&
+        now - committedAt < PLAYBACK_UI_INTERVAL_MS &&
+        countRevealed(revealTimes, ms) === countRevealed(revealTimes, committedMs)
+      ) {
+        return;
+      }
+      committedMs = ms;
+      committedAt = now;
+      setPlaybackTimeMs(ms);
+    };
+
+    let pageEl: HTMLDivElement | null = null;
+    let lookupStrokes: VectorStroke[] | null = null;
+    let activeStrokesAt = createActiveStrokeLookup(EMPTY_STROKES, playbackSessionId);
+    let replayShown = false;
+
     const step = () => {
       if (stopped) return;
       const el = audioElRef.current;
       if (el) {
         const ms = el.currentTime * 1000;
-        setPlaybackTimeMs(ms);
+        commitTime(ms);
         const curPage = noteRef.current.pages[activePageIndex];
-        const pageEl = scrollerRef.current?.querySelector<HTMLDivElement>(
-          `[data-page-id="${curPage?.pageId}"]`
-        );
-        const wrapRect = stageWrapperRef.current?.getBoundingClientRect();
-        if (curPage && pageEl && wrapRect) {
-          const pRect = pageEl.getBoundingClientRect();
-          const strokes = noteRef.current.strokesByPage[curPage.pageId] ?? [];
-          const activeStrokes = strokes
-            .filter(
-              (s) =>
-                s.audioSessionId === playbackSessionId &&
-                s.startAudioMs !== undefined &&
-                s.endAudioMs !== undefined &&
-                ms >= s.startAudioMs &&
-                ms <= s.endAudioMs + 120
-            )
-            .map((stroke) => ({
-              stroke,
-              elapsedDtMs: Math.max(0, ms - (stroke.startAudioMs ?? 0)),
-            }));
-          sendToWetWorker({
-            type: 'replay-frame',
-            offsetX: pRect.left - wrapRect.left,
-            offsetY: pRect.top - wrapRect.top,
-            zoom,
-            paperTheme: getEffectivePaperTheme(curPage),
-            activeStrokes,
-          });
+        const strokes = (curPage && noteRef.current.strokesByPage[curPage.pageId]) ?? EMPTY_STROKES;
+        if (lookupStrokes !== strokes) {
+          lookupStrokes = strokes;
+          activeStrokesAt = createActiveStrokeLookup(strokes, playbackSessionId);
+        }
+        const active = activeStrokesAt(ms);
+        // Nothing being written now and nothing left on the wet layer: no frame to send.
+        if (curPage && (active.length > 0 || replayShown)) {
+          if (!pageEl?.isConnected || pageEl.dataset.pageId !== curPage.pageId) {
+            pageEl =
+              scrollerRef.current?.querySelector<HTMLDivElement>(
+                `[data-page-id="${curPage.pageId}"]`
+              ) ?? null;
+          }
+          const wrapRect = stageWrapperRef.current?.getBoundingClientRect();
+          if (pageEl && wrapRect) {
+            const pRect = pageEl.getBoundingClientRect();
+            replayShown = active.length > 0;
+            sendToWetWorker({
+              type: 'replay-frame',
+              offsetX: pRect.left - wrapRect.left,
+              offsetY: pRect.top - wrapRect.top,
+              zoom,
+              paperTheme: getEffectivePaperTheme(curPage),
+              activeStrokes: active.map((stroke) => ({
+                stroke,
+                elapsedDtMs: Math.max(0, ms - (stroke.startAudioMs ?? 0)),
+              })),
+            });
+          }
         }
       }
-      window.setTimeout(() => {
-        if (!stopped) ch.port2.postMessage(null);
-      }, 8);
+      // Media paused from outside (call, Siri, refused play()) holds its position: poll slowly.
+      window.setTimeout(
+        () => {
+          if (!stopped) ch.port2.postMessage(null);
+        },
+        el?.paused ? PLAYBACK_UI_INTERVAL_MS : 8
+      );
     };
 
     ch.port1.onmessage = step;
@@ -1278,6 +1439,8 @@ export function NoteEditor({
       stopped = true;
       ch.port1.close();
       ch.port2.close();
+      // Pausing leaves the timeline on the last sampled position, not the last UI refresh.
+      if (sampledMs !== committedMs) setPlaybackTimeMs(sampledMs);
       governorRef.current?.setPinned(false);
       sendToWetWorker({ type: 'clear' });
     };
