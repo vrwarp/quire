@@ -1,0 +1,141 @@
+import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { strToU8, zipSync } from 'fflate';
+import type { Folder, NoteDocument, NoteSummary, PagePayload, VectorStroke } from '../src/types';
+
+/**
+ * In-memory stand-in for the storage worker that, like the real one, keys page ink by `pageId`
+ * alone and only rewrites non-empty pages on a full `saveNote`.
+ */
+const fake = vi.hoisted(() => ({
+  notes: new Map<string, unknown>(),
+  pages: new Map<string, unknown>(),
+  blobs: new Map<string, Uint8Array>(),
+  folders: new Map<string, unknown>(),
+  unreadableNotes: new Set<string>(),
+  saveNoteCalls: [] as string[],
+}));
+
+vi.mock('../src/engine/storage', async (importOriginal) => {
+  const original = await importOriginal<typeof import('../src/engine/storage')>();
+  const quireStorage = {
+    loadNoteSummaries: async () => structuredClone([...fake.notes.values()]) as NoteSummary[],
+    loadNote: async (id: string): Promise<NoteDocument | null> => {
+      if (fake.unreadableNotes.has(id)) throw new Error('Corrupt .qbin payload: too short');
+      const summary = fake.notes.get(id) as NoteSummary | undefined;
+      if (!summary) return null;
+      const doc = { ...summary, strokesByPage: {}, textBoxesByPage: {}, imagesByPage: {} } as NoteDocument;
+      for (const p of summary.pages) {
+        const payload = fake.pages.get(p.pageId) as PagePayload | undefined;
+        doc.strokesByPage[p.pageId] = payload?.strokes ?? [];
+        doc.textBoxesByPage[p.pageId] = payload?.textBoxes ?? [];
+        doc.imagesByPage[p.pageId] = payload?.images ?? [];
+      }
+      return structuredClone(doc);
+    },
+    loadAllNotes: async () => {
+      const out: NoteDocument[] = [];
+      for (const id of fake.notes.keys()) out.push((await quireStorage.loadNote(id))!);
+      return out;
+    },
+    saveNoteMetadata: async (summary: NoteSummary) => {
+      fake.notes.set(summary.id, structuredClone(original.noteToSummary(summary as NoteDocument)));
+    },
+    savePage: async (_noteId: string, payload: PagePayload) => {
+      fake.pages.set(payload.pageId, structuredClone(payload));
+    },
+    saveNote: async (note: NoteDocument) => {
+      fake.saveNoteCalls.push(note.id);
+      await quireStorage.saveNoteMetadata(note);
+      for (const p of note.pages) {
+        const payload = {
+          pageId: p.pageId,
+          strokes: note.strokesByPage[p.pageId] ?? [],
+          textBoxes: note.textBoxesByPage[p.pageId] ?? [],
+          images: note.imagesByPage[p.pageId] ?? [],
+        };
+        if (payload.strokes.length || payload.textBoxes.length || payload.images.length) {
+          await quireStorage.savePage(note.id, payload);
+        }
+      }
+    },
+    loadAllFolders: async () => structuredClone([...fake.folders.values()]) as Folder[],
+    saveFolder: async (f: Folder) => void fake.folders.set(f.id, structuredClone(f)),
+    loadSettings: async () => structuredClone(original.DEFAULT_SETTINGS),
+    loadBlob: async (key: string) => {
+      const b = fake.blobs.get(key);
+      return b ? new Uint8Array(b) : null;
+    },
+    saveBlob: async (key: string, data: Uint8Array) => void fake.blobs.set(key, new Uint8Array(data)),
+  };
+  return { ...original, quireStorage };
+});
+
+import { importQuireArchive } from '../src/engine/exportEngine';
+import { DEFAULT_SETTINGS, createNewNote, quireStorage } from '../src/engine/storage';
+
+function stroke(id: string, pageId: string): VectorStroke {
+  return {
+    id,
+    pageId,
+    tool: 'pen',
+    color: '#1a1a1a',
+    width: 2,
+    points: [
+      { x: 10, y: 10, pressure: 0.5, altitude: 1, azimuth: 0, dtMs: 0 },
+      { x: 20, y: 20, pressure: 0.5, altitude: 1, azimuth: 0, dtMs: 8 },
+    ],
+    bbox: { minX: 6, minY: 6, maxX: 24, maxY: 24 },
+  };
+}
+
+function archive(manifest: unknown, blobs: Record<string, Uint8Array> = {}): Uint8Array {
+  const files: Record<string, Uint8Array> = { 'manifest.json': strToU8(JSON.stringify(manifest)) };
+  for (const [k, v] of Object.entries(blobs)) files[`blobs/${k}`] = v;
+  return zipSync(files);
+}
+
+const strokeIds = async (noteId: string): Promise<string[]> =>
+  Object.values((await quireStorage.loadNote(noteId))!.strokesByPage)
+    .flat()
+    .map((s) => s.id);
+
+beforeEach(() => {
+  fake.notes.clear();
+  fake.pages.clear();
+  fake.blobs.clear();
+  fake.folders.clear();
+  fake.unreadableNotes.clear();
+  fake.saveNoteCalls.length = 0;
+});
+
+describe('.quire import never destroys local ink', () => {
+  it('keeps local ink when a divergent archive produces a conflict copy', async () => {
+    const local = createNewNote(DEFAULT_SETTINGS, null, 'Physics');
+    const pid = local.pages[0].pageId;
+    const remote = structuredClone(local);
+    local.strokesByPage[pid] = [stroke('local-ink', pid)];
+    remote.strokesByPage[pid] = [stroke('remote-ink', pid)];
+    remote.hlc = { ...remote.hlc, ts: remote.hlc.ts + 5, deviceId: 'other' };
+    await quireStorage.saveNote(local);
+
+    const res = await importQuireArchive(archive({ kind: 'quire-note', note: remote }));
+
+    expect(res.conflictCopies).toHaveLength(1);
+    expect(await strokeIds(local.id)).toEqual(['local-ink']);
+    expect(await strokeIds(res.conflictCopies[0].id)).toEqual(['remote-ink']);
+  });
+
+  it('gives an imported note fresh page ids when they belong to another local note', async () => {
+    const local = createNewNote(DEFAULT_SETTINGS, null, 'Original');
+    const pid = local.pages[0].pageId;
+    local.strokesByPage[pid] = [stroke('local-ink', pid)];
+    await quireStorage.saveNote(local);
+    const copy = { ...structuredClone(local), id: 'note_copy' };
+    copy.strokesByPage[pid] = [stroke('copy-ink', pid)];
+
+    await importQuireArchive(archive({ kind: 'quire-note', note: copy }));
+
+    expect(await strokeIds(local.id)).toEqual(['local-ink']);
+    expect(await strokeIds('note_copy')).toEqual(['copy-ink']);
+  });
+});

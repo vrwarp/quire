@@ -3,7 +3,7 @@ import type { AppSettings, Folder, NoteDocument, PaperTheme } from '../types';
 import { renderDryHighlighterLayer, renderDryPenLayer, resolveStrokeColor } from './canvasRenderer';
 import { drawPaperTemplateCanvas } from './paperTemplate';
 import { buildVectorPdfBytes } from './pdfVectorBuilder';
-import { quireStorage } from './storage';
+import { createId, quireStorage } from './storage';
 import { pdfEngine } from './pdfEngine';
 import { mergeNoteVersions } from './syncEngine';
 import { logDiagnostic } from './diagnostics';
@@ -360,6 +360,30 @@ export async function exportFullLibraryBackup(
 }
 
 /**
+ * Storage keys page ink by `pageId` alone (not by note), so two notes must never share one:
+ * saving the second would overwrite the first note's ink. Gives every page `mustRename`
+ * selects a fresh id and re-points its strokes, text boxes and images.
+ */
+function withFreshPageIds(note: NoteDocument, mustRename: (pageId: string) => boolean): NoteDocument {
+  if (!note.pages.some((p) => mustRename(p.pageId))) return note;
+  const strokesByPage = { ...note.strokesByPage };
+  const textBoxesByPage = { ...note.textBoxesByPage };
+  const imagesByPage = { ...note.imagesByPage };
+  const pages = note.pages.map((p) => {
+    if (!mustRename(p.pageId)) return p;
+    const pageId = createId('pg');
+    strokesByPage[pageId] = (note.strokesByPage[p.pageId] ?? []).map((s) => ({ ...s, pageId }));
+    textBoxesByPage[pageId] = (note.textBoxesByPage[p.pageId] ?? []).map((b) => ({ ...b, pageId }));
+    imagesByPage[pageId] = (note.imagesByPage[p.pageId] ?? []).map((i) => ({ ...i, pageId }));
+    delete strokesByPage[p.pageId];
+    delete textBoxesByPage[p.pageId];
+    delete imagesByPage[p.pageId];
+    return { ...p, pageId };
+  });
+  return { ...note, pages, strokesByPage, textBoxesByPage, imagesByPage };
+}
+
+/**
  * Restores either a single-note `.quire` or Full-Library `.quire` archive with HLC
  * conflict-safe merging (never silently overwriting divergent local ink).
  */
@@ -426,14 +450,24 @@ export async function importQuireArchive(
 
   const importedNotes: NoteDocument[] = [];
   const conflictCopies: NoteDocument[] = [];
+  const pageOwner = new Map<string, string>();
+  for (const summary of await quireStorage.loadNoteSummaries()) {
+    for (const p of summary.pages) pageOwner.set(p.pageId, summary.id);
+  }
 
-  for (const incoming of incomingNotes) {
+  for (const archived of incomingNotes) {
+    const incoming = withFreshPageIds(
+      archived,
+      (pageId) => (pageOwner.get(pageId) ?? archived.id) !== archived.id
+    );
+    for (const p of incoming.pages) pageOwner.set(p.pageId, incoming.id);
     const existing = await quireStorage.loadNote(incoming.id);
     if (!existing) {
       await quireStorage.saveNote(incoming);
       importedNotes.push(incoming);
     } else {
-      const { merged, conflictCopy } = mergeNoteVersions(existing, incoming);
+      const { merged, conflictCopy: divergent } = mergeNoteVersions(existing, incoming);
+      const conflictCopy = divergent && withFreshPageIds(divergent, () => true);
       await quireStorage.saveNote(merged);
       importedNotes.push(merged);
       if (conflictCopy) {
