@@ -747,7 +747,17 @@ export function App() {
       confirmLabel: 'Delete Folder',
       onConfirm: () => {
         const now = Date.now();
-        affectedNotes.forEach((n) => persistSummaryOnly({ ...n, deletedAt: now }));
+        // One state pass for the whole folder: persistSummaryOnly per note is O(all notes) each time
+        const trashed = new Map<string, NoteSummary>();
+        for (const n of affectedNotes) {
+          trashed.set(n.id, { ...n, deletedAt: now, hlc: tickHLC(n.hlc) });
+        }
+        if (trashed.size > 0) {
+          setNoteSummaries((prev) => prev.map((n) => trashed.get(n.id) ?? n));
+          const openNoteUpdate = trashed.get(activeNoteRef.current?.id ?? '');
+          if (openNoteUpdate) setActiveNote((prev) => (prev ? { ...prev, ...openNoteUpdate } : prev));
+          trashed.forEach((n) => void quireStorage.saveNoteMetadata(n));
+        }
         setFolders((prev) => prev.filter((f) => !allIds.has(f.id)));
         allIds.forEach((fid) => void quireStorage.deleteFolder(fid));
         const currentFilter = libraryFilterRef.current;
@@ -760,7 +770,7 @@ export function App() {
         );
       },
     });
-  }, [persistSummaryOnly, showToast]);
+  }, [showToast]);
 
   // Page Manager actions (FR-PDF-04, FR-INK-07)
   const handleInsertPageAfter = (
