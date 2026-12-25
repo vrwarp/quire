@@ -160,6 +160,12 @@ function cachedThumbUrls(pages: PageDescriptor[]): Record<string, string> {
   return urls;
 }
 
+/**
+ * Lets the browser skip layout, paint and image decode for cards outside the sheet's viewport.
+ * 144px = 112 preview + 8 gap + 24 button row, so skipped rows keep their real height.
+ */
+const PAGE_CARD_STYLE = { contentVisibility: 'auto', containIntrinsicSize: 'auto 144px' };
+
 interface PageCardActions {
   onClose: () => void;
   onJumpToPage: (index: number) => void;
@@ -201,7 +207,7 @@ const PageThumbCard = memo(function PageThumbCard({
       ? getPaperTemplateSvgDataUri(source.template, source.theme, page.widthPt, page.heightPt)
       : undefined;
   return (
-    <div class={`page-thumb-card ${isActive ? 'active' : ''}`}>
+    <div class={`page-thumb-card ${isActive ? 'active' : ''}`} style={PAGE_CARD_STYLE}>
       <div
         class={`page-thumb-preview ${previewCls}`}
         style={{ cursor: 'pointer', backgroundImage: previewBg, position: 'relative', overflow: 'hidden' }}
@@ -213,6 +219,7 @@ const PageThumbCard = memo(function PageThumbCard({
         {thumbUrl && (
           <img
             src={thumbUrl}
+            decoding="async"
             alt={`Page ${index + 1} preview`}
             style={{
               position: 'absolute',
