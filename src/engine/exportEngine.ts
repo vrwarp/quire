@@ -395,8 +395,15 @@ export async function exportFullLibraryBackup(
   onProgress?.(5, 'Reading library catalog…');
   const [notes, folders, settings] = await Promise.all([
     loadNotesForBackup(),
-    quireStorage.loadAllFolders(),
-    quireStorage.loadSettings(),
+    // The notes matter most: broken folder or settings rows must not block the backup
+    quireStorage.loadAllFolders().catch((err: unknown): Folder[] => {
+      logDiagnostic('error', 'backup', 'Folders are unreadable and were left out of the backup', err);
+      return [];
+    }),
+    quireStorage.loadSettings().catch((err: unknown): undefined => {
+      logDiagnostic('error', 'backup', 'Settings are unreadable and were left out of the backup', err);
+      return undefined;
+    }),
   ]);
   const blobs = await collectBlobsForNotes(notes);
   const manifest = {
