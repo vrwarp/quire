@@ -135,6 +135,16 @@ describe('FloatingToolbar gesture stability', () => {
     textBox.remove();
     expect(host.querySelector('#btn-toolbar-edit-done')).toBeNull();
   });
+
+  it('releases its window pointer listeners when unmounted during a press', () => {
+    const live = new Set<unknown>();
+    vi.spyOn(window, 'addEventListener').mockImplementation((_type, fn) => void live.add(fn));
+    vi.spyOn(window, 'removeEventListener').mockImplementation((_type, fn) => void live.delete(fn));
+    fire(slots()[0], 'pointerdown', 20, 20);
+    expect(live.size).toBeGreaterThan(0);
+    act(() => render(null, host));
+    expect(live.size).toBe(0);
+  });
 });
 
 describe('corrupted persisted presets', () => {

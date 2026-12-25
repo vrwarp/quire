@@ -111,6 +111,7 @@ export function FloatingToolbar({
   dragStateRef.current = dragState;
 
   const longPressTimerRef = useRef<number>(0);
+  const releaseEarlyListenersRef = useRef<(() => void) | null>(null);
   const deleteHoldTimerRef = useRef<number>(0);
   const suppressNextClickRef = useRef<boolean>(false);
   const pendingNewPresetIdRef = useRef<string | null>(null);
@@ -211,6 +212,7 @@ export function FloatingToolbar({
     return () => {
       window.clearTimeout(longPressTimerRef.current);
       window.clearTimeout(deleteHoldTimerRef.current);
+      releaseEarlyListenersRef.current?.();
     };
   }, []);
 
@@ -387,10 +389,19 @@ export function FloatingToolbar({
         window.clearTimeout(longPressTimerRef.current);
         longPressTimerRef.current = 0;
       }
+      releaseEarlyListeners();
+    };
+    const releaseEarlyListeners = () => {
       window.removeEventListener('pointermove', onEarlyMove);
       window.removeEventListener('pointerup', onEarlyEnd);
       window.removeEventListener('pointercancel', onEarlyEnd);
+      if (releaseEarlyListenersRef.current === releaseEarlyListeners) {
+        releaseEarlyListenersRef.current = null;
+      }
     };
+    // A new press supersedes the previous one, so its listeners must not cancel this timer.
+    releaseEarlyListenersRef.current?.();
+    releaseEarlyListenersRef.current = releaseEarlyListeners;
     window.addEventListener('pointermove', onEarlyMove);
     window.addEventListener('pointerup', onEarlyEnd);
     window.addEventListener('pointercancel', onEarlyEnd);
