@@ -38,6 +38,7 @@ import {
   buildDiagnosticsReport,
   clearDiagnostics,
   getDiagnostics,
+  subscribeDiagnostics,
 } from '../engine/diagnostics';
 import { inputTraceRecorder } from '../engine/inputRecorder';
 import { MULTI_FINGER_TAP_MAX_MS } from '../engine/inputRouter';
@@ -736,6 +737,176 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
 }
 
+/** Owns the 2 s stats poll so a tick re-renders this small panel, not the whole Settings sheet. */
+function InputTracePanel({
+  recording,
+  fingerDrawMode,
+  statsRef,
+}: {
+  recording: boolean;
+  fingerDrawMode: boolean;
+  statsRef: { current: InputRecorderStats | null };
+}) {
+  const [traceBusy, setTraceBusy] = useState(false);
+  const [traceStats, setTraceStats] = useState<InputRecorderStats | null>(null);
+
+  const updateStats = (next: InputRecorderStats) => {
+    statsRef.current = next;
+    setTraceStats((prev) =>
+      prev &&
+      prev.retainedRecords === next.retainedRecords &&
+      prev.retainedBytes === next.retainedBytes &&
+      prev.backend === next.backend
+        ? prev
+        : next
+    );
+  };
+
+  useEffect(() => {
+    let active = true;
+    let pending = false;
+    const refresh = () => {
+      // The worker may still owe the previous answer, e.g. while compressing a long export.
+      if (pending) return;
+      pending = true;
+      void inputTraceRecorder
+        .getStats()
+        .then((s) => {
+          if (active && s) updateStats(s);
+        })
+        .finally(() => {
+          pending = false;
+        });
+    };
+    refresh();
+    const timer = recording
+      ? window.setInterval(() => {
+          if (!document.hidden) refresh();
+        }, 2000)
+      : 0;
+    return () => {
+      active = false;
+      window.clearInterval(timer);
+    };
+  }, [recording]);
+
+  const handleDownloadInputTrace = async () => {
+    setTraceBusy(true);
+    try {
+      const res = await inputTraceRecorder.exportTrace({ fingerDrawMode }, true);
+      if (!res) return;
+      const url = URL.createObjectURL(res.blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = res.filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 4000);
+      const nextStats = await inputTraceRecorder.getStats();
+      if (nextStats) updateStats(nextStats);
+    } finally {
+      setTraceBusy(false);
+    }
+  };
+
+  const handleClearInputTrace = async () => {
+    inputTraceRecorder.clear();
+    const nextStats = await inputTraceRecorder.getStats();
+    if (nextStats) updateStats(nextStats);
+  };
+
+  return (
+    <div
+      style={{
+        padding: '9px 11px',
+        borderRadius: '8px',
+        background: 'var(--surface-2)',
+        border: '1px solid var(--border-subtle)',
+        display: 'flex',
+        flexDirection: 'column',
+        gap: '6px',
+        fontSize: '12px',
+      }}
+    >
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
+        <strong>Input Trace Recorder (1hr+ Worker)</strong>
+        <span style={{ color: 'var(--text-muted)', fontFamily: 'var(--font-mono)', fontSize: '11px' }}>
+          {traceStats
+            ? `${traceStats.retainedRecords.toLocaleString()} events · ${formatBytes(traceStats.retainedBytes)} (${traceStats.backend === 'opfs' ? 'OPFS' : 'RAM-gz'})`
+            : 'Idle'}
+        </span>
+      </div>
+      <div style={{ display: 'flex', gap: '6px', alignItems: 'center' }}>
+        <button
+          id="btn-export-input-trace"
+          type="button"
+          class="btn-secondary"
+          style={{ fontSize: '12px', padding: '5px 10px', flex: 1 }}
+          disabled={traceBusy || !traceStats || traceStats.retainedRecords === 0}
+          onClick={() => void handleDownloadInputTrace()}
+        >
+          {traceBusy ? 'Compressing…' : 'Export Input Trace (.jsonl.gz)'}
+        </button>
+        <button
+          id="btn-clear-input-trace"
+          type="button"
+          class="btn-secondary"
+          style={{ fontSize: '12px', padding: '5px 10px' }}
+          disabled={traceBusy || !traceStats || traceStats.retainedRecords === 0}
+          onClick={() => void handleClearInputTrace()}
+        >
+          Clear Trace
+        </button>
+      </div>
+    </div>
+  );
+}
+
+/** Re-renders on its own when an entry is logged, independent of the rest of the sheet. */
+function DiagnosticsLog({ onCleared }: { onCleared: () => void }) {
+  const [diagEntries, setDiagEntries] = useState(getDiagnostics);
+  useEffect(() => subscribeDiagnostics(() => setDiagEntries(getDiagnostics())), []);
+
+  return (
+    <div
+      style={{
+        padding: '8px',
+        borderRadius: '8px',
+        background: 'var(--surface-2)',
+        maxHeight: '140px',
+        overflow: 'auto',
+        fontFamily: 'var(--font-mono)',
+        fontSize: '11px',
+      }}
+    >
+      {diagEntries.length === 0 ? (
+        <div style={{ color: 'var(--text-muted)' }}>No diagnostic events recorded.</div>
+      ) : (
+        diagEntries.slice(-30).map((d, idx) => (
+          <div key={idx} style={{ marginBottom: '4px' }}>
+            [{new Date(d.ts).toLocaleTimeString()}] {d.level.toUpperCase()} {d.source}:{' '}
+            {d.message}
+          </div>
+        ))
+      )}
+      {diagEntries.length > 0 && (
+        <button
+          type="button"
+          class="btn-secondary"
+          style={{ marginTop: '6px', fontSize: '11px', padding: '3px 8px' }}
+          onClick={() => {
+            clearDiagnostics();
+            onCleared();
+          }}
+        >
+          Clear Log
+        </button>
+      )}
+    </div>
+  );
+}
+
 export function SettingsModal({
   settings,
   storageHealth,
@@ -761,30 +932,14 @@ export function SettingsModal({
 }) {
   const [busy, setBusy] = useState(false);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
-  const [traceBusy, setTraceBusy] = useState(false);
-  const [traceStats, setTraceStats] = useState<InputRecorderStats | null>(null);
+  // Written by InputTracePanel; only read when exporting the diagnostics log.
+  const traceStatsRef = useRef<InputRecorderStats | null>(null);
   const [showDiag, setShowDiag] = useState(false);
-  const diagEntries = showDiag ? getDiagnostics() : [];
   const canShare = typeof navigator !== 'undefined' && typeof navigator.share === 'function';
   const canPickFolder = typeof window !== 'undefined' && 'showDirectoryPicker' in window;
 
-  useEffect(() => {
-    let active = true;
-    const refresh = () => {
-      void inputTraceRecorder.getStats().then((s) => {
-        if (active && s) setTraceStats(s);
-      });
-    };
-    refresh();
-    const timer = settings.recordInputTrace ? window.setInterval(refresh, 2000) : 0;
-    return () => {
-      active = false;
-      window.clearInterval(timer);
-    };
-  }, [settings.recordInputTrace]);
-
   const handleDownloadDiag = () => {
-    const json = buildDiagnosticsReport({ storageHealth, inputTraceStats: traceStats });
+    const json = buildDiagnosticsReport({ storageHealth, inputTraceStats: traceStatsRef.current });
     const blob = new Blob([json], { type: 'application/json' });
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
@@ -794,35 +949,6 @@ export function SettingsModal({
     a.click();
     a.remove();
     window.setTimeout(() => URL.revokeObjectURL(url), 4000);
-  };
-
-  const handleDownloadInputTrace = async () => {
-    setTraceBusy(true);
-    try {
-      const res = await inputTraceRecorder.exportTrace(
-        { fingerDrawMode: settings.fingerDrawMode },
-        true
-      );
-      if (!res) return;
-      const url = URL.createObjectURL(res.blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = res.filename;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      window.setTimeout(() => URL.revokeObjectURL(url), 4000);
-      const nextStats = await inputTraceRecorder.getStats();
-      if (nextStats) setTraceStats(nextStats);
-    } finally {
-      setTraceBusy(false);
-    }
-  };
-
-  const handleClearInputTrace = async () => {
-    inputTraceRecorder.clear();
-    const nextStats = await inputTraceRecorder.getStats();
-    if (nextStats) setTraceStats(nextStats);
   };
 
   return (
@@ -1198,49 +1324,11 @@ export function SettingsModal({
               Screen app.
             </div>
 
-            <div
-              style={{
-                padding: '9px 11px',
-                borderRadius: '8px',
-                background: 'var(--surface-2)',
-                border: '1px solid var(--border-subtle)',
-                display: 'flex',
-                flexDirection: 'column',
-                gap: '6px',
-                fontSize: '12px',
-              }}
-            >
-              <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                <strong>Input Trace Recorder (1hr+ Worker)</strong>
-                <span style={{ color: 'var(--text-muted)', fontFamily: 'var(--font-mono)', fontSize: '11px' }}>
-                  {traceStats
-                    ? `${traceStats.retainedRecords.toLocaleString()} events · ${formatBytes(traceStats.retainedBytes)} (${traceStats.backend === 'opfs' ? 'OPFS' : 'RAM-gz'})`
-                    : 'Idle'}
-                </span>
-              </div>
-              <div style={{ display: 'flex', gap: '6px', alignItems: 'center' }}>
-                <button
-                  id="btn-export-input-trace"
-                  type="button"
-                  class="btn-secondary"
-                  style={{ fontSize: '12px', padding: '5px 10px', flex: 1 }}
-                  disabled={traceBusy || !traceStats || traceStats.retainedRecords === 0}
-                  onClick={() => void handleDownloadInputTrace()}
-                >
-                  {traceBusy ? 'Compressing…' : 'Export Input Trace (.jsonl.gz)'}
-                </button>
-                <button
-                  id="btn-clear-input-trace"
-                  type="button"
-                  class="btn-secondary"
-                  style={{ fontSize: '12px', padding: '5px 10px' }}
-                  disabled={traceBusy || !traceStats || traceStats.retainedRecords === 0}
-                  onClick={() => void handleClearInputTrace()}
-                >
-                  Clear Trace
-                </button>
-              </div>
-            </div>
+            <InputTracePanel
+              recording={settings.recordInputTrace}
+              fingerDrawMode={settings.fingerDrawMode}
+              statsRef={traceStatsRef}
+            />
 
             <div style={{ display: 'flex', gap: '6px', alignItems: 'center' }}>
               {pwaUpdateAvailable ? (
@@ -1289,43 +1377,7 @@ export function SettingsModal({
               </button>
             </div>
 
-            {showDiag && (
-              <div
-                style={{
-                  padding: '8px',
-                  borderRadius: '8px',
-                  background: 'var(--surface-2)',
-                  maxHeight: '140px',
-                  overflow: 'auto',
-                  fontFamily: 'var(--font-mono)',
-                  fontSize: '11px',
-                }}
-              >
-                {diagEntries.length === 0 ? (
-                  <div style={{ color: 'var(--text-muted)' }}>No diagnostic events recorded.</div>
-                ) : (
-                  diagEntries.slice(-30).map((d, idx) => (
-                    <div key={idx} style={{ marginBottom: '4px' }}>
-                      [{new Date(d.ts).toLocaleTimeString()}] {d.level.toUpperCase()} {d.source}:{' '}
-                      {d.message}
-                    </div>
-                  ))
-                )}
-                {diagEntries.length > 0 && (
-                  <button
-                    type="button"
-                    class="btn-secondary"
-                    style={{ marginTop: '6px', fontSize: '11px', padding: '3px 8px' }}
-                    onClick={() => {
-                      clearDiagnostics();
-                      setShowDiag(false);
-                    }}
-                  >
-                    Clear Log
-                  </button>
-                )}
-              </div>
-            )}
+            {showDiag && <DiagnosticsLog onCleared={() => setShowDiag(false)} />}
           </div>
         </div>
       </div>

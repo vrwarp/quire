@@ -13,7 +13,16 @@ vi.mock('../src/engine/thumbnails', () => ({
   loadThumbUrl: thumbs.load,
 }));
 
-import { PageManagerModal } from '../src/components/Modals';
+const recorder = vi.hoisted(() => ({
+  getStats: vi.fn<() => Promise<unknown>>(),
+  exportTrace: vi.fn(),
+  clear: vi.fn(),
+}));
+
+vi.mock('../src/engine/inputRecorder', () => ({ inputTraceRecorder: recorder }));
+
+import { PageManagerModal, SettingsModal } from '../src/components/Modals';
+import { DEFAULT_SETTINGS } from '../src/engine/storage';
 
 type PageManagerProps = Parameters<typeof PageManagerModal>[0];
 
@@ -138,5 +147,55 @@ describe('PageManagerModal', () => {
     await mount(makeProps(makeNote([...pages].reverse())));
     expect(thumbs.load).toHaveBeenCalledTimes(20);
     expect(root.querySelector('img')?.getAttribute('src')).toBe('blob:p5');
+  });
+});
+
+describe('SettingsModal input trace poll', () => {
+  type SettingsProps = Parameters<typeof SettingsModal>[0];
+  const settingsProps = (): SettingsProps => ({
+    settings: { ...DEFAULT_SETTINGS, recordInputTrace: true },
+    storageHealth: null,
+    pwaUpdateAvailable: false,
+    onCheckForUpdates: vi.fn(async () => {}),
+    onApplyPwaUpdate: vi.fn(),
+    onUpdateSettings: vi.fn(),
+    onExportFullBackup: vi.fn(async () => {}),
+    onImportFullBackup: vi.fn(async () => {}),
+    onPickLocalBackupFolder: vi.fn(async () => {}),
+    onClose: vi.fn(),
+  });
+  const stats = (retainedRecords: number) => ({
+    backend: 'opfs',
+    totalRecorded: retainedRecords,
+    retainedRecords,
+    droppedRecords: 0,
+    retainedBytes: 2048,
+    decisionCounts: {},
+  });
+
+  beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] });
+    recorder.getStats.mockReset();
+  });
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('updates the trace line without re-rendering the sheet, and never stacks requests', async () => {
+    recorder.getStats.mockResolvedValue(stats(10));
+    await act(async () => render(h(SettingsModal, settingsProps()), root));
+    await act(async () => {}); // settle the stats promise started by the mount effect
+    expect(root.textContent).toContain('10 events');
+
+    recorder.getStats.mockResolvedValue(stats(25));
+    const sheetRenders = await countRenders('SettingsModal', () => vi.advanceTimersByTime(2000));
+    await act(async () => {});
+    expect(sheetRenders).toBe(0);
+    expect(root.textContent).toContain('25 events');
+
+    const before = recorder.getStats.mock.calls.length;
+    recorder.getStats.mockReturnValue(new Promise(() => {}));
+    await act(async () => vi.advanceTimersByTime(20_000));
+    expect(recorder.getStats.mock.calls.length).toBe(before + 1);
   });
 });
