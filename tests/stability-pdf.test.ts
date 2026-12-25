@@ -277,4 +277,12 @@ describe('pdfEngine', () => {
     expect(tiles[0]!.close).toHaveBeenCalled();
     expect(tiles[9]!.close).not.toHaveBeenCalled();
   });
+
+  it('never evicts the tile it is about to return when the device clock is set back', async () => {
+    for (let p = 1; p <= 16; p++) await pdfEngine.renderPageTile('doc', p, 1);
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(1000);
+    const tile = await pdfEngine.renderPageTile('doc', 17, 1);
+    clock.mockRestore();
+    expect(tile!.close).not.toHaveBeenCalled();
+  });
 });
