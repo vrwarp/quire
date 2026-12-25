@@ -347,4 +347,18 @@ describe('thumbnails', () => {
     expect(live.has(first)).toBe(false);
     expect(live.size).toBe(2);
   });
+
+  it('does not let a slow cache read replace a newer thumbnail', async () => {
+    let finish: (bytes: Uint8Array) => void = () => {};
+    vi.spyOn(quireStorage, 'loadThumbnail').mockReturnValue(
+      new Promise((resolve) => {
+        finish = resolve;
+      })
+    );
+    const loading = loadThumbUrl('t3');
+    const fresh = await generateAndCacheThumbnail(page('t3'), [], []);
+    finish(new Uint8Array([1]));
+    expect(await loading).toBe(fresh);
+    expect(getCachedThumbUrl('t3')).toBe(fresh);
+  });
 });

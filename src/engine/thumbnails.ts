@@ -29,6 +29,9 @@ export async function loadThumbUrl(pageId: string): Promise<string | null> {
   const p = (async () => {
     try {
       const bytes = await quireStorage.loadThumbnail(pageId);
+      // A fresher thumbnail may have been generated while the stored one was being read
+      const fresh = memoryThumbUrls.get(pageId);
+      if (fresh) return fresh;
       if (!bytes || bytes.byteLength === 0) return null;
       const url = URL.createObjectURL(new Blob([new Uint8Array(bytes)], { type: 'image/webp' }));
       memoryThumbUrls.set(pageId, url);
