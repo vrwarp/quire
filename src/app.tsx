@@ -185,36 +185,7 @@ export function App() {
     });
   }, []);
 
-  // Slider drags change settings per input event: keep one write in flight plus the latest value.
-  const settingsWriteRef = useRef<{ busy: boolean; queued: AppSettings | null }>({
-    busy: false,
-    queued: null,
-  });
-
-  const persistSettings = useCallback((next: AppSettings) => {
-    const state = settingsWriteRef.current;
-    if (state.busy) {
-      state.queued = next;
-      return;
-    }
-    const write = (value: AppSettings) => {
-      state.busy = true;
-      void quireStorage.saveSettings(value).finally(() => {
-        state.busy = false;
-        const queued = state.queued;
-        state.queued = null;
-        if (queued) write(queued);
-      });
-    };
-    write(next);
-  }, []);
-
   const flushPendingSaves = useCallback(() => {
-    const queuedSettings = settingsWriteRef.current.queued;
-    if (queuedSettings) {
-      settingsWriteRef.current.queued = null;
-      void quireStorage.saveSettings(queuedSettings);
-    }
     for (const [id, entry] of pendingSavesRef.current.entries()) {
       window.clearTimeout(entry.timer);
       pendingSavesRef.current.delete(id);
@@ -265,7 +236,7 @@ export function App() {
         if (settingsRef.current.lastOpenedNoteId !== null) {
           const nextSettings = { ...settingsRef.current, lastOpenedNoteId: null };
           setSettings(nextSettings);
-          persistSettings(nextSettings);
+          void quireStorage.saveSettings(nextSettings);
         }
         return;
       }
@@ -290,10 +261,10 @@ export function App() {
       if (settingsRef.current.lastOpenedNoteId !== loaded.id) {
         const nextSettings = { ...settingsRef.current, lastOpenedNoteId: loaded.id };
         setSettings(nextSettings);
-        persistSettings(nextSettings);
+        void quireStorage.saveSettings(nextSettings);
       }
     },
-    [flushPendingSaves, setSaveBaseline, commitDeferredClocks, persistSettings]
+    [flushPendingSaves, setSaveBaseline, commitDeferredClocks]
   );
 
   // Covers the paths that switch notes without openNoteById (new note, imports, onboarding).
@@ -487,8 +458,8 @@ export function App() {
 
   const updateSettings = useCallback((next: AppSettings) => {
     setSettings(next);
-    persistSettings(next);
-  }, [persistSettings]);
+    void quireStorage.saveSettings(next);
+  }, []);
 
   useEffect(() => {
     const onVisibility = () => {
@@ -909,15 +880,6 @@ export function App() {
     });
   }, [showToast]);
 
-  // Page order and templates live in the note's metadata row, which every save writes. Naming one page
-  // as dirty avoids re-encoding and rewriting the .qbin of every inked page in the note. If an earlier
-  // edit is still waiting to be saved, fall back to a full save so that it cannot be dropped.
-  const pagesOnlyDirtyIds = useCallback(
-    (noteId: string, pageId: string | undefined) =>
-      pageId && !pendingSavesRef.current.has(noteId) ? [pageId] : undefined,
-    []
-  );
-
   // Page Manager actions (FR-PDF-04, FR-INK-07)
   const handleInsertPageAfter = useCallback((
     index: number,
@@ -1002,10 +964,10 @@ export function App() {
     nextPages.splice(toIndex, 0, moved);
     persistNote(
       { ...activeNote, updatedAt: Date.now(), pages: nextPages },
-      pagesOnlyDirtyIds(activeNote.id, moved?.pageId),
+      undefined,
       true
     );
-  }, [persistNote, pagesOnlyDirtyIds]);
+  }, [persistNote]);
 
   const handleDeletePage = useCallback((index: number) => {
     const activeNote = activeNoteRef.current;
@@ -1020,13 +982,13 @@ export function App() {
         const nextPages = cur.pages.filter((_, i) => i !== index);
         persistNote(
           { ...cur, updatedAt: Date.now(), pages: nextPages },
-          pagesOnlyDirtyIds(cur.id, nextPages[Math.min(index, nextPages.length - 1)]?.pageId),
+          undefined,
           true
         );
         setConfirmDialog(null);
       },
     });
-  }, [persistNote, pagesOnlyDirtyIds]);
+  }, [persistNote]);
 
   const handleChangePageTemplate = useCallback((
     index: number,
@@ -1046,7 +1008,7 @@ export function App() {
     });
     persistNote(
       { ...activeNote, updatedAt: Date.now(), pages: nextPages },
-      pagesOnlyDirtyIds(activeNote.id, nextPages[index]?.pageId),
+      undefined,
       true
     );
     showToast(
@@ -1054,7 +1016,7 @@ export function App() {
         ? `Applied ${template} template to all template pages`
         : `Switched Page ${index + 1} to ${template} paper`
     );
-  }, [persistNote, pagesOnlyDirtyIds, showToast]);
+  }, [persistNote, showToast]);
 
   // Full-Library Backup / Restore & Chromium local-folder auto-backup
   const handleExportFullBackup = async (preferShare: boolean) => {
