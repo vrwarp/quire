@@ -26,6 +26,8 @@ import { inputTraceRecorder } from '../engine/inputRecorder';
 import { ArbitrationDecision, InputTypeCode } from '../engine/inputRecorderProtocol';
 import { bboxesIntersect } from '../engine/inkMath';
 
+const NO_STROKES: VectorStroke[] = [];
+
 function sameStrokeRefs(a: VectorStroke[], b: VectorStroke[]): boolean {
   if (a === b) return true;
   if (a.length !== b.length) return false;
@@ -327,31 +329,36 @@ const PageSlotBody = memo(function PageSlotBody({
   const palette = PAPER_THEME_PALETTE[paperTheme];
 
   const templateSvgSpec = useMemo(() => {
-    if (page.source.kind !== 'template' || page.source.template === 'blank') {
+    if (!isVisible || page.source.kind !== 'template' || page.source.template === 'blank') {
       return null;
     }
     return buildPaperTemplateSvgPaths(page.source.template, page.widthPt, page.heightPt);
-  }, [page.source, page.widthPt, page.heightPt]);
+  }, [isVisible, page.source, page.widthPt, page.heightPt]);
 
   const offscreenTemplateBg =
     !isVisible && page.source.kind === 'template' && page.source.template !== 'blank'
       ? getPaperTemplateSvgDataUri(page.source.template, paperTheme, page.widthPt, page.heightPt)
       : undefined;
 
+  // Off-window slots have no ink canvases: skip scanning (and retaining) every page's strokes
   const visibleHlStrokes = useMemo(
     () =>
-      strokes.filter(
-        (s) => s.tool === 'highlighter' && (hiddenStrokeIds.size === 0 || !hiddenStrokeIds.has(s.id))
-      ),
-    [strokes, hiddenStrokeIds]
+      isVisible
+        ? strokes.filter(
+            (s) => s.tool === 'highlighter' && (hiddenStrokeIds.size === 0 || !hiddenStrokeIds.has(s.id))
+          )
+        : NO_STROKES,
+    [isVisible, strokes, hiddenStrokeIds]
   );
 
   const visiblePenStrokes = useMemo(
     () =>
-      strokes.filter(
-        (s) => s.tool === 'pen' && (hiddenStrokeIds.size === 0 || !hiddenStrokeIds.has(s.id))
-      ),
-    [strokes, hiddenStrokeIds]
+      isVisible
+        ? strokes.filter(
+            (s) => s.tool === 'pen' && (hiddenStrokeIds.size === 0 || !hiddenStrokeIds.has(s.id))
+          )
+        : NO_STROKES,
+    [isVisible, strokes, hiddenStrokeIds]
   );
 
   const compositePdfWithHighlighters = useCallback((hasHighlighters: boolean, shouldInvert: boolean) => {
