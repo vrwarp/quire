@@ -26,6 +26,9 @@ export type WindowLockMessage =
 const CLAIM_ACK_TIMEOUT_MS = 350;
 /** How long a live owner that answered may take to flush saves and close its handles. */
 const YIELD_TIMEOUT_MS = 10_000;
+/** How long to wait for an owner that is alive but too busy to answer (e.g. opening a big PDF). */
+const BUSY_OWNER_TIMEOUT_MS = 3000;
+const LOCK_NAME = 'quire-window-lock-v1';
 
 interface PendingClaim {
   ts: number;
@@ -40,6 +43,8 @@ export class WindowLockCoordinator {
   private isOwner = true;
   /** True while this window may have OPFS handles open, i.e. until a yield has completed. */
   private holdsHandles = false;
+  /** Releases the Web Lock that tells other windows this one is alive and holds the handles. */
+  private releaseWebLock: (() => void) | null = null;
   /** True from the start of a yield until a resume has completed. */
   private paused = false;
   private disposed = false;
@@ -63,7 +68,7 @@ export class WindowLockCoordinator {
     this.onResumeLock = options.onResumeLock;
 
     if (typeof BroadcastChannel !== 'undefined') {
-      this.channel = new BroadcastChannel('quire-window-lock-v1');
+      this.channel = new BroadcastChannel(LOCK_NAME);
       this.channel.onmessage = (ev: MessageEvent<WindowLockMessage>) => {
         const msg = ev.data;
         if (!msg || msg.tabId === this.tabId) return;
@@ -113,6 +118,7 @@ export class WindowLockCoordinator {
   dispose(): void {
     this.disposed = true;
     this.claim?.settle(false);
+    this.setHoldsHandles(false);
     this.ownershipWaiters = [];
     this.channel?.close();
     this.channel = null;
@@ -155,7 +161,7 @@ export class WindowLockCoordinator {
       const claim: PendingClaim = {
         ts: Date.now(),
         yieldingTabs: new Set(),
-        timer: setTimeout(() => claim.settle(true), CLAIM_ACK_TIMEOUT_MS),
+        timer: setTimeout(() => void this.settleUnanswered(claim), CLAIM_ACK_TIMEOUT_MS),
         settle: (won) => {
           clearTimeout(claim.timer);
           if (this.claim === claim) this.claim = null;
@@ -167,11 +173,43 @@ export class WindowLockCoordinator {
     });
   }
 
+  /** Nobody answered: take over, unless a Web Lock shows that a busy window holds the handles. */
+  private async settleUnanswered(claim: PendingClaim): Promise<void> {
+    let ownerIsBusy = false;
+    if (!this.holdsHandles && Math.abs(Date.now() - claim.ts) < BUSY_OWNER_TIMEOUT_MS) {
+      claim.timer = setTimeout(() => claim.settle(true), BUSY_OWNER_TIMEOUT_MS); // If query() hangs
+      try {
+        const { held } = (await navigator.locks?.query()) ?? {};
+        ownerIsBusy = Boolean(held?.some((lock) => lock.name === LOCK_NAME));
+      } catch {
+        // Web Locks unavailable: rely on the channel alone
+      }
+    }
+    if (this.claim !== claim || claim.yieldingTabs.size > 0) return; // Answered in the meantime
+    if (ownerIsBusy) {
+      clearTimeout(claim.timer);
+      claim.timer = setTimeout(() => void this.settleUnanswered(claim), CLAIM_ACK_TIMEOUT_MS);
+    } else {
+      claim.settle(true);
+    }
+  }
+
+  private setHoldsHandles(holds: boolean): void {
+    this.holdsHandles = holds;
+    if (!holds) {
+      this.releaseWebLock?.();
+      this.releaseWebLock = null;
+    } else if (!this.releaseWebLock && navigator.locks) {
+      const released = new Promise<void>((resolve) => (this.releaseWebLock = resolve));
+      navigator.locks.request(LOCK_NAME, () => released).catch(() => undefined);
+    }
+  }
+
   private async runClaim(): Promise<void> {
     const won = await this.requestLock();
     if (won && !this.disposed) {
       this.isOwner = true;
-      this.holdsHandles = true;
+      this.setHoldsHandles(true);
       await this.enqueue(() => this.resumeNow());
     }
     this.claiming = false;
@@ -196,7 +234,7 @@ export class WindowLockCoordinator {
         logDiagnostic('error', 'windowLock', 'Failed to release storage for another window', err);
       }
     }
-    if (!this.isOwner) this.holdsHandles = false;
+    if (!this.isOwner) this.setHoldsHandles(false);
   }
 
   /** Never rejects: on failure this window stays paused so that "Resume Here" can be retried. */

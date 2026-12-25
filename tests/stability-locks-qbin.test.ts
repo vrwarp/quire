@@ -115,6 +115,42 @@ describe('WindowLockCoordinator handoff', () => {
     expect(world.clashes).toBe(0);
   });
 
+  it('waits for an owner that is too busy to answer, but not for a closed one', async () => {
+    const held = new Set<object>();
+    vi.stubGlobal('navigator', {
+      locks: {
+        query: async () => ({ held: [...held].map(() => ({ name: 'quire-window-lock-v1' })) }),
+        request: async (_name: string, cb: () => Promise<void>) => {
+          const token = {};
+          held.add(token);
+          await cb();
+          held.delete(token);
+        },
+      },
+    });
+    const a = makeWindow(world, 'a');
+    void a.launch();
+    await vi.advanceTimersByTimeAsync(1000);
+    const channel = [...FakeChannel.open][0];
+    const onmessage = channel.onmessage!;
+    channel.onmessage = (ev) => setTimeout(() => onmessage(ev), 1500); // main thread is blocked
+    const b = makeWindow(world, 'b');
+    void b.launch();
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(b.launched.done).toBe(false);
+    await vi.advanceTimersByTimeAsync(1000);
+    expect(b.launched.done).toBe(true);
+    expect(a.state.overlay).toBe(true);
+    expect(world.clashes).toBe(0);
+    expect(held.size).toBe(1);
+
+    b.lock.dispose();
+    world.holders.clear();
+    void a.lock.claimOwnership();
+    await vi.advanceTimersByTimeAsync(500);
+    expect(a.state.overlay).toBe(false);
+  });
+
   it('keeps the overlay when a claim arrives while this window is resuming', async () => {
     const a = makeWindow(world, 'a');
     void a.launch();
