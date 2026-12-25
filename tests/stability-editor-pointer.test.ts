@@ -249,4 +249,47 @@ describe('lasso gesture lifecycle', () => {
     window.removeEventListener('error', onError);
     expect(errors).toEqual([]);
   });
+
+  it('does not move the selection when a pinch starts on top of it', () => {
+    const pageId = mount({ fingerDrawMode: true });
+    fire(slot(), 'pointerdown', 50, 50);
+    fire(slot(), 'pointermove', 60, 50);
+    fire(slot(), 'pointerup', 60, 50);
+    click('[aria-label="Lasso Tool"]');
+    fire(slot(), 'pointerdown', 40, 40);
+    fire(slot(), 'pointermove', 80, 40);
+    fire(slot(), 'pointermove', 80, 70);
+    fire(slot(), 'pointermove', 40, 70);
+    fire(slot(), 'pointerup', 40, 70);
+    const before = strokesOf(pageId)[0].points;
+
+    const now = performance.now();
+    const clockSpy = vi.spyOn(performance, 'now').mockImplementation(() => now + 5000); // past palm cooldown
+    const f1 = { pointerType: 'touch', pointerId: 11 };
+    const f2 = { pointerType: 'touch', pointerId: 12 };
+    const scroller = host.querySelector('#stage-scroller')!;
+    const touch = (identifier: number, clientX: number, clientY: number) => ({
+      identifier,
+      clientX,
+      clientY,
+      target: slot(),
+    });
+    const touchStart = (touches: unknown[]) => {
+      const ev = new Event('touchstart', { bubbles: true });
+      Object.assign(ev, { touches, changedTouches: touches.slice(-1), targetTouches: touches });
+      act(() => {
+        scroller.dispatchEvent(ev);
+      });
+    };
+    fire(slot(), 'pointerdown', 52, 50, f1);
+    touchStart([touch(11, 52, 50)]);
+    fire(slot(), 'pointerdown', 58, 52, f2);
+    touchStart([touch(11, 52, 50), touch(12, 58, 52)]);
+    fire(slot(), 'pointermove', 52, 150, f1);
+    fire(slot(), 'pointermove', 58, 152, f2);
+    fire(slot(), 'pointerup', 52, 150, f1);
+    fire(slot(), 'pointerup', 58, 152, f2);
+    clockSpy.mockRestore();
+    expect(strokesOf(pageId)[0].points).toEqual(before);
+  });
 });

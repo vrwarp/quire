@@ -1986,6 +1986,12 @@ export function NoteEditor({
     // Active Lasso marquee, move, or corner resize. A stroke that was already down when the tool
     // was switched to Lasso keeps ownership of its pointer until it lifts.
     if (tool === 'lasso' && activeStrokeRef.current?.pointerId !== e.pointerId) {
+      // A second finger turned this into a pinch / two-finger scroll: drop the lasso gesture, or
+      // lifting the fingers would commit their travel as a move of the selected ink.
+      if (pinchActiveRef.current && e.pointerType === 'touch') {
+        handlePointerUp(e, page, pageEl, true);
+        return;
+      }
       const { offsetX, offsetY, pRect } = getPageOffsets(pageEl);
       const pt = { x: (e.clientX - pRect.left) / zoom, y: (e.clientY - pRect.top) / zoom };
       const paperTheme: PaperTheme = getEffectivePaperTheme(page);
