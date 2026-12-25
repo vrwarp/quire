@@ -1,0 +1,91 @@
+import { h, render } from 'preact';
+import type { VNode } from 'preact';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import {
+  ExportModal,
+} from '../src/components/Modals';
+import { DEFAULT_SETTINGS, createNewNote } from '../src/engine/storage';
+import type { NoteDocument } from '../src/types';
+
+const engine = vi.hoisted(() => ({
+  exportNoteToVectorPdf: vi.fn(),
+  exportPageToPng: vi.fn(),
+  exportNoteToQuireBundle: vi.fn(),
+  shareOrDownloadFile: vi.fn(),
+}));
+vi.mock('../src/engine/exportEngine', () => engine);
+
+const thumbs = vi.hoisted(() => ({
+  getCachedThumbUrl: vi.fn((_id: string): string | null => null),
+  loadThumbUrl: vi.fn(async (_id: string): Promise<string | null> => null),
+}));
+vi.mock('../src/engine/thumbnails', () => thumbs);
+
+let root: HTMLDivElement;
+const noop = () => {};
+
+function mount(vnode: VNode | null) {
+  render(vnode, root);
+}
+async function settle(rounds = 8) {
+  for (let i = 0; i < rounds; i++) await new Promise((r) => setTimeout(r, 0));
+}
+function byId<T extends HTMLElement>(id: string): T {
+  const el = root.querySelector<T>(`#${id}`);
+  if (!el) throw new Error(`#${id} not rendered`);
+  return el;
+}
+function button(text: string): HTMLButtonElement {
+  const el = [...root.querySelectorAll('button')].find((b) => b.textContent?.includes(text));
+  if (!el) throw new Error(`button "${text}" not rendered`);
+  return el;
+}
+function makeNote(pageCount: number): NoteDocument {
+  const note = createNewNote(DEFAULT_SETTINGS, null, 'Test');
+  const first = note.pages[0];
+  return {
+    ...note,
+    pages: Array.from({ length: pageCount }, (_, i) => ({ ...first, pageId: `pg_${i}` })),
+  };
+}
+function deferred<T>() {
+  let resolve!: (v: T) => void;
+  let reject!: (e: Error) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+beforeEach(() => {
+  root = document.createElement('div');
+  document.body.appendChild(root);
+  engine.exportNoteToVectorPdf.mockReset().mockResolvedValue(new Uint8Array(8));
+  engine.shareOrDownloadFile.mockReset().mockResolvedValue('downloaded');
+  thumbs.getCachedThumbUrl.mockReset().mockReturnValue(null);
+  thumbs.loadThumbUrl.mockReset().mockResolvedValue(null);
+});
+afterEach(() => {
+  mount(null);
+  root.remove();
+  vi.restoreAllMocks();
+});
+
+describe('ExportModal', () => {
+  it('clamps a hostile custom page range instead of iterating over it', async () => {
+    mount(
+      h(ExportModal, { note: makeNote(3), activePageIndex: 0, onClose: noop, onToast: noop })
+    );
+    button('Custom').click();
+    await settle();
+    const input = root.querySelector<HTMLInputElement>('input[type="text"]')!;
+    // Pre-fix this range iterates 9e15 times and never returns.
+    input.value = '9007199254740991-2';
+    input.dispatchEvent(new Event('input', { bubbles: true }));
+    await settle();
+    byId('btn-export-vector-pdf').click();
+    await vi.waitFor(() => expect(engine.exportNoteToVectorPdf).toHaveBeenCalledTimes(1));
+    expect(engine.exportNoteToVectorPdf.mock.calls[0][1].pageIndices).toEqual([1, 2]);
+  });
+});
