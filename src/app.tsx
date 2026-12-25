@@ -1146,7 +1146,12 @@ export function App() {
             ...settingsRef.current,
             backup: { ...settingsRef.current.backup, lastBackupAt: Date.now() },
           });
-          showToast(`Saved full backup to ${settingsRef.current.backup.localFolderName}/${fileName}`);
+          const omitted = getSkippedBackupNotes();
+          showToast(
+            omitted.length > 0
+              ? `Backup saved WITHOUT ${omitted.length} unreadable note(s): ${omitted.join(', ')}`
+              : `Saved full backup to ${settingsRef.current.backup.localFolderName}/${fileName}`
+          );
           return;
         } catch {
           // Fall back to regular download if permission expired
