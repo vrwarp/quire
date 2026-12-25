@@ -272,6 +272,7 @@ function fakeIndexedDb() {
           write(() => data.set(k ?? v.id!, structuredClone(v))),
         delete: (k: string) => write(() => data.delete(k)),
         get: (k: string) => request(() => structuredClone(data.get(k))),
+        getAllKeys: () => request(() => [...data.keys()]),
         getAll: () => {
           reads.push(n);
           return request(() => structuredClone([...data.values()]));
@@ -344,5 +345,35 @@ describe('IndexedDB fallback', () => {
     await mod.quireStorage.saveNote({ ...note, title: 'Beta' });
     expect(await mod.quireStorage.searchNoteIds('alph')).toEqual([]);
     expect(await mod.quireStorage.searchNoteIds('beta')).toEqual([note.id]);
+  });
+
+  it('migrates v1 blobs and notes to the worker without loading all blobs together', async () => {
+    const old = await freshStorage();
+    const note = await threePageNote(old);
+    await old.quireStorage.saveNote(note);
+    await old.quireStorage.saveBlob('k1', new Uint8Array([1, 2]));
+    await old.quireStorage.saveBlob('k2', new Uint8Array([3]));
+    FakeWorker.calls = [];
+    FakeWorker.hold = false;
+    FakeWorker.respond = () => null;
+    idb.reads.length = 0;
+    vi.stubGlobal('Worker', FakeWorker);
+    vi.stubGlobal('Uint8Array', Object.getPrototypeOf(structuredClone(new Uint8Array(1))).constructor);
+    Object.defineProperty(navigator, 'storage', {
+      configurable: true,
+      value: { getDirectory: () => Promise.reject(new Error('none')) },
+    });
+    try {
+      const { quireStorage } = await freshStorage();
+      await quireStorage.init();
+    } finally {
+      Object.defineProperty(navigator, 'storage', { configurable: true, value: undefined });
+    }
+    expect(
+      callsTo('saveBlob').map((c) => [c.params!.key, [...(c.params!.data as Uint8Array)]])
+    ).toEqual([['k1', [1, 2]], ['k2', [3]]]);
+    expect(callsTo('saveNote').map((c) => c.params!.note)).toEqual([note]);
+    expect(callsTo('setMeta')[0].params).toEqual({ key: 'migrated_v1', value: true });
+    expect(idb.reads).not.toContain('blobs');
   });
 });
