@@ -1,6 +1,6 @@
 import type { RefObject } from 'preact';
 import { memo } from 'preact/compat';
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
+import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
 import {
   Check,
   Eraser,
@@ -279,12 +279,7 @@ const PresetPopover = memo(function PresetPopover({
     preset.tool === 'highlighter'
       ? preset.color
       : resolveStrokeColor(preset.color, paperTheme, 'pen');
-  // Measuring walks the note's recent pen strokes (every page when there are none), so a drag in
-  // the color picker must not repeat it: only what the thickness previews depend on does.
-  const penFactor = useMemo(
-    () => getPenWidthFactor?.() ?? DEFAULT_PEN_WIDTH_FACTOR,
-    [getPenWidthFactor, preset.id, preset.tool, preset.width, zoom]
-  );
+  const penFactor = getPenWidthFactor?.() ?? DEFAULT_PEN_WIDTH_FACTOR;
   const preview = computeLivePreviewMetrics(
     preset.tool,
     preset.width,
