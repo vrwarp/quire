@@ -195,3 +195,15 @@ describe('pdfEngine tile cache', () => {
     expect(tiles.map(closed)).toEqual(tiles.map((_, i) => i < 4));
   });
 });
+
+describe('pdfEngine worker lifecycle', () => {
+  it('replaces a worker that errored instead of queueing behind it', async () => {
+    const engine = await freshEngine();
+    const first = engine.renderPageTile('a', 1, 1);
+    FakeWorker.all[0].onerror?.({ message: 'failed to load' });
+    FakeWorker.all[0].onmessage = null; // a dead worker never answers
+    expect(await first).toBeNull();
+    expect(await engine.renderPageTile('a', 2, 1)).not.toBeNull();
+    expect(FakeWorker.all.length).toBe(2);
+  });
+});

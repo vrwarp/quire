@@ -126,10 +126,19 @@ class PdfEngine {
       // Fail what it was doing, otherwise the slot would stay busy and block the queue
       const failed = [...slot.pending.values()];
       slot.pending.clear();
+      // A worker that never loaded answers nothing: drop it, the next request spawns a new one
+      this.removeSlot(slot);
       for (const entry of failed) entry.reject(new Error(ev.message || 'PDFTileWorker error'));
     };
     this.pool.push(slot);
     return slot;
+  }
+
+  private removeSlot(slot: WorkerSlot): void {
+    const at = this.pool.indexOf(slot);
+    if (at < 0) return;
+    this.pool.splice(at, 1);
+    slot.worker.terminate();
   }
 
   /** An idle worker, spawning the second one only once the first is occupied. */
