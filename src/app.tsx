@@ -203,7 +203,14 @@ export function App() {
         return;
       }
 
-      const loaded = await loadLatestNote(noteId);
+      let loaded: NoteDocument | null;
+      try {
+        loaded = await loadLatestNote(noteId);
+      } catch (err) {
+        logDiagnostic('error', 'storage', `Failed to open note ${noteId}`, err);
+        showToast(`Could not open note: ${(err as Error).message}`);
+        return;
+      }
       if (seq !== navigationSeqRef.current) return;
       if (!loaded || loaded.deletedAt) {
         setActiveNoteId(null);
@@ -225,7 +232,7 @@ export function App() {
         void quireStorage.saveSettings(nextSettings);
       }
     },
-    [flushPendingSaves, loadLatestNote]
+    [flushPendingSaves, loadLatestNote, showToast]
   );
 
   // Hydrate SQLite/OPFS StorageSyncWorker + WindowLockCoordinator on cold launch
