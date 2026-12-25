@@ -2310,8 +2310,19 @@ export function NoteEditor({
     setPlaybackTimeMs(0);
   };
 
+  // A start (mic permission prompt) or stop (final flush) takes a while. A second tap meanwhile
+  // must not run it again: that would open a second recorder nothing can stop any more.
+  const recordingBusyRef = useRef(false);
+
   const toggleRecording = async () => {
-    const startedSessionId = await onToggleRecording(note.id);
+    if (recordingBusyRef.current) return;
+    recordingBusyRef.current = true;
+    let startedSessionId: string | null = null;
+    try {
+      startedSessionId = await onToggleRecording(note.id);
+    } finally {
+      recordingBusyRef.current = false;
+    }
     if (startedSessionId) {
       // The bar swaps its playback controls for recording ones: audio left running could not be
       // stopped, would be picked up by the mic, and would replay (ghost) the ink being written.
@@ -2322,8 +2333,14 @@ export function NoteEditor({
   };
 
   const stopRecording = async () => {
-    await onStopRecording();
-    setDimCurtain(false);
+    if (recordingBusyRef.current) return;
+    recordingBusyRef.current = true;
+    try {
+      await onStopRecording();
+    } finally {
+      recordingBusyRef.current = false;
+      setDimCurtain(false);
+    }
   };
 
   const handleRenameAudioSession = (sessionId: string, nextName: string) => {

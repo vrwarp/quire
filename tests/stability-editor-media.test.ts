@@ -285,3 +285,31 @@ describe('unreadable recordings', () => {
     expect(button('Play audio')).toBeTruthy();
   });
 });
+
+describe('repeated taps on the recording controls', () => {
+  it('starts and stops only once while the previous tap is still in flight', async () => {
+    let started!: (id: string | null) => void;
+    const onToggleRecording = vi.fn(() => new Promise<string | null>((r) => (started = r)));
+    props.onToggleRecording = onToggleRecording;
+    await mount();
+    button('Record Audio').click();
+    button('Record Audio').click();
+    expect(onToggleRecording).toHaveBeenCalledTimes(1);
+    started(null);
+    await tick();
+
+    let stopped!: () => void;
+    const onStopRecording = vi.fn(() => new Promise<void>((r) => (stopped = r)));
+    props = { ...props, onStopRecording, recordingState: 'recording', recordingNoteId: note.id };
+    draw();
+    await tick();
+    const stop = host.querySelector<HTMLButtonElement>('#btn-stop-recording')!;
+    stop.click();
+    stop.click();
+    expect(onStopRecording).toHaveBeenCalledTimes(1);
+    stopped();
+    await tick();
+    button('Record Audio').click();
+    expect(onToggleRecording).toHaveBeenCalledTimes(2);
+  });
+});
