@@ -152,4 +152,34 @@ describe('ink worker stability', () => {
     send(wetAppend(1, 50));
     expect(canvas.visible()).toEqual([]);
   });
+
+  it('keeps live ink and a lifted selection on screen while audio replay frames stream in', () => {
+    const replayFrame: InkWorkerMessage = {
+      type: 'replay-frame',
+      paperTheme: 'cream',
+      activeStrokes: [],
+      ...camera,
+    };
+    send(wetStart(1));
+    send(wetAppend(1, 30));
+    send(replayFrame);
+    expect(canvas.visible()).toContain(INK);
+    send({ type: 'clear', seq: 1 });
+    expect(canvas.visible()).toEqual([]);
+
+    // Lifted strokes are hidden on the dry layer: wiping them here makes them vanish entirely
+    send(lassoOverlay());
+    send(replayFrame);
+    expect(canvas.visible()).toContain(LIFTED);
+    send({ type: 'clear' });
+    expect(canvas.visible()).toEqual([]);
+  });
+
+  it('does not let a late post-commit clear wipe the lasso selection that followed the stroke', () => {
+    send(wetStart(1));
+    send(lassoOverlay());
+    send({ type: 'clear', seq: 1 });
+    expect(canvas.visible()).toContain(LIFTED);
+    expect(canvas.visible()).not.toContain(INK);
+  });
 });
