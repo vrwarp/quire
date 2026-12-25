@@ -82,7 +82,9 @@ registerRoute(
       exportChunkUrls.includes(url.href)),
   async (options) => {
     const href = options.url.href;
-    await tier2InFlight.get(href);
+    // Loop: several requests can be waiting, and the first to resume may have started a new download.
+    let pending: Promise<unknown> | undefined;
+    while ((pending = tier2InFlight.get(href))) await pending;
     const [response, done] = tier2Strategy.handleAll(options);
     trackTier2(href, done);
     return response;

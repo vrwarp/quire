@@ -171,6 +171,13 @@ describe('Service worker caching tiers', () => {
     expect(sw.fetchMock).toHaveBeenCalledTimes(1);
   });
 
+  it('downloads a Tier-2 file once when several workers ask with no warm-up running', async () => {
+    const sw = await loadServiceWorker(null);
+    const pdfium = `${origin}/quire/assets/pdfium-1.wasm`;
+    await Promise.all([sw.request(pdfium), sw.request(pdfium), sw.request(pdfium)]);
+    expect(sw.fetchMock).toHaveBeenCalledTimes(1);
+  });
+
   it('drops Tier-2 files of earlier releases, but not while an update is pending', async () => {
     const pdfium = `${origin}/quire/assets/pdfium-2.wasm`;
     const old = `${origin}/quire/assets/pdfium-1.wasm`;
