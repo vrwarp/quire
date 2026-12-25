@@ -253,7 +253,7 @@ class QuireStorage {
 
   private openLegacyDB(): Promise<IDBDatabase> {
     if (this.legacyDbPromise) return this.legacyDbPromise;
-    this.legacyDbPromise = new Promise((resolve, reject) => {
+    const opening = new Promise<IDBDatabase>((resolve, reject) => {
       if (typeof indexedDB === 'undefined') {
         reject(new Error('IndexedDB unavailable'));
         return;
@@ -274,10 +274,67 @@ class QuireStorage {
           db.createObjectStore(STORE_META);
         }
       };
-      req.onsuccess = () => resolve(req.result);
-      req.onerror = () => reject(req.error);
+      req.onsuccess = () => {
+        const db = req.result;
+        // iPadOS can kill the IndexedDB server while the app is suspended: reopen on next use
+        db.onclose = () => this.dropLegacyDB(opening);
+        db.onversionchange = () => {
+          db.close();
+          this.dropLegacyDB(opening);
+        };
+        resolve(db);
+      };
+      req.onerror = () => reject(req.error ?? new Error('IndexedDB open failed'));
     });
-    return this.legacyDbPromise;
+    this.legacyDbPromise = opening;
+    opening.catch(() => this.dropLegacyDB(opening));
+    return opening;
+  }
+
+  private dropLegacyDB(opening: Promise<IDBDatabase>): void {
+    if (this.legacyDbPromise === opening) this.legacyDbPromise = null;
+  }
+
+  private async withLegacyTx<T>(
+    storeNames: string | string[],
+    mode: IDBTransactionMode,
+    body: (tx: IDBTransaction, resolve: (value: T) => void) => void
+  ): Promise<T> {
+    let db = await this.openLegacyDB();
+    let tx: IDBTransaction;
+    try {
+      tx = db.transaction(storeNames, mode);
+    } catch (err) {
+      if ((err as DOMException | null)?.name !== 'InvalidStateError') throw err;
+      this.legacyDbPromise = null;
+      db = await this.openLegacyDB();
+      tx = db.transaction(storeNames, mode);
+    }
+    return await new Promise<T>((resolve, reject) => {
+      // Every failure ends in abort; a quota error at commit time fires nothing else
+      tx.onabort = () => reject(tx.error ?? new Error('IndexedDB transaction aborted'));
+      body(tx, resolve);
+    });
+  }
+
+  private writeLegacy(
+    storeNames: string | string[],
+    body: (tx: IDBTransaction) => void
+  ): Promise<void> {
+    return this.withLegacyTx<void>(storeNames, 'readwrite', (tx, resolve) => {
+      tx.oncomplete = () => resolve();
+      body(tx);
+    });
+  }
+
+  private readLegacy<T>(
+    storeName: string,
+    request: (store: IDBObjectStore) => IDBRequest
+  ): Promise<T | undefined> {
+    return this.withLegacyTx<T | undefined>(storeName, 'readonly', (tx, resolve) => {
+      const req = request(tx.objectStore(storeName));
+      req.onsuccess = () => resolve(req.result as T | undefined);
+    });
   }
 
   private callWorker<T>(
@@ -603,12 +660,8 @@ class QuireStorage {
       await this.callWorker('saveBlob', { key, data: bytes }, [bytes.buffer]);
       return;
     }
-    const db = await this.openLegacyDB();
-    await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(STORE_BLOBS, 'readwrite');
+    await this.writeLegacy(STORE_BLOBS, (tx) => {
       tx.objectStore(STORE_BLOBS).put(bytes, key);
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
     });
   }
 
@@ -648,13 +701,7 @@ class QuireStorage {
     if (this.backend === 'sqlite-opfs') {
       return await this.callWorker<Uint8Array | null>('loadBlob', { key });
     }
-    const db = await this.openLegacyDB();
-    return await new Promise<Uint8Array | null>((resolve, reject) => {
-      const tx = db.transaction(STORE_BLOBS, 'readonly');
-      const req = tx.objectStore(STORE_BLOBS).get(key);
-      req.onsuccess = () => resolve((req.result as Uint8Array) ?? null);
-      req.onerror = () => reject(req.error);
-    });
+    return (await this.readLegacy<Uint8Array>(STORE_BLOBS, (store) => store.get(key))) ?? null;
   }
 
   async deleteBlob(key: string): Promise<void> {
@@ -663,12 +710,8 @@ class QuireStorage {
       await this.callWorker('deleteBlob', { key });
       return;
     }
-    const db = await this.openLegacyDB();
-    await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(STORE_BLOBS, 'readwrite');
+    await this.writeLegacy(STORE_BLOBS, (tx) => {
       tx.objectStore(STORE_BLOBS).delete(key);
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
     });
   }
 
@@ -696,12 +739,8 @@ class QuireStorage {
       await this.callWorker('saveNote', { note, dirtyPageIds });
       return;
     }
-    const db = await this.openLegacyDB();
-    await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(STORE_NOTES, 'readwrite');
+    await this.writeLegacy(STORE_NOTES, (tx) => {
       tx.objectStore(STORE_NOTES).put(note);
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
     });
   }
 
@@ -777,13 +816,7 @@ class QuireStorage {
     if (this.backend === 'sqlite-opfs') {
       return await this.callWorker<NoteDocument | null>('loadNote', { noteId });
     }
-    const db = await this.openLegacyDB();
-    return await new Promise<NoteDocument | null>((resolve, reject) => {
-      const tx = db.transaction(STORE_NOTES, 'readonly');
-      const req = tx.objectStore(STORE_NOTES).get(noteId);
-      req.onsuccess = () => resolve((req.result as NoteDocument) ?? null);
-      req.onerror = () => reject(req.error);
-    });
+    return (await this.readLegacy<NoteDocument>(STORE_NOTES, (store) => store.get(noteId))) ?? null;
   }
 
   async loadAllNotes(): Promise<NoteDocument[]> {
@@ -791,13 +824,7 @@ class QuireStorage {
     if (this.backend === 'sqlite-opfs') {
       return await this.callWorker<NoteDocument[]>('loadAllNotes');
     }
-    const db = await this.openLegacyDB();
-    const all = await new Promise<NoteDocument[]>((resolve, reject) => {
-      const tx = db.transaction(STORE_NOTES, 'readonly');
-      const req = tx.objectStore(STORE_NOTES).getAll();
-      req.onsuccess = () => resolve((req.result as NoteDocument[]) ?? []);
-      req.onerror = () => reject(req.error);
-    });
+    const all = (await this.readLegacy<NoteDocument[]>(STORE_NOTES, (store) => store.getAll())) ?? [];
 
     const cutoff = Date.now() - 30 * 24 * 60 * 60 * 1000;
     const expired = all.filter((n) => n.deletedAt && n.deletedAt < cutoff);
@@ -813,12 +840,8 @@ class QuireStorage {
       await this.callWorker('hardDeleteNote', { noteId });
       return;
     }
-    const db = await this.openLegacyDB();
-    await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(STORE_NOTES, 'readwrite');
+    await this.writeLegacy(STORE_NOTES, (tx) => {
       tx.objectStore(STORE_NOTES).delete(noteId);
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
     });
   }
 
@@ -848,12 +871,8 @@ class QuireStorage {
       await this.callWorker('saveFolder', { folder });
       return;
     }
-    const db = await this.openLegacyDB();
-    await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(STORE_FOLDERS, 'readwrite');
+    await this.writeLegacy(STORE_FOLDERS, (tx) => {
       tx.objectStore(STORE_FOLDERS).put(folder);
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
     });
   }
 
@@ -862,13 +881,7 @@ class QuireStorage {
     if (this.backend === 'sqlite-opfs') {
       return await this.callWorker<Folder[]>('loadAllFolders');
     }
-    const db = await this.openLegacyDB();
-    return await new Promise<Folder[]>((resolve, reject) => {
-      const tx = db.transaction(STORE_FOLDERS, 'readonly');
-      const req = tx.objectStore(STORE_FOLDERS).getAll();
-      req.onsuccess = () => resolve((req.result as Folder[]) ?? []);
-      req.onerror = () => reject(req.error);
-    });
+    return (await this.readLegacy<Folder[]>(STORE_FOLDERS, (store) => store.getAll())) ?? [];
   }
 
   async deleteFolder(folderId: string): Promise<void> {
@@ -877,12 +890,8 @@ class QuireStorage {
       await this.callWorker('deleteFolder', { folderId });
       return;
     }
-    const db = await this.openLegacyDB();
-    await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(STORE_FOLDERS, 'readwrite');
+    await this.writeLegacy(STORE_FOLDERS, (tx) => {
       tx.objectStore(STORE_FOLDERS).delete(folderId);
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
     });
   }
 
@@ -892,13 +901,7 @@ class QuireStorage {
       const stored = await this.callWorker<Record<string, unknown> | null>('loadSettings');
       return normalizeLoadedSettings(stored);
     }
-    const db = await this.openLegacyDB();
-    const stored = await new Promise<Record<string, unknown> | undefined>((resolve, reject) => {
-      const tx = db.transaction(STORE_META, 'readonly');
-      const req = tx.objectStore(STORE_META).get('settings');
-      req.onsuccess = () => resolve(req.result as Record<string, unknown> | undefined);
-      req.onerror = () => reject(req.error);
-    });
+    const stored = await this.readLegacy<Record<string, unknown>>(STORE_META, (store) => store.get('settings'));
     return normalizeLoadedSettings(stored);
   }
 
@@ -908,12 +911,8 @@ class QuireStorage {
       await this.callWorker('saveSettings', { settings });
       return;
     }
-    const db = await this.openLegacyDB();
-    await new Promise<void>((resolve, reject) => {
-      const tx = db.transaction(STORE_META, 'readwrite');
+    await this.writeLegacy(STORE_META, (tx) => {
       tx.objectStore(STORE_META).put({ ...settings, settingsVersion: 4 }, 'settings');
-      tx.oncomplete = () => resolve();
-      tx.onerror = () => reject(tx.error);
     });
   }
 }

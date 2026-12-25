@@ -173,3 +173,122 @@ describe('init', () => {
     await expect(quireStorage.init()).resolves.toBeUndefined();
   });
 });
+
+/** Just enough IndexedDB for the fallback path: async requests, commit/abort, connection loss. */
+class FakeIdb {
+  stores: Record<string, Map<string, unknown>> = {
+    notes: new Map(),
+    folders: new Map(),
+    blobs: new Map(),
+    meta: new Map(),
+  };
+  opens = 0;
+  failOpens = 0;
+  abortNextWrite = false;
+  connections: Array<{ closed: boolean; onclose: (() => void) | null }> = [];
+
+  open() {
+    this.opens++;
+    const fail = this.failOpens-- > 0;
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const req: any = { result: null, error: null };
+    setTimeout(() => {
+      if (fail) {
+        req.error = new Error('open failed');
+        req.onerror?.();
+        return;
+      }
+      const conn = {
+        closed: false,
+        onclose: null,
+        close: () => (conn.closed = true),
+        objectStoreNames: { contains: () => true },
+        transaction: (_names: string | string[], mode: string) => {
+          if (conn.closed) throw new DOMException('closing', 'InvalidStateError');
+          return this.begin(mode);
+        },
+      };
+      this.connections.push(conn);
+      req.result = conn;
+      req.onsuccess?.();
+    }, 0);
+    return req;
+  }
+
+  private begin(mode: string) {
+    const ops: Array<() => void> = [];
+    // eslint-disable-next-line @typescript-eslint/no-explicit-any
+    const tx: any = { error: null };
+    const writes: Array<() => void> = [];
+    const request = (op: () => unknown) => {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      const req: any = { result: undefined };
+      ops.push(() => {
+        req.result = op();
+        req.onsuccess?.();
+      });
+      return req;
+    };
+    tx.objectStore = (name: string) => {
+      const map = this.stores[name];
+      return {
+        get: (key: string) => request(() => map.get(key)),
+        getAll: () => request(() => [...map.values()]),
+        getAllKeys: () => request(() => [...map.keys()]),
+        put: (value: { id: string }, key?: string) =>
+          request(() => void writes.push(() => map.set(key ?? value.id, value))),
+        delete: (key: string) => request(() => void writes.push(() => map.delete(key))),
+      };
+    };
+    const step = () => {
+      const op = ops.shift();
+      if (op) {
+        op();
+        setTimeout(step, 0);
+        return;
+      }
+      if (mode === 'readwrite' && this.abortNextWrite) {
+        this.abortNextWrite = false;
+        tx.error = new DOMException('quota', 'QuotaExceededError');
+        tx.onabort?.();
+        return;
+      }
+      writes.forEach((w) => w());
+      tx.oncomplete?.();
+    };
+    setTimeout(step, 0);
+    return tx;
+  }
+}
+
+function useFallback(): FakeIdb {
+  const idb = new FakeIdb();
+  vi.stubGlobal('indexedDB', idb);
+  vi.stubGlobal('Worker', undefined);
+  return idb;
+}
+
+describe('IndexedDB fallback', () => {
+  it('rejects a save whose transaction aborts at commit (quota)', async () => {
+    const idb = useFallback();
+    const { quireStorage } = await freshStorage();
+    idb.abortNextWrite = true;
+    await expect(quireStorage.saveNote(makeNote('n1'))).rejects.toThrow('quota');
+    await quireStorage.saveNote(makeNote('n1'));
+    expect(idb.stores.notes.has('n1')).toBe(true);
+  }, 1500);
+
+  it('reopens after a failed open or a connection lost during suspend', async () => {
+    const idb = useFallback();
+    idb.failOpens = 1;
+    const { quireStorage } = await freshStorage();
+    await expect(quireStorage.saveNote(makeNote('n1'))).rejects.toThrow('open failed');
+    await quireStorage.saveNote(makeNote('n1'));
+    idb.connections[0].closed = true;
+    await quireStorage.saveNote(makeNote('n2'));
+    idb.connections[1].closed = true;
+    idb.connections[1].onclose?.();
+    expect(await quireStorage.loadNote('n2')).not.toBeNull();
+    expect(idb.opens).toBe(4);
+  }, 1500);
+});
