@@ -271,6 +271,18 @@ describe('PageSlot under canvas memory pressure', () => {
     expect(fill).toHaveBeenCalled();
   });
 
+  it('backs off instead of retrying every second while no context is available', async () => {
+    vi.useFakeTimers();
+    contextAvailable = false;
+    await show({ strokes: [stroke('p1', 'pen')] });
+    for (let i = 0; i < 60; i++) {
+      await act(async () => void (await vi.advanceTimersByTimeAsync(1000)));
+    }
+    const attempts = pdfEngine.renderPageTile.mock.calls.length;
+    expect(attempts).toBeGreaterThan(2);
+    expect(attempts).toBeLessThan(10);
+  });
+
   it('repaints highlighter and PDF layers after the browser restores a lost context', async () => {
     await show({ strokes: [stroke('h1')] });
     draws = [];

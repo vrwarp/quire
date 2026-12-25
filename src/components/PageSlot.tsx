@@ -152,11 +152,20 @@ export function PageSlot({
   const pdfTileFailuresRef = useRef(0);
 
   const redrawTimerRef = useRef(0);
+  const redrawAttemptsRef = useRef(0);
   const scheduleRedraw = useCallback(() => {
     window.clearTimeout(redrawTimerRef.current);
-    redrawTimerRef.current = window.setTimeout(() => setRedrawEpoch((n) => n + 1), 1000);
+    // Back off: each retry re-allocates tiles, which only adds to lasting memory pressure
+    const delayMs = Math.min(30_000, 1000 * 2 ** redrawAttemptsRef.current);
+    redrawTimerRef.current = window.setTimeout(() => {
+      redrawAttemptsRef.current++;
+      setRedrawEpoch((n) => n + 1);
+    }, delayMs);
   }, []);
   useEffect(() => () => window.clearTimeout(redrawTimerRef.current), []);
+  useEffect(() => {
+    redrawAttemptsRef.current = 0;
+  }, [zoom, isVisible]);
 
   const paperTheme: PaperTheme = effectivePaperTheme;
   const paperClass =
