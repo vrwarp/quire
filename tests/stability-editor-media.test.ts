@@ -331,3 +331,64 @@ describe('dim curtain', () => {
     expect(curtain()).toBeNull();
   });
 });
+
+describe('lasso selection', () => {
+  it('keeps the lifted ink on the overlay after a zoom, and lets go when undo removes it', async () => {
+    const sent: Array<{ type: string; liftedStrokes?: unknown[]; zoom?: number }> = [];
+    vi.stubGlobal('OffscreenCanvas', class {});
+    vi.stubGlobal(
+      'Worker',
+      class {
+        postMessage(msg: { type: string }) {
+          sent.push(msg);
+        }
+        terminate() {}
+        addEventListener() {}
+        removeEventListener() {}
+      }
+    );
+    (HTMLCanvasElement.prototype as unknown as Record<string, unknown>).transferControlToOffscreen =
+      () => ({});
+    const pageId = note.pages[0].pageId;
+    const points = [50, 60].map((v) => ({ x: v, y: v, pressure: 0.5, tiltX: 0, tiltY: 0, dtMs: 0 }));
+    note.strokesByPage = {
+      [pageId]: [
+        {
+          id: 'str1',
+          pageId,
+          tool: 'pen',
+          color: '#18181b',
+          width: 2,
+          points: points as never,
+          bbox: { minX: 48, minY: 48, maxX: 62, maxY: 62 },
+        },
+      ],
+    };
+    await mount();
+    host.querySelector<HTMLButtonElement>('#tool-lasso')!.click();
+    await tick();
+    const slot = host.querySelector<HTMLElement>(`[data-page-id="${pageId}"]`)!;
+    const fire = (type: string, x: number, y: number) =>
+      slot.dispatchEvent(
+        new PointerEvent(type, { bubbles: true, pointerId: 1, pointerType: 'mouse', clientX: x, clientY: y, buttons: 1 })
+      );
+    fire('pointerdown', 5, 5);
+    fire('pointermove', 60, 5);
+    fire('pointermove', 60, 60);
+    fire('pointermove', 5, 60);
+    fire('pointerup', 5, 60);
+    await tick();
+    expect(host.querySelector('.lasso-actions')).toBeTruthy();
+
+    button('Zoom In').click();
+    await tick(130);
+    const wet = sent.filter((m) => m.type === 'clear' || m.type === 'lasso-overlay');
+    expect(wet[wet.length - 1].type).toBe('lasso-overlay');
+    expect(wet[wet.length - 1].liftedStrokes).toHaveLength(1);
+
+    note = { ...note, strokesByPage: { [pageId]: [] } };
+    draw();
+    await tick(130);
+    expect(host.querySelector('.lasso-actions')).toBeNull();
+  });
+});
