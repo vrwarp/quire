@@ -137,4 +137,29 @@ describe('AudioSyncRecorder stop()', () => {
     expect(onCheckpoint).toHaveBeenCalledTimes(1);
     expect(onCheckpoint.mock.calls[0][1]).toHaveLength(1);
   });
+
+  it('releases the microphone and settles when closing the file fails', async () => {
+    finalize.mockRejectedValue(new Error('disk'));
+    const rec = new AudioSyncRecorder();
+    await rec.start(0, 'n1');
+    await rec.stop();
+    expect(tracks[0].stop).toHaveBeenCalled();
+    expect(rec.recordingState).toBe('idle');
+  });
+
+  it('settles even if the recorder never fires its stop event', async () => {
+    FakeRecorder.emitStop = false;
+    const rec = new AudioSyncRecorder();
+    await rec.start(0, 'n1');
+    vi.useFakeTimers();
+    try {
+      const done = vi.fn();
+      void rec.stop().then(done);
+      await vi.advanceTimersByTimeAsync(10_000);
+      expect(done).toHaveBeenCalled();
+      expect(tracks[0].stop).toHaveBeenCalled();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
 });

@@ -20,6 +20,8 @@ export type RecordingState = 'idle' | 'recording' | 'paused';
 const SILENT_FALLBACK_VIDEO =
   'data:video/mp4;base64,AAAAIGZ0eXBpc29tAAACAGlzb21pc28yYXZjMW1wNDEAAAAIZnJlZQAAAu1tZGF0AAACrgYF//+q3EXpvebZSLeWLNgg2SPu73gyNjQgLSBjb3JlIDE0OCByMjY0MyA1YzY1NzA0IC0gSC4yNjQvTVBFRy00IEFWQyBjb2RlYyAtIENvcHlyaWdodCAyMDAzLTIwMTUgLSBodHRwOi8vd3d3LnZpZGVvbGFuLm9yZy94MjY0Lmh0bWwgLSBvcHRpb25zOiBjYWJhYz0xIHJlZj0zIGRlYmxvY2s9MTowOjAgYW5hbHlzZT0weDM6MHgxMTMgbWU9aGV4IHN1Ym1lPTcgcHN5PTEgcHN5X3JkPTEuMDA6MC4wMCBtaXhlZF9yZWY9MSBtZV9yYW5nZT0xNiBjaHJvbWFfbWU9MSB0cmVsbGlzPTEgOHg4ZGN0PTEgY3FtPTAgZGVhZHpvbmU9MjEsMTEgZmFzdF9wc2tpcD0xIGNocm9tYV9xcF9vZmZzZXQ9LTIgdGhyZWFkcz0xIGxvb2thaGVhZF90aHJlYWRzPTEgc2xpY2VkX3RocmVhZHM9MCBucj0wIGRlY2ltYXRlPTEgaW50ZXJsYWNlZD0wIGJsdXJheV9jb21wYXQ9MCBjb25zdHJhaW5lZF9pbnRyYT0wIGJmcmFtZXM9MyBiX3B5cmFtaWQ9MiBiX2FkYXB0PTEgYl9iaWFzPTAgZGlyZWN0PTEgd2VpZ2h0Yj0xIG9wZW5fZ29wPTAgd2VpZ2h0cD0yIGtleWludD0yNTAga2V5aW50X21pbj0yNSBzY2VuZWN1dD00MCBpbnRyYV9yZWZyZXNoPTAgcmNfbG9va2FoZWFkPTQwIHJjPWNyZiBtYnRyZWU9MSBjcmY9MjMuMCBxY29tcD0wLjYwIHFwbWluPTAgcXBtYXg9NjkgcXBzdGVwPTQgZmlsbGVyPTEgaXBfcmF0aW89MS40MCBhcT0xOjEuMDAAgAAAAW1lAQAA//8=';
 
+const RECORDER_STOP_TIMEOUT_MS = 4000;
+
 const CAPTURE_LOST_MESSAGE =
   'The microphone was disconnected. Stop the recording to save the audio captured so far.';
 
@@ -276,14 +278,18 @@ export class AudioSyncRecorder {
     if (recorder.state !== 'inactive') {
       recorder.stop();
     }
-    // Even an already inactive recorder may still have its last chunk and `stop` event queued
-    await this.recorderStopped;
+    // Even an already inactive recorder may still have its last chunk and `stop` event queued.
+    // Bounded, because WebKit can drop the `stop` event after an audio session interruption.
+    let stopTimer: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([
+      this.recorderStopped,
+      new Promise<void>((resolve) => {
+        stopTimer = setTimeout(resolve, RECORDER_STOP_TIMEOUT_MS);
+      }),
+    ]);
+    clearTimeout(stopTimer);
 
-    await this.pendingFlushChain;
-    if (this.blobKey) {
-      await quireStorage.finalizeBlobStream(this.blobKey);
-    }
-
+    // Release the microphone before touching storage, so a slow or failing disk cannot keep it live
     if (this.visibilityListener && typeof document !== 'undefined') {
       document.removeEventListener('visibilitychange', this.visibilityListener);
       this.visibilityListener = null;
@@ -291,16 +297,28 @@ export class AudioSyncRecorder {
 
     this.stream?.getTracks().forEach((t) => t.stop());
     this.stream = null;
+    await this.releaseWakeLock();
+
+    await this.pendingFlushChain;
+    if (this.blobKey) {
+      try {
+        await quireStorage.finalizeBlobStream(this.blobKey);
+      } catch (err) {
+        // Every chunk was already flushed when it was appended; only closing the handle failed
+        logDiagnostic('error', 'audio', 'Failed to close the audio stream', err);
+      }
+    }
     this.mediaRecorder = null;
     this.state = 'idle';
-    await this.releaseWakeLock();
 
     const finalDuration = Math.round(this.accumulatedMs);
     const finalSegments = [...this.segments];
     if (this.noteId && this.sessionId) {
       await quireStorage
         .updateAudioSessionCheckpoint(this.noteId, this.sessionId, finalDuration, finalSegments)
-        .catch(() => {});
+        .catch((err) => {
+          logDiagnostic('error', 'audio', 'Failed to save the final audio duration', err);
+        });
     }
 
     return {
