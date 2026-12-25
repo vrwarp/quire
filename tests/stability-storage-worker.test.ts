@@ -81,6 +81,7 @@ class FakeDir {
 const pool = {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   db: null as any,
+  opened: 0,
   installFailures: [] as Error[],
   resumeFailures: [] as Error[],
 };
@@ -101,6 +102,7 @@ vi.mock('@sqlite.org/sqlite-wasm', async (importOriginal) => {
           if (failure) throw failure;
           return {
             OpfsSAHPoolDb: function OpfsSAHPoolDb() {
+              pool.opened++;
               pool.db ??= new sqlite3.oo1.DB(':memory:', 'c');
               // Keep the content alive across close(), like a file would
               pool.db.close = () => {};
@@ -192,6 +194,7 @@ beforeEach(async () => {
   fault.onOpen = null;
   fault.onRemove = null;
   pool.db = null;
+  pool.opened = 0;
   pool.installFailures = [];
   pool.resumeFailures = [];
   Object.defineProperty(navigator, 'storage', {
@@ -371,5 +374,21 @@ describe('storage worker: blob streams', () => {
     fault.onWrite = () => 2;
     await expect(rpc('saveBlob', { key: 'pdf', data: new Uint8Array(10) })).rejects.toThrow(/full/i);
     expect(quireDir('blobs').files.has('pdf')).toBe(false);
+  });
+});
+
+describe('storage worker: invalidated database handles', () => {
+  it('reopens the catalog after an I/O error and completes the save', async () => {
+    const failOnce = (owner: { exec: (...a: unknown[]) => unknown }) => {
+      const exec = owner.exec;
+      owner.exec = () => {
+        owner.exec = exec;
+        throw Object.assign(new Error('disk I/O error'), { resultCode: 10 });
+      };
+    };
+    failOnce(pool.db);
+    await rpc('saveNote', { note: note('n1', [page('p1', 'a')]) });
+    expect(pool.opened).toBe(2);
+    expect(await strokeIds('n1', 'p1')).toEqual(['a']);
   });
 });

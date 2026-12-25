@@ -283,7 +283,7 @@ async function retryWhileLocked<T>(acquire: () => Promise<T>): Promise<T> {
 }
 
 function closeAllStreamingHandles(): void {
-  for (const key of [...openAudioHandles.keys()]) {
+  for (const key of openAudioHandles.keys()) {
     try {
       closeStreamingHandle(key);
     } catch {
@@ -1013,13 +1013,51 @@ async function handleRpc(method: string, params: Record<string, unknown> = {}): 
   }
 }
 
+const SQLITE_IOERR = 10;
+
+/** Drops every OPFS handle and opens the catalog again (SQLite rolls back a hot journal itself). */
+async function reopenStorage(): Promise<void> {
+  closeAllStreamingHandles();
+  try {
+    db?.close();
+  } catch {
+    // The connection is unusable either way
+  }
+  db = null;
+  sahPool.pauseVfs();
+  await retryWhileLocked(() => sahPool.unpauseVfs());
+  openCatalogDb();
+}
+
+/**
+ * The browser can invalidate long-lived SyncAccessHandles behind our back (iPadOS suspends the app
+ * and restarts its storage process). SQLite then answers every call with SQLITE_IOERR until the
+ * handles are acquired again, so reopen once and repeat the request.
+ */
+async function runRpc(method: string, params?: Record<string, unknown>): Promise<unknown> {
+  const isLifecycle = method === 'init' || method === 'pause' || method === 'resume';
+  if (isLifecycle || paused || !sahPool) return await handleRpc(method, params);
+  if (!db) await reopenStorage();
+  try {
+    return await handleRpc(method, params);
+  } catch (err) {
+    const { resultCode } = (err ?? {}) as { resultCode?: number };
+    if (resultCode === undefined || (resultCode & 0xff) !== SQLITE_IOERR) throw err;
+    console.warn(`Storage I/O error during ${method}: reopening the catalog`, err);
+    await reopenStorage();
+    // The chunk itself is in the file already: appending it twice would corrupt the audio
+    if (method === 'appendBlobChunk') throw err;
+    return await handleRpc(method, params);
+  }
+}
+
 let rpcQueue: Promise<void> = Promise.resolve();
 
 self.onmessage = (ev: MessageEvent<StorageRpcRequest>) => {
   const { id, method, params } = ev.data;
   rpcQueue = rpcQueue.then(async () => {
     try {
-      const result = await handleRpc(method, params);
+      const result = await runRpc(method, params);
       const transfer: Transferable[] = [];
       if (result instanceof Uint8Array && result.byteLength > 0) {
         transfer.push(result.buffer);
