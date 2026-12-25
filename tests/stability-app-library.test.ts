@@ -178,6 +178,43 @@ describe('App library stability', () => {
     expect(storage.hardDeleteNote).toHaveBeenCalledTimes(1);
   });
 
+  it('also waits for an import that started while a permanent delete was waiting', async () => {
+    const note = makeNote('Trash me');
+    db.set(note.id, { ...note, deletedAt: Date.now() });
+    await mount();
+    const first = deferred<unknown>();
+    const second = deferred<unknown>();
+    const done = { kind: 'full-library', importedNotes: [], conflictCopies: [], importedFolders: [] };
+    archive.importQuireArchive.mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise);
+    pick(fileOf('one.quire'));
+    await settle();
+    button('Recently Deleted').click();
+    await settle();
+    button('Permanently delete').click();
+    await settle();
+    button('Delete Forever').click();
+    pick(fileOf('two.quire'));
+    await settle();
+    first.resolve(done);
+    await settle(40);
+    expect(storage.hardDeleteNote).not.toHaveBeenCalled();
+    second.resolve(done);
+    await settle(60);
+    expect(storage.hardDeleteNote).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps the PDF bytes when the save failed after the note was already written', async () => {
+    await mount();
+    pdf.importPdfBytes.mockImplementation(async () => importedPdf('b5'));
+    storage.saveNote.mockImplementationOnce(async (n: NoteDocument) => {
+      db.set(n.id, n);
+      throw new Error('disk full');
+    });
+    pick(fileOf('deck.pdf'));
+    await settle(40);
+    expect(storage.deleteBlob).not.toHaveBeenCalled();
+  });
+
   it('keeps a note listed when its permanent delete fails', async () => {
     const note = makeNote('Stubborn');
     db.set(note.id, { ...note, deletedAt: Date.now() });
