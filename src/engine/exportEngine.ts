@@ -225,6 +225,8 @@ export async function exportNoteToVectorPdf(
   });
 }
 
+const MAX_PNG_PIXELS = 16_000_000;
+
 /**
  * Exports a single page as a crisp 2x Retina PNG Blob (FR-SYN-03).
  */
@@ -235,7 +237,8 @@ export async function exportPageToPng(
 ): Promise<Blob> {
   const desc = note.pages[pageIndex];
   if (!desc) throw new Error('Invalid page index');
-  const scale = 2;
+  // iOS silently draws nothing on canvases above 16.7 MP, so large pages (A0 posters, plans) use < 2x
+  const scale = Math.min(2, Math.sqrt(MAX_PNG_PIXELS / (desc.widthPt * desc.heightPt)));
   const w = Math.round(desc.widthPt * scale);
   const h = Math.round(desc.heightPt * scale);
 
@@ -344,9 +347,11 @@ export async function exportPageToPng(
     ctx.restore();
   }
 
-  return await new Promise<Blob>((resolve, reject) => {
-    canvas.toBlob((blob) => (blob ? resolve(blob) : reject(new Error('PNG export failed'))), 'image/png');
-  });
+  const png = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/png'));
+  // WebKit keeps canvas backing stores until GC and stops allocating at its total canvas budget
+  for (const c of [canvas, hlCanvas, penCanvas]) c.width = c.height = 0;
+  if (!png) throw new Error('PNG export failed');
+  return png;
 }
 
 /**
