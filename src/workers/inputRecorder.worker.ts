@@ -125,12 +125,19 @@ async function initOpfs(): Promise<void> {
     if (opfsRecords > MAX_RETAINED_RECORDS) trimOpfsTo(OPFS_TRIM_TO_RECORDS);
 
     // If any compressed segments accumulated while OPFS was initializing, flush them to OPFS
-    while (compressedSegments.length > 0) {
-      const seg = compressedSegments[0];
-      writeToOpfs(gunzipSync(seg.gz), seg.count);
-      compressedSegments.shift();
-      compressedRecords -= seg.count;
-      compressedBytes -= seg.gz.byteLength;
+    try {
+      while (compressedSegments.length > 0) {
+        const seg = compressedSegments[0];
+        writeToOpfs(gunzipSync(seg.gz), seg.count);
+        compressedSegments.shift();
+        compressedRecords -= seg.count;
+        compressedBytes -= seg.gz.byteLength;
+      }
+    } catch {
+      // Disk full: the rest stays in RAM and the saved trace stays readable
+      opfsWritable = false;
+      backend = 'memory-compressed';
+      handle.truncate(opfsRecords * RECORD_BYTES);
     }
   } catch {
     // Release the exclusive lock, otherwise nothing can open the file until this worker dies

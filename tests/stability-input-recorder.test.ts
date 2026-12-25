@@ -200,6 +200,21 @@ describe('input recorder worker', () => {
     expect(stats.retainedRecords).toBe(CHUNK_CAPACITY + 2);
   });
 
+  it('keeps the saved trace when the disk is full as staged records are moved into it', async () => {
+    const saved = new FakeHandle(new Uint8Array(makeRecords(CHUNK_CAPACITY)));
+    saved.quotaBytes = saved.getSize();
+    let open!: () => void;
+    const opened = new Promise<void>((resolve) => (open = resolve));
+    const w = await startWorker(() => opened.then(() => saved));
+    // More than one 4,096-record block, so a RAM segment exists before the file opens
+    for (let i = 0; i < 9; i++) {
+      await w.send({ type: 'chunk', buffer: makeRecords(CHUNK_CAPACITY), count: CHUNK_CAPACITY });
+    }
+    open();
+    expect((await w.stats()).retainedRecords).toBe(10 * CHUNK_CAPACITY);
+    expect(await w.exportIds()).toHaveLength(10 * CHUNK_CAPACITY);
+  });
+
   it('answers an export that fails instead of leaving the caller waiting', async () => {
     const handle = new FakeHandle();
     const w = await startWorker(async () => handle);
