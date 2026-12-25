@@ -1329,7 +1329,13 @@ export function NoteEditor({
   }, [performUndo, performRedo]);
 
   const mutatePageStrokes = useCallback(
-    (pageId: string, updater: (prev: VectorStroke[]) => VectorStroke[], label: string) => {
+    (
+      pageId: string,
+      updater: (prev: VectorStroke[]) => VectorStroke[],
+      label: string,
+      /** Set when `updater` only appends this stroke: undo then keeps it, not two page snapshots. */
+      appended?: VectorStroke
+    ) => {
       const before = noteRef.current.strokesByPage[pageId] ?? [];
       const after = updater(before);
       const apply = (list: VectorStroke[]) => {
@@ -1397,6 +1403,16 @@ export function NoteEditor({
         }
       };
       apply(after);
+      if (appended) {
+        const others = () =>
+          (noteRef.current.strokesByPage[pageId] ?? []).filter((s) => s.id !== appended.id);
+        pushCommand({
+          description: label,
+          undo: () => apply(others()),
+          redo: () => apply([...others(), appended]),
+        });
+        return;
+      }
       pushCommand({
         description: label,
         undo: () => apply(before),
@@ -2259,7 +2275,7 @@ export function NoteEditor({
       endAudioMs,
     };
 
-    mutatePageStrokes(page.pageId, (prev) => [...prev, committed], 'Add stroke');
+    mutatePageStrokes(page.pageId, (prev) => [...prev, committed], 'Add stroke', committed);
 
     // Clear Wet OffscreenCanvas in a post-rAF macrotask strictly AFTER WebKit flushes the Dry CommitLayerTree
     window.requestAnimationFrame(() => {
