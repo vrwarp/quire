@@ -219,4 +219,16 @@ describe('AudioSyncRecorder start()', () => {
     expect(tracks[0].stop).toHaveBeenCalled();
     expect(rec.recordingState).toBe('idle');
   });
+
+  it('opens the microphone only once when start is tapped twice', async () => {
+    const first = new AudioSyncRecorder();
+    const second = new AudioSyncRecorder();
+    const starting = first.start(0, 'n1');
+    await expect(second.start(0, 'n1')).rejects.toThrow('already in progress');
+    await starting;
+    expect(tracks).toHaveLength(1);
+    await first.stop();
+    await second.start(0, 'n1');
+    await second.stop();
+  });
 });

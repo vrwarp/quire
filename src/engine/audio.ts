@@ -27,6 +27,9 @@ const MAX_FLUSH_FAILURES = 3;
 const CAPTURE_LOST_MESSAGE =
   'The microphone was disconnected. Stop the recording to save the audio captured so far.';
 
+/** The recorder holding (or requesting) the microphone; a second one would leak a live mic. */
+let micOwner: AudioSyncRecorder | null = null;
+
 export class AudioSyncRecorder {
   private mediaRecorder: MediaRecorder | null = null;
   private stream: MediaStream | null = null;
@@ -97,9 +100,12 @@ export class AudioSyncRecorder {
     if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === 'undefined') {
       throw new Error('Microphone access is unavailable in this browser context.');
     }
+    if (micOwner) throw new Error('A recording is already in progress.');
+    micOwner = this;
     try {
       return await this.startCapture(existingSessionCount, noteId);
     } catch (err) {
+      micOwner = null;
       // e.g. MediaRecorder rejected the format after the mic was granted: do not leave it live
       if (this.visibilityListener) {
         document.removeEventListener('visibilitychange', this.visibilityListener);
@@ -340,6 +346,7 @@ export class AudioSyncRecorder {
 
     this.stream?.getTracks().forEach((t) => t.stop());
     this.stream = null;
+    if (micOwner === this) micOwner = null;
     await this.releaseWakeLock();
 
     await this.pendingFlushChain;
