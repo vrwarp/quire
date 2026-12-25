@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'preact/hooks';
+import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
 import {
   ArrowDown,
   ArrowUp,
@@ -36,6 +36,7 @@ import {
   buildDiagnosticsReport,
   clearDiagnostics,
   getDiagnostics,
+  logDiagnostic,
 } from '../engine/diagnostics';
 import { inputTraceRecorder } from '../engine/inputRecorder';
 import { MULTI_FINGER_TAP_MAX_MS } from '../engine/inputRouter';
@@ -145,9 +146,14 @@ export function WelcomeSheet({
 /* ============================================================================
    2. Page Manager Modal (CUJ 3 / FR-PDF-04 / FR-INK-07) with Cached Thumbnails
    ============================================================================ */
+/** The opener's page index is a snapshot: pages can be deleted while a modal is up. */
+function clampPageIndex(index: number, pageCount: number): number {
+  return Math.max(0, Math.min(index, pageCount - 1));
+}
+
 export function PageManagerModal({
   note,
-  activePageIndex,
+  activePageIndex: openedAtIndex,
   onClose,
   onJumpToPage,
   onInsertPageAfter,
@@ -171,6 +177,7 @@ export function PageManagerModal({
     applyToAll: boolean
   ) => void;
 }) {
+  const activePageIndex = clampPageIndex(openedAtIndex, note.pages.length);
   const [newTpl, setNewTpl] = useState<PaperTemplate>('lined');
   const [newTheme, setNewTheme] = useState<PaperTheme>('cream');
   const [thumbUrls, setThumbUrls] = useState<Record<string, string>>({});
@@ -178,12 +185,18 @@ export function PageManagerModal({
   useEffect(() => {
     let active = true;
     void (async () => {
+      const pages = note.pages.slice(0, 60);
+      for (const p of pages) {
+        if (!getCachedThumbUrl(p.pageId)) await loadThumbUrl(p.pageId);
+        if (!active) return;
+      }
+      // Read the URLs only now: regenerating a thumbnail during the loads revokes its old URL.
       const next: Record<string, string> = {};
-      for (const p of note.pages.slice(0, 60)) {
-        const url = getCachedThumbUrl(p.pageId) ?? (await loadThumbUrl(p.pageId));
+      for (const p of pages) {
+        const url = getCachedThumbUrl(p.pageId);
         if (url) next[p.pageId] = url;
       }
-      if (active) setThumbUrls(next);
+      setThumbUrls(next);
     })();
     return () => {
       active = false;
@@ -305,6 +318,13 @@ export function PageManagerModal({
                     <img
                       src={thumbUrl}
                       alt={`Page ${idx + 1} preview`}
+                      onError={() =>
+                        setThumbUrls((prev) => {
+                          const next = { ...prev };
+                          delete next[p.pageId];
+                          return next;
+                        })
+                      }
                       style={{
                         position: 'absolute',
                         inset: 0,
@@ -391,7 +411,7 @@ export function PageManagerModal({
    ============================================================================ */
 export function ExportModal({
   note,
-  activePageIndex,
+  activePageIndex: openedAtIndex,
   onClose,
   onToast,
 }: {
@@ -400,11 +420,15 @@ export function ExportModal({
   onClose: () => void;
   onToast: (msg: string) => void;
 }) {
+  const activePageIndex = clampPageIndex(openedAtIndex, note.pages.length);
   const [includeBg, setIncludeBg] = useState(true);
   const [rangeMode, setRangeMode] = useState<'all' | 'current' | 'custom'>('all');
   const [customRange, setCustomRange] = useState(`1-${note.pages.length}`);
   const [busy, setBusy] = useState(false);
   const [progress, setProgress] = useState<{ pct: number; label: string } | null>(null);
+  // Exports keep running after the sheet closes; a finished one must not close a sheet opened since.
+  const openRef = useRef(true);
+  useLayoutEffect(() => () => void (openRef.current = false), []);
   const canShareFiles =
     typeof navigator !== 'undefined' && typeof navigator.share === 'function';
 
@@ -412,14 +436,15 @@ export function ExportModal({
     if (rangeMode === 'all') return note.pages.map((_, i) => i);
     if (rangeMode === 'current') return [activePageIndex];
     const indices = new Set<number>();
-    for (const part of customRange.split(',')) {
+    // Smart punctuation and pasted text use en/em dashes: "1–10" must not export page 1 alone.
+    for (const part of customRange.replace(/[\u2010-\u2015\u2212]/g, '-').split(',')) {
       const trimmed = part.trim();
       if (trimmed.includes('-')) {
         const [a, b] = trimmed.split('-').map((n) => parseInt(n.trim(), 10));
         if (!Number.isNaN(a) && !Number.isNaN(b)) {
-          for (let i = Math.min(a, b); i <= Math.max(a, b); i++) {
-            if (i >= 1 && i <= note.pages.length) indices.add(i - 1);
-          }
+          // Clamp before iterating: "1-999999999" must not spin the main thread.
+          const last = Math.min(Math.max(a, b), note.pages.length);
+          for (let i = Math.max(Math.min(a, b), 1); i <= last; i++) indices.add(i - 1);
         }
       } else {
         const n = parseInt(trimmed, 10);
@@ -441,9 +466,10 @@ export function ExportModal({
         pageIndices: parseRange(),
         onProgress: (pct, label) => setProgress({ pct, label }),
       });
-      await shareOrDownloadFile(bytes, `${safeName}.pdf`, 'application/pdf', preferShare);
+      const outcome: string = await shareOrDownloadFile(bytes, `${safeName}.pdf`, 'application/pdf', preferShare);
+      if (outcome === 'cancelled') return; // share sheet dismissed: nothing was saved
       onToast(`Exported crisp Vector PDF (${(bytes.byteLength / 1024).toFixed(1)} KB)`);
-      onClose();
+      if (openRef.current) onClose();
     } catch (err) {
       onToast(`PDF export failed: ${(err as Error).message}`);
     } finally {
@@ -458,9 +484,10 @@ export function ExportModal({
     try {
       const { exportPageToPng, shareOrDownloadFile } = await import('../engine/exportEngine');
       const blob = await exportPageToPng(note, activePageIndex, includeBg);
-      await shareOrDownloadFile(blob, `${safeName}_page_${activePageIndex + 1}.png`, 'image/png', preferShare);
+      const outcome: string = await shareOrDownloadFile(blob, `${safeName}_page_${activePageIndex + 1}.png`, 'image/png', preferShare);
+      if (outcome === 'cancelled') return; // share sheet dismissed: nothing was saved
       onToast(`Exported Page ${activePageIndex + 1} as 2x PNG`);
-      onClose();
+      if (openRef.current) onClose();
     } catch (err) {
       onToast(`PNG export failed: ${(err as Error).message}`);
     } finally {
@@ -475,9 +502,10 @@ export function ExportModal({
     try {
       const { exportNoteToQuireBundle, shareOrDownloadFile } = await import('../engine/exportEngine');
       const bytes = await exportNoteToQuireBundle(note, (pct, label) => setProgress({ pct, label }));
-      await shareOrDownloadFile(bytes, `${safeName}.quire`, 'application/zip', preferShare);
+      const outcome: string = await shareOrDownloadFile(bytes, `${safeName}.quire`, 'application/zip', preferShare);
+      if (outcome === 'cancelled') return; // share sheet dismissed: nothing was saved
       onToast(`Exported lossless .quire archive (${(bytes.byteLength / 1024).toFixed(1)} KB)`);
-      onClose();
+      if (openRef.current) onClose();
     } catch (err) {
       onToast(`.quire export failed: ${(err as Error).message}`);
     } finally {
@@ -645,6 +673,12 @@ function formatBytes(bytes: number): string {
   return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
 }
 
+// iPad Safari asks before it reads a blob download; revoking while that prompt is up fails the save.
+const DOWNLOAD_URL_TTL_MS = 60_000;
+
+// A restore outlives the sheet that started it, so a reopened Settings must still see it running.
+let restoreJob: Promise<void> | null = null;
+
 export function SettingsModal({
   settings,
   storageHealth,
@@ -668,7 +702,8 @@ export function SettingsModal({
   onPickLocalBackupFolder: () => Promise<void>;
   onClose: () => void;
 }) {
-  const [busy, setBusy] = useState(false);
+  const [busy, setBusy] = useState(restoreJob !== null);
+  const [restoreError, setRestoreError] = useState<string | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [traceBusy, setTraceBusy] = useState(false);
   const [traceStats, setTraceStats] = useState<InputRecorderStats | null>(null);
@@ -692,6 +727,26 @@ export function SettingsModal({
     };
   }, [settings.recordInputTrace]);
 
+  // Layout effect: a passive one runs after paint, and a job that settles before then would be missed.
+  useLayoutEffect(() => {
+    void restoreJob?.finally(() => setBusy(false));
+  }, []);
+
+  const handleRestore = (file: File) => {
+    setBusy(true);
+    setRestoreError(null);
+    const job = onImportFullBackup(file)
+      .catch((err: unknown) => {
+        logDiagnostic('error', 'import', 'Could not read backup file', err);
+        setRestoreError(`Restore failed: ${(err as Error).message}`);
+      })
+      .finally(() => {
+        restoreJob = null;
+        setBusy(false);
+      });
+    restoreJob = job;
+  };
+
   const handleDownloadDiag = () => {
     const json = buildDiagnosticsReport({ storageHealth, inputTraceStats: traceStats });
     const blob = new Blob([json], { type: 'application/json' });
@@ -702,7 +757,7 @@ export function SettingsModal({
     document.body.appendChild(a);
     a.click();
     a.remove();
-    window.setTimeout(() => URL.revokeObjectURL(url), 4000);
+    window.setTimeout(() => URL.revokeObjectURL(url), DOWNLOAD_URL_TTL_MS);
   };
 
   const handleDownloadInputTrace = async () => {
@@ -720,7 +775,7 @@ export function SettingsModal({
       document.body.appendChild(a);
       a.click();
       a.remove();
-      window.setTimeout(() => URL.revokeObjectURL(url), 4000);
+      window.setTimeout(() => URL.revokeObjectURL(url), DOWNLOAD_URL_TTL_MS);
       const nextStats = await inputTraceRecorder.getStats();
       if (nextStats) setTraceStats(nextStats);
     } finally {
@@ -1014,7 +1069,12 @@ export function SettingsModal({
 
               <label
                 class="btn-secondary"
-                style={{ cursor: 'pointer', fontSize: '12.5px', textAlign: 'center' }}
+                style={{
+                  cursor: busy ? 'default' : 'pointer',
+                  opacity: busy ? 0.5 : undefined,
+                  fontSize: '12.5px',
+                  textAlign: 'center',
+                }}
               >
                 <Upload size={15} /> Restore / Merge .quire Backup (Conflict-Safe)
                 <input
@@ -1022,16 +1082,26 @@ export function SettingsModal({
                   type="file"
                   accept=".quire,application/zip"
                   style={{ display: 'none' }}
+                  disabled={busy}
                   onChange={(e) => {
                     const file = (e.target as HTMLInputElement).files?.[0];
-                    if (file) {
-                      setBusy(true);
-                      void onImportFullBackup(file).finally(() => setBusy(false));
+                    if (file && !restoreJob) {
+                      // The picker also offers .zip, but importing goes by the file name.
+                      handleRestore(
+                        /\.(quire|pdf)$/i.test(file.name)
+                          ? file
+                          : new File([file], `${file.name}.quire`, { type: file.type })
+                      );
                     }
                     (e.target as HTMLInputElement).value = '';
                   }}
                 />
               </label>
+              {restoreError && (
+                <div role="alert" style={{ fontSize: '12px', color: 'var(--danger)' }}>
+                  {restoreError}
+                </div>
+              )}
 
               {settings.backup.lastBackupAt && (
                 <div style={{ fontSize: '11.5px', color: 'var(--text-secondary)' }}>
@@ -1158,6 +1228,7 @@ export function SettingsModal({
                   type="button"
                   class="btn-primary"
                   style={{ fontSize: '12px', padding: '5px 10px', flex: 1 }}
+                  disabled={busy} // applying reloads the page and would cut a backup/restore short
                   onClick={onApplyPwaUpdate}
                 >
                   <RefreshCw size={13} /> Update Quire Now
@@ -1253,10 +1324,11 @@ export function PasswordModal({
 }: {
   fileName: string;
   errorMessage?: string | null;
-  onSubmit: (password: string) => void;
+  onSubmit: (password: string) => void | Promise<void>;
   onCancel: () => void;
 }) {
   const [password, setPassword] = useState('');
+  const [unlocking, setUnlocking] = useState(false);
 
   return (
     <div class="modal-backdrop" role="dialog" aria-modal="true" aria-labelledby="pw-modal-title">
@@ -1281,7 +1353,10 @@ export function PasswordModal({
         <form
           onSubmit={(e) => {
             e.preventDefault();
-            onSubmit(password);
+            // Unlock + import takes seconds: a second submit would import the PDF twice.
+            if (unlocking) return;
+            setUnlocking(true);
+            void Promise.resolve(onSubmit(password)).finally(() => setUnlocking(false));
           }}
           style={{ display: 'flex', flexDirection: 'column', gap: '10px' }}
         >
@@ -1304,8 +1379,13 @@ export function PasswordModal({
             <button type="button" class="btn-secondary" onClick={onCancel}>
               Cancel
             </button>
-            <button id="btn-submit-pdf-password" type="submit" class="btn-primary">
-              Unlock &amp; Import
+            <button
+              id="btn-submit-pdf-password"
+              type="submit"
+              class="btn-primary"
+              disabled={unlocking}
+            >
+              {unlocking ? 'Unlocking…' : <>Unlock &amp; Import</>}
             </button>
           </div>
         </form>
