@@ -294,7 +294,16 @@ function closeAllStreamingHandles(): void {
   openAudioHandles.clear();
 }
 
+/** The search index is derived data: damage to it must never fail the save of a note. */
 function rebuildNoteFts(noteId: string): void {
+  try {
+    writeNoteFts(noteId);
+  } catch (err) {
+    console.warn(`Search index update failed for note ${noteId}`, err);
+  }
+}
+
+function writeNoteFts(noteId: string): void {
   const row = db.selectObject(
     `SELECT n.title, n.tags_json, n.folder_id, f.name AS folder_name
      FROM notes n
@@ -734,16 +743,21 @@ async function handleRpc(method: string, params: Record<string, unknown> = {}): 
     case 'saveNote': {
       const note = params.note as NoteDocument;
       const dirtyPageIds = params.dirtyPageIds as string[] | undefined;
-      await handleRpc('saveNoteMetadata', { summary: note });
+      // One failing step must not discard the ink of the remaining pages: callers do not resend it
+      const failures: unknown[] = [];
       // Pages with stored content (page_index only keeps rows of non-empty pages). A full save must
       // also write those that are empty now, or erased ink comes back on the next load.
-      const storedPageIds = new Set(
-        (
-          db.selectObjects('SELECT page_id FROM page_index WHERE note_id = ?', [note.id]) as Array<{
-            page_id: string;
-          }>
-        ).map((r) => r.page_id)
-      );
+      const storedPageIds = new Set<string>();
+      try {
+        await handleRpc('saveNoteMetadata', { summary: note });
+        const stored: Array<{ page_id: string }> = db.selectObjects(
+          'SELECT page_id FROM page_index WHERE note_id = ?',
+          [note.id]
+        );
+        for (const r of stored) storedPageIds.add(r.page_id);
+      } catch (err) {
+        failures.push(err);
+      }
       const targetPages =
         dirtyPageIds && dirtyPageIds.length > 0
           ? note.pages.filter((p) => dirtyPageIds.includes(p.pageId))
@@ -755,19 +769,24 @@ async function handleRpc(method: string, params: Record<string, unknown> = {}): 
                 (note.strokesByPage[p.pageId] !== undefined && storedPageIds.has(p.pageId))
             );
       for (const p of targetPages) {
-        await savePagePayload(
-          note.id,
-          {
-            pageId: p.pageId,
-            strokes: note.strokesByPage[p.pageId] ?? [],
-            textBoxes: note.textBoxesByPage[p.pageId] ?? [],
-            images: note.imagesByPage[p.pageId] ?? [],
-          },
-          !dirtyPageIds,
-          true
-        );
+        try {
+          await savePagePayload(
+            note.id,
+            {
+              pageId: p.pageId,
+              strokes: note.strokesByPage[p.pageId] ?? [],
+              textBoxes: note.textBoxesByPage[p.pageId] ?? [],
+              images: note.imagesByPage[p.pageId] ?? [],
+            },
+            !dirtyPageIds,
+            true
+          );
+        } catch (err) {
+          failures.push(err);
+        }
       }
       rebuildNoteFts(note.id);
+      if (failures.length > 0) throw failures[0];
       return true;
     }
 

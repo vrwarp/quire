@@ -282,6 +282,22 @@ describe('storage worker: saveNote', () => {
     expect(await strokeIds('n1', 'p1')).toEqual([]);
     expect(await strokeIds('n1', 'p2')).toEqual(['b']);
   });
+
+  it('saves the remaining pages when one page fails, and still reports the failure', async () => {
+    fault.onOpen = (name) => {
+      if (name === 'p1.wal') throw named('UnknownError');
+    };
+    const doc = note('n1', [page('p1', 'a'), page('p2', 'b')]);
+    await expect(rpc('saveNote', { note: doc, dirtyPageIds: ['p1', 'p2'] })).rejects.toThrow();
+    fault.onOpen = null;
+    expect(await strokeIds('n1', 'p2')).toEqual(['b']);
+  });
+
+  it('saves ink even when the search index is broken', async () => {
+    pool.db.exec('DROP TABLE notes_fts');
+    await rpc('saveNote', { note: note('n1', [page('p1', 'a')]) });
+    expect(await strokeIds('n1', 'p1')).toEqual(['a']);
+  });
 });
 
 describe('storage worker: blob GC and permanent deletion', () => {
