@@ -714,14 +714,18 @@ export function generateOrderKey(prev?: string | null, next?: string | null): st
  * replaced on the very next frame by true 240 Hz Apple Pencil samples.
  */
 export class StylusKinematicPredictor {
-  private history: Array<{ x: number; y: number; pressure: number; tMs: number }> = [];
+  // Only the previous sample feeds the estimator, so keep it in fields: this runs per 240 Hz sample
+  private sampleCount = 0;
+  private prevX = 0;
+  private prevY = 0;
+  private prevT = 0;
   private vx = 0;
   private vy = 0;
   private ax = 0;
   private ay = 0;
 
   reset(): void {
-    this.history.length = 0;
+    this.sampleCount = 0;
     this.vx = 0;
     this.vy = 0;
     this.ax = 0;
@@ -729,14 +733,12 @@ export class StylusKinematicPredictor {
   }
 
   pushSample(pt: StrokePoint, tMs: number): void {
-    const n = this.history.length;
-    if (n > 0) {
-      const prev = this.history[n - 1];
-      const dt = Math.max(2.5, tMs - prev.tMs);
-      const instVx = (pt.x - prev.x) / dt;
-      const instVy = (pt.y - prev.y) / dt;
+    if (this.sampleCount > 0) {
+      const dt = Math.max(2.5, tMs - this.prevT);
+      const instVx = (pt.x - this.prevX) / dt;
+      const instVy = (pt.y - this.prevY) / dt;
 
-      if (n === 1) {
+      if (this.sampleCount === 1) {
         this.vx = instVx;
         this.vy = instVy;
       } else {
@@ -751,10 +753,10 @@ export class StylusKinematicPredictor {
       }
     }
 
-    this.history.push({ x: pt.x, y: pt.y, pressure: pt.pressure, tMs });
-    if (this.history.length > 6) {
-      this.history.shift();
-    }
+    this.prevX = pt.x;
+    this.prevY = pt.y;
+    this.prevT = tMs;
+    this.sampleCount++;
   }
 
   predict(
@@ -762,7 +764,7 @@ export class StylusKinematicPredictor {
     nativePredicted: StrokePoint[],
     lookaheadMs: number
   ): StrokePoint[] {
-    if (lookaheadMs <= 0 || this.history.length < 2) {
+    if (lookaheadMs <= 0 || this.sampleCount < 2) {
       return nativePredicted;
     }
 
