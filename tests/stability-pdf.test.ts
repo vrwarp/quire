@@ -124,6 +124,15 @@ describe('pdf.worker (real PDFium)', () => {
     expect(await call('inspectAndUnlock', { bytes: empty })).toMatchObject({ ok: false });
   });
 
+  it('rejects a damaged PDF that claims a million pages', async () => {
+    const bytes = new TextEncoder().encode(
+      '%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n' +
+        '2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1000000>>endobj\n' +
+        '3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 100 100]>>endobj\ntrailer<</Root 1 0 R>>\n'
+    );
+    expect(await call('inspectAndUnlock', { bytes })).toMatchObject({ ok: false });
+  });
+
   it('retries the PDFium load after a failed fetch', async () => {
     fetchMock.mockRejectedValueOnce(new TypeError('offline'));
     const doc = await PDFDocument.create();

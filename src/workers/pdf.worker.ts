@@ -54,6 +54,8 @@ interface OpenDocEntry {
 let pdfiumPromise: Promise<WrappedPdfiumModule> | null = null;
 const openDocs = new Map<string, OpenDocEntry>();
 const MAX_OPEN_DOCS = 2;
+/** PDFium reports the file's own /Count, which a damaged PDF can overstate by orders of magnitude. */
+const MAX_IMPORT_PAGES = 20_000;
 /** iPadOS refuses canvases above 16,777,216 px, and larger rasters risk exhausting WASM memory. */
 const MAX_TILE_PIXELS = 4096 * 4096;
 
@@ -206,6 +208,9 @@ async function handleRequest(
     try {
       const pageCount = mod.FPDF_GetPageCount(docPtr);
       if (pageCount <= 0) throw new Error('This PDF has no pages.');
+      if (pageCount > MAX_IMPORT_PAGES) {
+        throw new Error(`This PDF is damaged or too large (${pageCount} pages).`);
+      }
       const dims: Array<{ widthPt: number; heightPt: number }> = [];
       const wPtr = mod.pdfium.wasmExports.malloc(8);
       const hPtr = mod.pdfium.wasmExports.malloc(8);
