@@ -132,6 +132,8 @@ export function App() {
   activeNoteRef.current = activeNote;
   const settingsRef = useRef<AppSettings>(settings);
   settingsRef.current = settings;
+  const filterRef = useRef<LibraryFilter>(filter);
+  filterRef.current = filter;
   const noteSummariesRef = useRef<NoteSummary[]>(noteSummaries);
   noteSummariesRef.current = noteSummaries;
   const storageHealthRef = useRef<StorageHealth | null>(null);
@@ -714,21 +716,23 @@ export function App() {
     window.history.replaceState({ noteId: firstNote.id }, '', `#/note/${firstNote.id}`);
   };
 
-  const handleCreateNote = () => {
-    const targetFolder = filter.kind === 'folder' ? filter.folderId : null;
-    const fresh = createNewNote(settings, targetFolder);
+  const handleCreateNote = useCallback(() => {
+    const currentFilter = filterRef.current;
+    const targetFolder = currentFilter.kind === 'folder' ? currentFilter.folderId : null;
+    const fresh = createNewNote(settingsRef.current, targetFolder);
     persistNote(fresh, undefined, true);
     setActiveNoteId(fresh.id);
     setActiveNote(fresh);
     setSidebarCollapsed(true);
     window.history.pushState({ noteId: fresh.id }, '', `#/note/${fresh.id}`);
-    updateSettings({ ...settings, lastOpenedNoteId: fresh.id });
-  };
+    updateSettings({ ...settingsRef.current, lastOpenedNoteId: fresh.id });
+  }, [persistNote, updateSettings]);
 
   const finalizePdfImport = useCallback(
     async (bytes: Uint8Array, fileName: string, password?: string) => {
+      const importFilter = filterRef.current;
       const result = await pdfEngine.importPdfBytes(bytes, fileName, password);
-      const targetFolder = filter.kind === 'folder' ? filter.folderId : null;
+      const targetFolder = importFilter.kind === 'folder' ? importFilter.folderId : null;
       const baseTitle = fileName.replace(/\.pdf$/i, '');
       const now = Date.now();
       const strokesByPage: NoteDocument['strokesByPage'] = {};
@@ -768,7 +772,7 @@ export function App() {
       );
       void refreshStorageHealth();
     },
-    [filter, persistNote, showToast, refreshStorageHealth]
+    [persistNote, showToast, refreshStorageHealth]
   );
 
   const handleImportFile = useCallback(
