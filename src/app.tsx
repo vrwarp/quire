@@ -44,6 +44,7 @@ import {
 } from './engine/theme';
 import { AudioSyncRecorder, formatDuration, type RecordingState } from './engine/audio';
 import { WindowLockCoordinator } from './engine/windowLock';
+import { NoteSaveQueue } from './engine/noteSaveQueue';
 import { getCachedThumbUrl, loadThumbUrl } from './engine/thumbnails';
 import {
   attachOsFileHandlers,
@@ -149,26 +150,29 @@ export function App() {
     }
   }, []);
 
-  const pendingSavesRef = useRef<
-    Map<string, { note: NoteDocument; dirtyPageIds?: Set<string>; timer: number }>
-  >(new Map());
+  const [saveQueue] = useState(
+    () =>
+      new NoteSaveQueue(
+        (note, dirtyPageIds) => quireStorage.saveNote(note, dirtyPageIds),
+        (err) => {
+          logDiagnostic('error', 'storage', 'Failed to save note; will retry', err);
+          showToast(`Changes not saved yet, retrying: ${(err as Error).message}`, 6000);
+        }
+      )
+  );
 
-  const flushPendingSaves = useCallback(() => {
-    for (const [id, entry] of pendingSavesRef.current.entries()) {
-      window.clearTimeout(entry.timer);
-      pendingSavesRef.current.delete(id);
-      const dirty = entry.dirtyPageIds ? [...entry.dirtyPageIds] : undefined;
-      void quireStorage.saveNote(entry.note, dirty);
-    }
-  }, []);
+  const flushPendingSaves = useCallback(() => saveQueue.flush(), [saveQueue]);
 
-  const cancelPendingSave = useCallback((noteId: string) => {
-    const existing = pendingSavesRef.current.get(noteId);
-    if (existing) {
-      window.clearTimeout(existing.timer);
-      pendingSavesRef.current.delete(noteId);
-    }
-  }, []);
+  const cancelPendingSave = useCallback((noteId: string) => saveQueue.cancel(noteId), [saveQueue]);
+
+  /** Stored note, unless a newer version is still owed to storage (its last write failed). */
+  const loadLatestNote = useCallback(
+    async (noteId: string): Promise<NoteDocument | null> => {
+      const stored = await quireStorage.loadNote(noteId);
+      return saveQueue.getPending(noteId) ?? stored;
+    },
+    [saveQueue]
+  );
 
   const openNoteById = useCallback(
     async (noteId: string | null, pushHistory = true) => {
@@ -188,7 +192,7 @@ export function App() {
         return;
       }
 
-      const loaded = await quireStorage.loadNote(noteId);
+      const loaded = await loadLatestNote(noteId);
       if (!loaded || loaded.deletedAt) {
         setActiveNoteId(null);
         setActiveNote(null);
@@ -209,7 +213,7 @@ export function App() {
         void quireStorage.saveSettings(nextSettings);
       }
     },
-    [flushPendingSaves]
+    [flushPendingSaves, loadLatestNote]
   );
 
   // Hydrate SQLite/OPFS StorageSyncWorker + WindowLockCoordinator on cold launch
@@ -396,34 +400,9 @@ export function App() {
         setActiveNote(withHlc);
       }
 
-      const prevEntry = pendingSavesRef.current.get(withHlc.id);
-      const mergedDirty = prevEntry?.dirtyPageIds ? new Set(prevEntry.dirtyPageIds) : new Set<string>();
-      if (dirtyPageIds && dirtyPageIds.length > 0) {
-        dirtyPageIds.forEach((pid) => mergedDirty.add(pid));
-      } else {
-        mergedDirty.clear();
-      }
-      if (prevEntry) {
-        window.clearTimeout(prevEntry.timer);
-        pendingSavesRef.current.delete(withHlc.id);
-      }
-
-      if (immediate) {
-        void quireStorage.saveNote(withHlc, mergedDirty.size > 0 ? [...mergedDirty] : undefined);
-        return;
-      }
-
-      const timer = window.setTimeout(() => {
-        pendingSavesRef.current.delete(withHlc.id);
-        void quireStorage.saveNote(withHlc, mergedDirty.size > 0 ? [...mergedDirty] : undefined);
-      }, 180);
-      pendingSavesRef.current.set(withHlc.id, {
-        note: withHlc,
-        dirtyPageIds: mergedDirty.size > 0 ? mergedDirty : undefined,
-        timer,
-      });
+      saveQueue.enqueue(withHlc, dirtyPageIds, immediate);
     },
-    []
+    [saveQueue]
   );
 
   const persistSummaryOnly = useCallback((summary: NoteSummary) => {
@@ -442,7 +421,7 @@ export function App() {
         const target =
           activeNoteRef.current?.id === noteId
             ? activeNoteRef.current
-            : await quireStorage.loadNote(noteId);
+            : await loadLatestNote(noteId);
         if (!target) return null;
         try {
           const rec = new AudioSyncRecorder({
@@ -507,7 +486,7 @@ export function App() {
         return null;
       }
     },
-    [recordingState, persistNote, showToast]
+    [recordingState, persistNote, showToast, loadLatestNote]
   );
 
   const handleStopRecording = useCallback(async () => {
@@ -526,7 +505,7 @@ export function App() {
       const target =
         activeNoteRef.current?.id === nid
           ? activeNoteRef.current
-          : await quireStorage.loadNote(nid);
+          : await loadLatestNote(nid);
       if (target) {
         persistNote(
           {
@@ -542,7 +521,7 @@ export function App() {
       }
     }
     showToast(`Saved audio recording (${formatDuration(durationMs)})`);
-  }, [persistNote, showToast]);
+  }, [persistNote, showToast, loadLatestNote]);
 
   const activeNotes = useMemo(() => noteSummaries.filter((n) => !n.deletedAt), [noteSummaries]);
 
