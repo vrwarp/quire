@@ -1,6 +1,9 @@
 import type { BBox, PageDescriptor, ScrollDirection, VectorStroke } from '../types';
 import { bboxesIntersect } from './inkMath';
 
+/** Most grid cells one stroke may occupy (~3000 pt square); larger ones skip the grid. */
+const MAX_CELLS_PER_STROKE = 4096;
+
 /**
  * Dynamic 2D Spatial Grid Index (R-tree / Uniform Spatial Hash) per Page.
  *
@@ -10,6 +13,8 @@ import { bboxesIntersect } from './inkMath';
 export class PageSpatialIndex {
   private readonly cellSize: number;
   private cells = new Map<number, VectorStroke[]>();
+  /** Strokes whose bounds are too large to spread over the grid; checked on every query. */
+  private oversized: VectorStroke[] = [];
   private strokeRef: VectorStroke[] | null = null;
   private strokeCount = 0;
 
@@ -38,6 +43,7 @@ export class PageSpatialIndex {
     }
 
     this.cells.clear();
+    this.oversized = [];
     for (let i = 0; i < strokes.length; i++) {
       this.insert(strokes[i]);
     }
@@ -65,6 +71,13 @@ export class PageSpatialIndex {
     const minCy = Math.floor(b.minY / this.cellSize);
     const maxCy = Math.floor(b.maxY / this.cellSize);
 
+    // A damaged or foreign archive can carry absurd bounds (even Infinity, from a JSON `1e999`);
+    // walking their cells would hang the app. Negated so NaN also lands here.
+    if (!((maxCx - minCx + 1) * (maxCy - minCy + 1) <= MAX_CELLS_PER_STROKE)) {
+      this.oversized.push(stroke);
+      return;
+    }
+
     for (let cy = minCy; cy <= maxCy; cy++) {
       for (let cx = minCx; cx <= maxCx; cx++) {
         const key = this.cellKey(cx, cy);
@@ -85,7 +98,7 @@ export class PageSpatialIndex {
     const maxCy = Math.floor(box.maxY / this.cellSize);
 
     const seen = new Set<string>();
-    const results: VectorStroke[] = [];
+    const results: VectorStroke[] = this.oversized.filter((s) => bboxesIntersect(s.bbox, box));
     for (let cy = minCy; cy <= maxCy; cy++) {
       for (let cx = minCx; cx <= maxCx; cx++) {
         const bucket = this.cells.get(this.cellKey(cx, cy));

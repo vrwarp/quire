@@ -38,6 +38,24 @@ describe('PageSpatialIndex stability', () => {
     expect(index.queryPoint(430, 520, 8)).toEqual([movedA]);
     expect(index.queryPoint(30, 600, 8)).toEqual([c]);
   });
+
+  it('indexes strokes with absurd bounds from a damaged archive without hanging', () => {
+    const normal = makeStroke('n', [makePt(20, 20), makePt(40, 20)]);
+    const huge: VectorStroke = {
+      ...makeStroke('h', [makePt(200, 200), makePt(240, 200)]),
+      bbox: { minX: -2e5, minY: -2e5, maxX: 2e5, maxY: 2e5 },
+    };
+    const infinite: VectorStroke = {
+      ...makeStroke('i', [makePt(300, 300), makePt(340, 300)]),
+      bbox: { minX: 0, minY: 0, maxX: Infinity, maxY: Infinity },
+    };
+    const index = new PageSpatialIndex(48);
+    const t0 = performance.now();
+    index.sync([normal, huge, infinite]);
+    expect(performance.now() - t0).toBeLessThan(500);
+    expect(index.queryPoint(30, 20, 8).map((s) => s.id).sort()).toEqual(['h', 'i', 'n']);
+    expect(index.queryPoint(-5000, 20, 8).map((s) => s.id)).toEqual(['h']);
+  });
 });
 
 describe('partialEraseStroke stability', () => {
