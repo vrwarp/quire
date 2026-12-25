@@ -27,7 +27,8 @@ vi.mock('@embedpdf/pdfium', async (importOriginal) => {
         const exports = { ...mod.pdfium.wasmExports, malloc: () => 0 };
         Object.defineProperty(mod.pdfium, 'wasmExports', { value: exports });
       }
-      const { FPDF_ClosePage, FPDF_CloseDocument, FPDF_RenderPageBitmap } = mod;
+      const { FPDF_ClosePage, FPDF_CloseDocument, FPDF_RenderPageBitmap, FPDF_LoadMemDocument } = mod;
+      mod.FPDF_LoadMemDocument = (...args) => (native.events.push('loadDocument'), FPDF_LoadMemDocument(...args));
       mod.FPDF_ClosePage = (p) => (native.events.push('closePage'), FPDF_ClosePage(p));
       mod.FPDF_CloseDocument = (d) => (native.events.push('closeDocument'), FPDF_CloseDocument(d));
       let dead = false;
@@ -167,7 +168,19 @@ describe('pdf.worker (real PDFium)', () => {
     native.events.length = 0;
     const res = await call('renderTile', { blobKey: 'r', bytes: await doc.save(), pageNumber: 1, scale: 1 });
     expect(res.ok).toBe(true);
-    expect(native.events).toEqual(['closePage', 'closeDocument']);
+    expect(native.events.filter((e) => e !== 'loadDocument')).toEqual(['closePage', 'closeDocument']);
+  });
+
+  it('closes the oldest document before loading a third one', async () => {
+    const doc = await PDFDocument.create();
+    doc.addPage([50, 50]);
+    const bytes = await doc.save();
+    const params = { bytes, pageNumber: 1, scale: 1 };
+    await call('renderTile', { ...params, blobKey: 'a' });
+    await call('renderTile', { ...params, blobKey: 'b' });
+    native.events.length = 0;
+    await call('renderTile', { ...params, blobKey: 'c' });
+    expect(native.events.slice(0, 2)).toEqual(['closeDocument', 'loadDocument']);
   });
 
   it('drops a grown WASM heap on background and restarts without the network', async () => {
