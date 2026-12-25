@@ -2335,10 +2335,21 @@ export function NoteEditor({
       updatedAt: Date.now(),
       audioSessions: remaining,
     });
-    await quireStorage.deleteBlob(target.blobKey);
     setPlaybackSessionId(remaining[0]?.id ?? null);
     if (remaining.length === 0) setAudioBarOpen(false);
     onToast(`Deleted audio "${target.name}"`);
+    // Conflict copies made by a .quire import point at the same audio file, so it may only go
+    // with its last user. If that cannot be established it stays: blob GC reclaims orphans.
+    try {
+      const noteId = noteRef.current.id;
+      const others = await quireStorage.loadNoteSummaries();
+      const stillUsed = others.some(
+        (n) => n.id !== noteId && n.audioSessions?.some((s) => s.blobKey === target.blobKey)
+      );
+      if (!stillUsed) await quireStorage.deleteBlob(target.blobKey);
+    } catch {
+      // The recording is already gone from the note; only its storage is still held.
+    }
   };
 
   const handleDownloadAudioSession = async (sessionId: string) => {

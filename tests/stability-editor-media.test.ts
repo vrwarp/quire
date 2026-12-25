@@ -172,3 +172,19 @@ describe('audio playback state', () => {
     expect(FakeAudio.last!.src).toBe('');
   });
 });
+
+describe('deleting a recording', () => {
+  it('keeps the audio file while another note (a conflict copy) still uses it', async () => {
+    vi.mocked(quireStorage.loadNoteSummaries).mockResolvedValue([
+      { ...note, id: 'conflict-copy', audioSessions: [session('a', 'Rec A')] },
+    ] as never);
+    await mount();
+    button('Delete audio recording').click();
+    await tick();
+    expect(note.audioSessions.map((s) => s.id)).toEqual(['b']);
+    expect(quireStorage.deleteBlob).not.toHaveBeenCalled();
+    button('Delete audio recording').click();
+    await tick();
+    expect(quireStorage.deleteBlob).toHaveBeenCalledWith('audio_b');
+  });
+});
