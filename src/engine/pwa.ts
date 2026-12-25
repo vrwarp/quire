@@ -71,6 +71,7 @@ export function registerQuireServiceWorker(
   let lastNotifiedWorker: ServiceWorker | null = null;
   let lastAutoCheckAt = 0;
   let intervalId = 0;
+  let registrationFailed = false;
 
   const notifyWaiting = (waiting: ServiceWorker) => {
     if (disposed || lastNotifiedWorker === waiting) return;
@@ -136,9 +137,15 @@ export function registerQuireServiceWorker(
   };
 
   const runAutoUpdateCheck = () => {
-    if (disposed || !activeRegistration) return;
+    if (disposed || (!activeRegistration && !registrationFailed)) return;
     if (typeof navigator !== 'undefined' && navigator.onLine === false) return;
     if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+    if (registrationFailed) {
+      registrationFailed = false;
+      registerNow();
+      return;
+    }
+    if (!activeRegistration) return;
     const now = Date.now();
     if (now - lastAutoCheckAt < minCheckIntervalMs) return;
     lastAutoCheckAt = now;
@@ -217,6 +224,12 @@ export function registerQuireServiceWorker(
       })
       .catch((err) => {
         logDiagnostic('warn', 'pwa', 'Service worker registration skipped', err);
+        if (disposed || registered) return;
+        // Usually a dropped connection on first launch. Try again when the app resumes or comes
+        // back online, or it stays without offline support until relaunched.
+        registrationFailed = true;
+        document.addEventListener('visibilitychange', onVisibilityChange);
+        window.addEventListener('online', onOnline);
       });
   };
 

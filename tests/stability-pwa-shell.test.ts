@@ -109,6 +109,20 @@ describe('service worker updates', () => {
     expect(reload).toHaveBeenCalledTimes(1);
   });
 
+  it('retries a failed registration when the connection comes back', async () => {
+    const { sw } = mockServiceWorker('installed');
+    sw.register.mockRejectedValueOnce(new TypeError('Load failed'));
+    const onUpdate = vi.fn<(c: PwaUpdateController) => void>();
+    dispose = registerQuireServiceWorker(onUpdate, { forceProd: true, updateIntervalMs: 0 });
+    await new Promise((r) => setTimeout(r, 0));
+    expect(sw.register).toHaveBeenCalledTimes(1);
+
+    window.dispatchEvent(new Event('online'));
+    window.dispatchEvent(new Event('online'));
+    await vi.waitFor(() => expect(onUpdate).toHaveBeenCalledTimes(1));
+    expect(sw.register).toHaveBeenCalledTimes(2);
+  });
+
   it('still warms offline assets when the first install outlasts the idle delay', async () => {
     const { sw, reg } = mockServiceWorker('installed');
     const active = reg.active!;
