@@ -572,12 +572,18 @@ export function NoteEditor({
     }
 
     let wetResizeTimer = 0;
+    let wetSize = `${rect.width}x${rect.height}@${dpr}`;
     const applyWetResize = () => {
       window.clearTimeout(wetResizeTimer);
       flushWetResizeRef.current = null;
       const r = wrapper.getBoundingClientRect();
       const curDpr = computeWetDpr(r.width, r.height);
       wetDprRef.current = curDpr;
+      // A size that bounced back must not reach the surface: the worker would forget what it
+      // last drew without reallocating, stranding those pixels.
+      const size = `${r.width}x${r.height}@${curDpr}`;
+      if (size === wetSize) return;
+      wetSize = size;
       if (workerRef.current) {
         workerRef.current.postMessage({ type: 'resize', width: r.width, height: r.height, dpr: curDpr });
       } else {
