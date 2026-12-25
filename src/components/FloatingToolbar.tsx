@@ -88,6 +88,8 @@ interface ToolbarActions {
   slotPointerEnd: (e: PointerEvent) => void;
   slotClick: (preset: ToolPreset) => void;
   updatePreset: (presetId: string, updater: (prev: ToolPreset) => ToolPreset) => void;
+  queueCustomColor: (presetId: string, color: string) => void;
+  flushCustomColor: () => void;
   clickEraser: () => void;
   selectUtility: (tool: 'lasso' | 'text' | 'pan') => void;
   undo: () => void;
@@ -450,8 +452,10 @@ const PresetPopover = memo(function PresetPopover({
               value={preset.color}
               onInput={(e) => {
                 const hex = (e.target as HTMLInputElement).value.toLowerCase();
-                actionsRef.current.updatePreset(preset.id, (p) => ({ ...p, color: hex }));
+                actionsRef.current.queueCustomColor(preset.id, hex);
               }}
+              // Not onChange: preact/compat turns that into a second input handler
+              onChangeCapture={() => actionsRef.current.flushCustomColor()}
             />
           </label>
         </div>
@@ -498,6 +502,8 @@ export const FloatingToolbar = memo(function FloatingToolbar({
   const deleteHoldTimerRef = useRef<number>(0);
   const suppressNextClickRef = useRef<boolean>(false);
   const pendingNewPresetIdRef = useRef<string | null>(null);
+  const pendingColorRef = useRef<{ presetId: string; color: string } | null>(null);
+  const colorFrameRef = useRef<number>(0);
 
   const isVerticalDock = settings.toolbarDock === 'left' || settings.toolbarDock === 'right';
   const isInkActive = effectiveTool === 'pen' || effectiveTool === 'highlighter';
@@ -592,6 +598,7 @@ export const FloatingToolbar = memo(function FloatingToolbar({
   // Cleanup timers on unmount
   useEffect(() => {
     return () => {
+      actionsRef.current.flushCustomColor();
       window.clearTimeout(longPressTimerRef.current);
       window.clearTimeout(deleteHoldTimerRef.current);
     };
@@ -604,9 +611,21 @@ export const FloatingToolbar = memo(function FloatingToolbar({
     deleteHoldTimerRef.current = 0;
   };
 
+  const takePendingColor = () => {
+    const pending = pendingColorRef.current;
+    pendingColorRef.current = null;
+    window.cancelAnimationFrame(colorFrameRef.current);
+    colorFrameRef.current = 0;
+    return pending;
+  };
+
   const updatePreset = (presetId: string, updater: (prev: ToolPreset) => ToolPreset) => {
     const cur = settingsRef.current;
-    const nextPresets = cur.toolPresets.map((p) => (p.id === presetId ? updater(p) : p));
+    const pending = takePendingColor();
+    const nextPresets = cur.toolPresets.map((p) => {
+      const base = pending?.presetId === p.id ? { ...p, color: pending.color } : p;
+      return p.id === presetId ? updater(base) : base;
+    });
     const updated = nextPresets.find((p) => p.id === presetId);
     onUpdateSettings({
       ...cur,
@@ -615,6 +634,22 @@ export const FloatingToolbar = memo(function FloatingToolbar({
     if (updated && cur.activePresetId === presetId && isInkActive) {
       onSelectPreset(updated, true);
     }
+  };
+
+  // The native color picker fires "input" continuously while dragging, and every settings update
+  // re-renders the app and writes to storage, so apply at most one color per frame.
+  const queueCustomColor = (presetId: string, color: string) => {
+    pendingColorRef.current = { presetId, color };
+    if (!colorFrameRef.current) {
+      colorFrameRef.current = window.requestAnimationFrame(() =>
+        actionsRef.current.flushCustomColor()
+      );
+    }
+  };
+
+  const flushCustomColor = () => {
+    const pending = pendingColorRef.current;
+    if (pending) updatePreset(pending.presetId, (p) => p);
   };
 
   const handleAddPreset = () => {
@@ -877,6 +912,8 @@ export const FloatingToolbar = memo(function FloatingToolbar({
     slotPointerEnd: finishPresetDrag,
     slotClick: handlePresetClick,
     updatePreset,
+    queueCustomColor,
+    flushCustomColor,
     clickEraser: handleEraserClick,
     selectUtility: (tool) => {
       setOpenPopover(null);

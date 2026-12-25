@@ -166,3 +166,51 @@ describe('toolbar re-renders', () => {
     expect(second).toHaveBeenCalledTimes(1);
   });
 });
+
+describe('custom color picker', () => {
+  const input = () => host.querySelector<HTMLInputElement>('#input-custom-preset-color')!;
+  const pick = (hex: string) => {
+    input().value = hex;
+    input().dispatchEvent(new Event('input', { bubbles: true }));
+  };
+  const openPopover = () => {
+    act(() => slot(settings.activePresetId).click());
+    act(() => {
+      vi.advanceTimersByTime(50);
+    });
+    handlers.onUpdateSettings.mockClear();
+  };
+
+  it('applies a burst of input events once per frame, last color wins', () => {
+    openPopover();
+    act(() => ['#111111', '#222222', '#333333'].forEach(pick));
+    expect(handlers.onUpdateSettings).not.toHaveBeenCalled();
+    act(() => {
+      vi.advanceTimersByTime(20);
+    });
+    expect(handlers.onUpdateSettings).toHaveBeenCalledTimes(1);
+    expect(settings.toolPresets[0].color).toBe('#333333');
+  });
+
+  it('never loses a pending color to a commit, another edit or an unmount', () => {
+    openPopover();
+    act(() => {
+      pick('#444444');
+      input().dispatchEvent(new Event('change', { bubbles: true }));
+    });
+    expect(settings.toolPresets[0].color).toBe('#444444');
+
+    act(() => {
+      pick('#555555');
+      host.querySelector<HTMLButtonElement>('[data-size-step="6.5"]')!.click();
+    });
+    expect(settings.toolPresets[0]).toMatchObject({ color: '#555555', width: 6.5 });
+
+    handlers.onUpdateSettings.mockImplementationOnce((next: AppSettings) => {
+      settings = next;
+    });
+    act(() => pick('#666666'));
+    act(() => render(null, host));
+    expect(settings.toolPresets[0].color).toBe('#666666');
+  });
+});
