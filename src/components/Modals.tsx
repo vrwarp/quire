@@ -147,6 +147,19 @@ export function WelcomeSheet({
 /* ============================================================================
    2. Page Manager Modal (CUJ 3 / FR-PDF-04 / FR-INK-07) with Cached Thumbnails
    ============================================================================ */
+const MAX_PAGE_THUMBS = 60;
+/** Small on purpose: thumbnail reads share the storage worker with note saves. */
+const THUMB_LOAD_CONCURRENCY = 3;
+
+function cachedThumbUrls(pages: PageDescriptor[]): Record<string, string> {
+  const urls: Record<string, string> = {};
+  for (const p of pages.slice(0, MAX_PAGE_THUMBS)) {
+    const url = getCachedThumbUrl(p.pageId);
+    if (url) urls[p.pageId] = url;
+  }
+  return urls;
+}
+
 interface PageCardActions {
   onClose: () => void;
   onJumpToPage: (index: number) => void;
@@ -303,7 +316,7 @@ export function PageManagerModal({
 }) {
   const [newTpl, setNewTpl] = useState<PaperTemplate>('lined');
   const [newTheme, setNewTheme] = useState<PaperTheme>('cream');
-  const [thumbUrls, setThumbUrls] = useState<Record<string, string>>({});
+  const [thumbUrls, setThumbUrls] = useState(() => cachedThumbUrls(note.pages));
   const actions: PageCardActions = {
     onClose,
     onJumpToPage,
@@ -316,16 +329,28 @@ export function PageManagerModal({
 
   useEffect(() => {
     let active = true;
-    void (async () => {
-      const next: Record<string, string> = {};
-      for (const p of note.pages.slice(0, 60)) {
-        const url = getCachedThumbUrl(p.pageId) ?? (await loadThumbUrl(p.pageId));
-        if (url) next[p.pageId] = url;
+    let frame = 0;
+    const next = cachedThumbUrls(note.pages);
+    const missing = note.pages.slice(0, MAX_PAGE_THUMBS).filter((p) => !next[p.pageId]);
+    setThumbUrls(next);
+
+    // Publish thumbnails as they arrive (at most once per frame) instead of after the last one.
+    const publish = () => {
+      frame = 0;
+      if (active) setThumbUrls({ ...next });
+    };
+    const loadNext = async (): Promise<void> => {
+      for (let p = missing.shift(); active && p; p = missing.shift()) {
+        const url = await loadThumbUrl(p.pageId);
+        if (!url || !active) continue;
+        next[p.pageId] = url;
+        if (!frame) frame = requestAnimationFrame(publish);
       }
-      if (active) setThumbUrls(next);
-    })();
+    };
+    for (let i = 0; i < THUMB_LOAD_CONCURRENCY; i++) void loadNext();
     return () => {
       active = false;
+      cancelAnimationFrame(frame);
     };
   }, [note.pages]);
 

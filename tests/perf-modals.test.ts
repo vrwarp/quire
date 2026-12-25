@@ -98,4 +98,31 @@ describe('PageManagerModal', () => {
     root.querySelector<HTMLButtonElement>('[aria-label="Move page 50 later"]')!.click();
     expect(next.onMovePage).toHaveBeenCalledWith(49, 50);
   });
+
+  it('shows cached thumbnails on first paint and the rest as they arrive', async () => {
+    thumbs.cached.set('p0', 'blob:p0');
+    const pending = new Map<string, (url: string | null) => void>();
+    thumbs.load.mockImplementation(
+      (id) => new Promise((resolve) => pending.set(id, resolve))
+    );
+    await mount(makeProps(makeNote(makePages(100))));
+    const srcs = () => [...root.querySelectorAll('img')].map((i) => i.getAttribute('src'));
+    expect(srcs()).toEqual(['blob:p0']);
+    expect(pending.size).toBeLessThanOrEqual(4);
+
+    await act(async () => {
+      pending.get('p1')!('blob:p1');
+      await new Promise((r) => requestAnimationFrame(r));
+    });
+    expect(srcs()).toEqual(['blob:p0', 'blob:p1']);
+  });
+
+  it('caps thumbnail loads at the first 60 pages', async () => {
+    await mount(makeProps(makeNote(makePages(100))));
+    await act(async () => {
+      await new Promise((r) => setTimeout(r, 0));
+    });
+    const requested = thumbs.load.mock.calls.map(([id]) => id);
+    expect(requested.sort()).toEqual(makePages(60).map((p) => p.pageId).sort());
+  });
 });
