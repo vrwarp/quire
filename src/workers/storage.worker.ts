@@ -107,13 +107,48 @@ async function appendOpfsSync(
   })) as FileHandleWithSync;
   const sah = await fh.createSyncAccessHandle();
   try {
-    const size = sah.getSize();
-    sah.write(bytes, { at: size });
-    sah.flush();
+    // A kill mid-append leaves a torn frame at the tail. The replay scan stops there, so anything
+    // appended after it would be unreadable: resume at the exact offset the scan can still reach.
+    const size = findWalAppendOffset(sah);
+    if (size < sah.getSize()) sah.truncate(size);
+    try {
+      writeFully(sah, bytes, size);
+      sah.flush();
+    } catch (err) {
+      try {
+        sah.truncate(size);
+      } catch {
+        // The next append re-validates the tail
+      }
+      throw err;
+    }
     return size + bytes.byteLength;
   } finally {
     sah.close();
   }
+}
+
+/** `write()` may store fewer bytes than asked when the disk fills up: treat that as a failure. */
+function writeFully(sah: SyncHandle, bytes: Uint8Array, at: number): void {
+  const written = sah.write(bytes, { at });
+  if (typeof written === 'number' && written < bytes.byteLength) {
+    throw new Error(`Storage full: wrote ${written} of ${bytes.byteLength} bytes`);
+  }
+}
+
+/** Walks the `[len][checksum][payload]` records exactly like `decodeLatestWalFrame` does. */
+function findWalAppendOffset(sah: SyncHandle): number {
+  const total = sah.getSize();
+  const header = new Uint8Array(8);
+  const view = new DataView(header.buffer);
+  let offset = 0;
+  while (offset + 8 <= total) {
+    if (sah.read(header, { at: offset }) < 8) break;
+    const len = view.getUint32(0, true);
+    if (len === 0 || offset + 8 + len > total) break;
+    offset += 8 + len;
+  }
+  return offset;
 }
 
 async function readOpfsSync(
