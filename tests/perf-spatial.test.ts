@@ -1,0 +1,109 @@
+import { describe, expect, it } from 'vitest';
+import type { BBox, VectorStroke } from '../src/types';
+import { PageSpatialIndex } from '../src/engine/spatialIndex';
+
+/** Deterministic PRNG so failures reproduce. */
+function rng(seed: number): () => number {
+  let s = seed;
+  return () => {
+    s = (Math.imul(s, 1664525) + 1013904223) >>> 0;
+    return s / 0x100000000;
+  };
+}
+
+function makeStroke(id: string, rand: () => number): VectorStroke {
+  const minX = rand() * 600 - 20;
+  const minY = rand() * 780 - 20;
+  const maxX = minX + rand() * 120;
+  const maxY = minY + rand() * 90;
+  return {
+    id,
+    pageId: 'pg',
+    tool: 'pen',
+    color: '#000',
+    width: 2,
+    points: [],
+    bbox: { minX, minY, maxX, maxY },
+  };
+}
+
+describe('PageSpatialIndex incremental sync', () => {
+  const queries = (rand: () => number): BBox[] =>
+    Array.from({ length: 12 }, () => {
+      const minX = rand() * 600;
+      const minY = rand() * 780;
+      return { minX, minY, maxX: minX + rand() * 200, maxY: minY + rand() * 200 };
+    });
+
+  it('returns the same strokes in the same order as a fresh index after any edit sequence', () => {
+    const rand = rng(7);
+    let nextId = 0;
+    const fresh = () => makeStroke(`s${nextId++}`, rand);
+    let strokes = Array.from({ length: 300 }, fresh);
+    const index = new PageSpatialIndex(48);
+    index.sync(strokes);
+
+    for (let step = 0; step < 400; step++) {
+      const before = strokes;
+      const at = Math.floor(rand() * strokes.length);
+      const op = step % 8;
+      if (op === 0) strokes = [...strokes, fresh()];
+      else if (op === 1) strokes = strokes.filter((_, i) => i !== at && i !== at + 9);
+      else if (op === 2) strokes = strokes.flatMap((s, i) => (i === at ? [fresh(), fresh()] : [s]));
+      // Same id, new geometry (lasso move)
+      else if (op === 3) strokes = strokes.map((s, i) => (i % 40 === 3 ? makeStroke(s.id, rand) : s));
+      else if (op === 4) strokes = [fresh(), fresh(), ...strokes.slice(1)];
+      else if (op === 5) strokes = [...strokes.slice(at), ...strokes.slice(0, at)]; // reorder
+      else if (op === 6) strokes = [...strokes.slice(0, -2), fresh(), fresh(), fresh(), fresh()];
+      else {
+        // Undo: go somewhere else, then back to the exact previous snapshot
+        index.sync(strokes.filter((_, i) => i % 50 !== 0));
+        strokes = before;
+      }
+      index.sync(strokes);
+
+      const reference = new PageSpatialIndex(48);
+      reference.sync(strokes);
+      for (const box of queries(rand)) {
+        expect(index.queryBBox(box).map((s) => s.id)).toEqual(
+          reference.queryBBox(box).map((s) => s.id)
+        );
+      }
+    }
+  });
+
+  it('touches only the changed strokes when an eraser drag removes them one by one', () => {
+    const rand = rng(11);
+    let bboxReads = 0;
+    let strokes = Array.from({ length: 2000 }, (_, i) => {
+      const stroke = makeStroke(`s${i}`, rand);
+      const bbox = stroke.bbox;
+      return Object.defineProperty(stroke, 'bbox', {
+        get: () => {
+          bboxReads++;
+          return bbox;
+        },
+      });
+    });
+    const index = new PageSpatialIndex(48);
+    index.sync(strokes);
+    bboxReads = 0;
+    for (let k = 0; k < 50; k++) {
+      const victim = strokes[Math.floor(rand() * strokes.length)];
+      strokes = strokes.filter((s) => s !== victim);
+      index.sync(strokes);
+    }
+    expect(bboxReads).toBeLessThanOrEqual(100);
+  });
+
+  it('reports a duplicated stroke id once', () => {
+    const rand = rng(3);
+    const a = makeStroke('dup', rand);
+    const b = { ...a };
+    const index = new PageSpatialIndex(48);
+    index.sync([a, b]);
+    expect(index.queryBBox(a.bbox)).toEqual([a]);
+    index.sync([a]);
+    expect(index.queryBBox(a.bbox)).toEqual([a]);
+  });
+});
