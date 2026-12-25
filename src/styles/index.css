@@ -1349,6 +1349,13 @@ select:focus-visible {
   min-height: 100%;
 }
 
+/* Only ever read on the slot itself: not inheriting it keeps a zoom commit from restyling the
+   contents of all 300 slots. */
+@property --page-zoom {
+  syntax: '*';
+  inherits: false;
+}
+
 .page-slot {
   position: relative;
   flex-shrink: 0;
