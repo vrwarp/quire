@@ -265,6 +265,13 @@ class QuireStorage {
   // Content last confirmed on disk per page (note state is immutable, so identity means unchanged).
   // Weak, so tracking never keeps a closed note's ink alive.
   private persistedPages = new Map<string, PersistedPage>();
+  private settingsWrites = 0;
+  private queuedSettings: {
+    settings: AppSettings;
+    promise: Promise<void>;
+    resolve: () => void;
+    reject: (err: unknown) => void;
+  } | null = null;
   private pageOpSeq = 0;
   private pageOpFloor = 0;
   private lastPageSaveSeq = new Map<string, number>();
@@ -324,6 +331,11 @@ class QuireStorage {
   }
 
   private async doInit(): Promise<void> {
+    if (typeof window !== 'undefined') {
+      const flush = () => this.flushQueuedSettings();
+      window.addEventListener('pagehide', flush);
+      document.addEventListener('visibilitychange', flush);
+    }
     // Not awaited: some browsers show a permission prompt, which must not hold up opening the library
     void this.ensurePersistentStorage();
 
@@ -475,6 +487,7 @@ class QuireStorage {
   async pauseForLockHandoff(): Promise<void> {
     if (this.backend === 'sqlite-opfs' && this.worker) {
       this.forgetPersistedPages();
+      this.flushQueuedSettings();
       await this.callWorker('pause');
     }
   }
@@ -886,6 +899,7 @@ class QuireStorage {
 
   async loadSettings(): Promise<AppSettings> {
     await this.init();
+    this.flushQueuedSettings();
     if (this.backend === 'sqlite-opfs') {
       const stored = await this.callWorker<Record<string, unknown> | null>('loadSettings');
       return normalizeLoadedSettings(stored);
@@ -900,8 +914,45 @@ class QuireStorage {
     return normalizeLoadedSettings(stored);
   }
 
+  /**
+   * Sliders and preset drags save per input event. The first change is written at once; changes
+   * made while a write is in flight collapse into one follow-up write of the latest value.
+   */
   async saveSettings(settings: AppSettings): Promise<void> {
     await this.init();
+    if (this.settingsWrites === 0) return this.trackSettingsWrite(settings);
+    if (this.queuedSettings) {
+      this.queuedSettings.settings = settings;
+    } else {
+      let resolve!: () => void;
+      let reject!: (err: unknown) => void;
+      const promise = new Promise<void>((res, rej) => {
+        resolve = res;
+        reject = rej;
+      });
+      this.queuedSettings = { settings, promise, resolve, reject };
+    }
+    return this.queuedSettings.promise;
+  }
+
+  private async trackSettingsWrite(settings: AppSettings): Promise<void> {
+    this.settingsWrites++;
+    try {
+      await this.writeSettings(settings);
+    } finally {
+      this.settingsWrites--;
+      if (this.settingsWrites === 0) this.flushQueuedSettings();
+    }
+  }
+
+  private flushQueuedSettings(): void {
+    const queued = this.queuedSettings;
+    if (!queued) return;
+    this.queuedSettings = null;
+    this.trackSettingsWrite(queued.settings).then(queued.resolve, queued.reject);
+  }
+
+  private async writeSettings(settings: AppSettings): Promise<void> {
     if (this.backend === 'sqlite-opfs') {
       await this.callWorker('saveSettings', { settings });
       return;

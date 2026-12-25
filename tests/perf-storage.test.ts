@@ -150,6 +150,33 @@ describe('storage worker RPC payloads', () => {
     expect(callsTo('init')).toHaveLength(1);
   });
 
+  it('collapses settings changes made during a write into one write of the latest value', async () => {
+    const mod = await freshStorage();
+    await mod.quireStorage.init();
+    const at = (eraserSize: 'small' | 'medium' | 'large') => ({ ...mod.DEFAULT_SETTINGS, eraserSize });
+    const saved = () =>
+      callsTo('saveSettings').map((c) => (c.params!.settings as { eraserSize: string }).eraserSize);
+    FakeWorker.hold = true;
+    const all = [at('small'), at('medium'), at('large')].map((v) => mod.quireStorage.saveSettings(v));
+    await vi.waitFor(() => expect(saved()).toEqual(['small']));
+    FakeWorker.hold = false;
+    FakeWorker.held.forEach((reply) => reply());
+    await Promise.all(all);
+    expect(saved()).toEqual(['small', 'large']);
+
+    // Going to the background or reading settings back must not leave a value behind
+    FakeWorker.hold = true;
+    void mod.quireStorage.saveSettings(at('small'));
+    void mod.quireStorage.saveSettings(at('medium'));
+    await vi.waitFor(() => expect(saved()).toHaveLength(3));
+    window.dispatchEvent(new Event('pagehide'));
+    expect(saved().slice(2)).toEqual(['small', 'medium']);
+    void mod.quireStorage.saveSettings(at('large'));
+    void mod.quireStorage.loadSettings();
+    await vi.waitFor(() => expect(callsTo('loadSettings')).toHaveLength(1));
+    expect(FakeWorker.calls.slice(-2).map((c) => c.method)).toEqual(['saveSettings', 'loadSettings']);
+  });
+
   it('never posts ink with a metadata write', async () => {
     const mod = await freshStorage();
     const note = await threePageNote(mod);
