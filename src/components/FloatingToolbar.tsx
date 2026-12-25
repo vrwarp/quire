@@ -1,6 +1,6 @@
 import type { RefObject } from 'preact';
 import { memo } from 'preact/compat';
-import { useEffect, useMemo, useRef, useState } from 'preact/hooks';
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'preact/hooks';
 import {
   Check,
   Eraser,
@@ -531,8 +531,9 @@ export const FloatingToolbar = memo(function FloatingToolbar({
     }
   }, [settings.toolPresets]);
 
-  // Compute and clamp popover anchor position relative to target button
-  useEffect(() => {
+  // Compute and clamp popover anchor position relative to target button. A layout effect, so the
+  // popover is in the first painted frame instead of costing an extra one without it.
+  useLayoutEffect(() => {
     if (!openPopover) {
       setPopoverPos(null);
       return;
@@ -564,7 +565,10 @@ export const FloatingToolbar = memo(function FloatingToolbar({
 
       left = Math.max(pad, Math.min(window.innerWidth - popWidth - pad, left));
       top = Math.max(56, Math.min(window.innerHeight - popHeight - pad, top));
-      setPopoverPos({ left: Math.round(left), top: Math.round(top) });
+      const next = { left: Math.round(left), top: Math.round(top) };
+      setPopoverPos((prev) =>
+        prev && prev.left === next.left && prev.top === next.top ? prev : next
+      );
     };
 
     computePos();
