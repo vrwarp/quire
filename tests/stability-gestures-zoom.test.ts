@@ -2,7 +2,7 @@ import { h, render } from 'preact';
 import { act } from 'preact/test-utils';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { PageDescriptor, UndoCommand, VectorStroke } from '../src/types';
-import { attachMultiFingerUndoRedo } from '../src/engine/inputRouter';
+import { PalmRejectionGuard, attachMultiFingerUndoRedo } from '../src/engine/inputRouter';
 import { DEFAULT_SETTINGS, createNewNote } from '../src/engine/storage';
 import { NoteEditor } from '../src/components/NoteEditor';
 import { popApplicableCommand, rebaseStrokeEdit } from '../src/engine/strokeHistory';
@@ -224,6 +224,74 @@ describe('NoteEditor undo', () => {
 
     await undoKey();
     expect(note.strokesByPage[pageId]).toHaveLength(strokes.length);
+
+    await act(() => render(null, root));
+    root.remove();
+  });
+});
+
+describe('NoteEditor palm guard', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it('is released when a pen that landed on a page lifts somewhere else', async () => {
+    vi.stubGlobal(
+      'ResizeObserver',
+      class {
+        observe() {}
+        disconnect() {}
+      }
+    );
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null);
+    const down = vi.spyOn(PalmRejectionGuard.prototype, 'notePenDown');
+    const up = vi.spyOn(PalmRejectionGuard.prototype, 'notePenUp');
+    const note = createNewNote(DEFAULT_SETTINGS);
+    const root = document.createElement('div');
+    document.body.appendChild(root);
+    const noop = () => {};
+    await act(() =>
+      render(
+        h(NoteEditor, {
+          note,
+          settings: DEFAULT_SETTINGS,
+          resolvedTheme: 'light',
+          sidebarCollapsed: false,
+          recordingState: 'idle',
+          recordingNoteId: null,
+          recordingSessionId: null,
+          recordingElapsedMs: 0,
+          getRecordingElapsedMs: () => 0,
+          onToggleRecording: async () => null,
+          onStopRecording: async () => {},
+          onToggleSidebar: noop,
+          onBackToLibrary: noop,
+          onUpdateNote: noop,
+          onUpdateSettings: noop,
+          onOpenPageManager: noop,
+          onOpenExport: noop,
+          onToast: noop,
+          jumpToPageRequest: null,
+          onClearJumpRequest: noop,
+        }),
+        root
+      )
+    );
+    const pen = (type: string, on: Element) =>
+      act(() => {
+        const ev = new MouseEvent(type, { bubbles: true, clientX: 20, clientY: 20 });
+        Object.defineProperties(ev, {
+          pointerId: { value: 1 },
+          pointerType: { value: 'pen' },
+        });
+        on.dispatchEvent(ev);
+      });
+    await pen('pointerdown', root.querySelector('.page-slot')!);
+    expect(down).toHaveBeenCalled();
+    expect(up).not.toHaveBeenCalled();
+    await pen('pointerup', document.body);
+    expect(up).toHaveBeenCalledTimes(1);
 
     await act(() => render(null, root));
     root.remove();
