@@ -134,16 +134,23 @@ class PdfEngine {
       throw new Error('PDF exceeds 200 MB safety limit. Please split or compress the PDF first.');
     }
 
+    const blobKey = `pdf_${createId('blob')}`;
     const slot = this.pickSlot();
     const copy = new Uint8Array(bytes);
     const inspected = await this.callSlot<{
       pageCount: number;
       dims: Array<{ widthPt: number; heightPt: number }>;
       unlockedBytes: Uint8Array | null;
-    }>(slot, 'inspectAndUnlock', { bytes: copy, password: password ?? '' }, [copy.buffer]);
+      keptOpen?: boolean;
+    }>(
+      slot,
+      'inspectAndUnlock',
+      { bytes: copy, password: password ?? '', keepOpenAs: blobKey },
+      [copy.buffer]
+    );
+    if (inspected.keptOpen) slot.knownBlobs.add(blobKey);
 
     const finalBytes = inspected.unlockedBytes ?? bytes;
-    const blobKey = `pdf_${createId('blob')}`;
     await quireStorage.saveBlob(blobKey, finalBytes);
 
     const pages: PageDescriptor[] = [];

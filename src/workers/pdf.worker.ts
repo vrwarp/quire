@@ -190,7 +190,9 @@ async function handleRequest(
   if (method === 'inspectAndUnlock') {
     const bytes = params.bytes as Uint8Array;
     const password = typeof params.password === 'string' ? params.password : '';
+    const keepOpenAs = typeof params.keepOpenAs === 'string' ? params.keepOpenAs : '';
     const { docPtr, dataPtr } = openMemDoc(mod, bytes, password);
+    let keptOpen = false;
     try {
       const pageCount = mod.FPDF_GetPageCount(docPtr);
       const dims: Array<{ widthPt: number; heightPt: number }> = [];
@@ -222,12 +224,18 @@ async function handleRequest(
 
       const transfer: Transferable[] = [];
       if (unlockedBytes) transfer.push(unlockedBytes.buffer);
+      if (keepOpenAs && !password) {
+        // The importer renders this document next: skip re-reading and re-parsing the whole file
+        openDocs.set(keepOpenAs, { docPtr, dataPtr, lastUsed: Date.now() });
+        keptOpen = true;
+        evictDocsIfNeeded(mod, keepOpenAs);
+      }
       return {
-        result: { pageCount, dims, unlockedBytes },
+        result: { pageCount, dims, unlockedBytes, keptOpen },
         transfer,
       };
     } finally {
-      closeDocEntry(mod, { docPtr, dataPtr, lastUsed: 0 });
+      if (!keptOpen) closeDocEntry(mod, { docPtr, dataPtr, lastUsed: 0 });
     }
   }
 
