@@ -111,17 +111,36 @@ async function loadBlobs(blobKeys: Iterable<string>): Promise<Record<string, Uin
   return blobs;
 }
 
+function selectPages(note: NoteDocument, pageIndices?: number[]): NoteDocument['pages'] {
+  return pageIndices && pageIndices.length > 0
+    ? note.pages.filter((_, i) => pageIndices.includes(i))
+    : note.pages;
+}
+
+/**
+ * The note as the PDF builder needs it: `pages` stays whole so indices still match, but ink of
+ * unselected pages and the audio timelines are not structured-cloned into the worker.
+ */
+function slimNoteForPdf(note: NoteDocument, pageIndices?: number[]): NoteDocument {
+  const ids = selectPages(note, pageIndices).map((p) => p.pageId);
+  const pick = <T,>(byPage: Record<string, T>): Record<string, T> =>
+    Object.fromEntries(ids.filter((id) => id in byPage).map((id) => [id, byPage[id]]));
+  return {
+    ...note,
+    audioSessions: [],
+    strokesByPage: pick(note.strokesByPage),
+    imagesByPage: pick(note.imagesByPage),
+    textBoxesByPage: pick(note.textBoxesByPage),
+  };
+}
+
 /** Only what the exported pages draw: no audio, no assets of pages outside the range. */
 async function collectPdfExportBlobs(
   note: NoteDocument,
   pageIndices?: number[]
 ): Promise<Record<string, Uint8Array>> {
-  const pages =
-    pageIndices && pageIndices.length > 0
-      ? note.pages.filter((_, i) => pageIndices.includes(i))
-      : note.pages;
   const blobKeys = new Set<string>();
-  for (const p of pages) {
+  for (const p of selectPages(note, pageIndices)) {
     if (p.source.kind === 'pdf') blobKeys.add(p.source.blobKey);
     for (const img of note.imagesByPage[p.pageId] ?? []) blobKeys.add(img.blobKey);
   }
@@ -151,7 +170,7 @@ export async function exportNoteToVectorPdf(
     return await callExportWorker<Uint8Array>(
       'exportVectorPdf',
       {
-        note,
+        note: slimNoteForPdf(note, options.pageIndices),
         blobs,
         includeBackground: options.includeBackground,
         pageIndices: options.pageIndices,
