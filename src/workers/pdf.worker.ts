@@ -247,6 +247,7 @@ async function handleRequest(
     const pagePtr = mod.FPDF_LoadPage(entry.docPtr, pageNumber - 1);
     if (!pagePtr) return { result: null, transfer: [] };
 
+    let imageData: ImageData;
     try {
       const pageW = mod.FPDF_GetPageWidthF(pagePtr) || 612;
       const pageH = mod.FPDF_GetPageHeightF(pagePtr) || 792;
@@ -284,14 +285,9 @@ async function handleRequest(
             rotSteps,
             FPDF_ANNOT | FPDF_REVERSE_BYTE_ORDER
           );
-          const rgbaCopy = new Uint8ClampedArray(bufSize);
-          rgbaCopy.set(getHeapU8(mod).subarray(bufPtr, bufPtr + bufSize));
-          const imageData = new ImageData(rgbaCopy, outW, outH);
-          const bitmap = await createImageBitmap(imageData);
-          return {
-            result: { bitmap, width: outW, height: outH },
-            transfer: [bitmap],
-          };
+          // slice() copies straight into a fresh buffer without zero-filling it first
+          const rgba = getHeapU8(mod).slice(bufPtr, bufPtr + bufSize);
+          imageData = new ImageData(new Uint8ClampedArray(rgba.buffer), outW, outH);
         } finally {
           mod.FPDFBitmap_Destroy(bitmapPtr);
         }
@@ -301,6 +297,14 @@ async function handleRequest(
     } finally {
       mod.FPDF_ClosePage(pagePtr);
     }
+
+    // Await only after the page and pixel buffer are released: queued requests run during this
+    // await, and each would otherwise stack another multi-MB buffer on a heap that never shrinks.
+    const bitmap = await createImageBitmap(imageData);
+    return {
+      result: { bitmap, width: imageData.width, height: imageData.height },
+      transfer: [bitmap],
+    };
   }
 
   if (method === 'getPageLinks') {
