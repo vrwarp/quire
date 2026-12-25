@@ -139,3 +139,30 @@ describe('toolbar preset drag', () => {
     expect(order()).toEqual([ids[0], ids[2], ids[3]]);
   });
 });
+
+describe('toolbar re-renders', () => {
+  it('leaves the slots alone when only the zoom or the close signal changes', () => {
+    resolveSpy.mockClear();
+    for (let i = 1; i <= 5; i++) {
+      extra = { closePopoverSignal: i, zoom: 1 + i / 10 };
+      act(draw);
+    }
+    expect(resolveSpy).not.toHaveBeenCalled();
+
+    extra = { activePagePaperTheme: 'dark' };
+    act(draw);
+    expect(resolveSpy).toHaveBeenCalledWith(settings.toolPresets[0].color, 'dark', 'pen');
+  });
+
+  it('calls the latest handlers even though the buttons are memoized', () => {
+    const first = vi.fn();
+    const second = vi.fn();
+    extra = { onUndo: first };
+    act(draw);
+    extra = { onUndo: second };
+    act(draw);
+    act(() => host.querySelector<HTMLButtonElement>('#btn-undo')!.click());
+    expect(first).not.toHaveBeenCalled();
+    expect(second).toHaveBeenCalledTimes(1);
+  });
+});
