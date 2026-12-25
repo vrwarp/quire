@@ -787,6 +787,12 @@ export async function writeBytesToDirectoryHandle(
 ): Promise<void> {
   const fileHandle = await dirHandle.getFileHandle(fileName, { create: true });
   const writable = await fileHandle.createWritable();
-  await writable.write(new Uint8Array(bytes));
-  await writable.close();
+  try {
+    await writable.write(bytes as Uint8Array<ArrayBuffer>);
+    await writable.close();
+  } catch (err) {
+    // Release the file lock and discard the partial swap file (disk full, permission revoked)
+    await writable.abort().catch(() => {});
+    throw err;
+  }
 }

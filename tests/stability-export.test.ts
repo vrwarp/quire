@@ -78,6 +78,7 @@ import {
   getSkippedBackupNotes,
   importQuireArchive,
   shareOrDownloadFile,
+  writeBytesToDirectoryHandle,
 } from '../src/engine/exportEngine';
 import { DEFAULT_SETTINGS, createNewNote, quireStorage } from '../src/engine/storage';
 
@@ -324,5 +325,20 @@ describe('shareOrDownloadFile', () => {
     expect(revoke).not.toHaveBeenCalled();
     vi.advanceTimersByTime(60_000);
     expect(revoke).toHaveBeenCalledWith('blob:x');
+  });
+});
+
+describe('writeBytesToDirectoryHandle', () => {
+  it('aborts the writable and reports the error when the disk is full', async () => {
+    const writable = {
+      write: vi.fn().mockRejectedValue(new Error('QuotaExceeded')),
+      close: vi.fn(),
+      abort: vi.fn().mockResolvedValue(undefined),
+    };
+    const dir = { getFileHandle: async () => ({ createWritable: async () => writable }) };
+    await expect(
+      writeBytesToDirectoryHandle(dir as unknown as FileSystemDirectoryHandle, 'b.quire', new Uint8Array(1))
+    ).rejects.toThrow('QuotaExceeded');
+    expect(writable.abort).toHaveBeenCalled();
   });
 });
