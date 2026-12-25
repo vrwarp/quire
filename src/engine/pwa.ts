@@ -59,6 +59,12 @@ export function registerQuireServiceWorker(
       applyUpdate: () => {
         if (applied) return;
         applied = true;
+        // Another window may have applied this update already, or a newer one may have replaced
+        // it: `controllerchange` never fires again for this worker, so just load the new version.
+        if (waiting.state !== 'installed') {
+          reload();
+          return;
+        }
         navigator.serviceWorker.addEventListener('controllerchange', () => reload(), {
           once: true,
         });

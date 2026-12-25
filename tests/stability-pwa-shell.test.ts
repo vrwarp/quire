@@ -1,6 +1,7 @@
 import { h, render } from 'preact';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ErrorBoundary } from '../src/components/ErrorBoundary';
+import { registerQuireServiceWorker, type PwaUpdateController } from '../src/engine/pwa';
 import { DEFAULT_SETTINGS, quireStorage } from '../src/engine/storage';
 
 afterEach(() => {
@@ -31,5 +32,49 @@ describe('ErrorBoundary recovery', () => {
 
     await vi.waitFor(() => expect(window.location.hash).toBe(''));
     expect(save).toHaveBeenCalledWith(expect.objectContaining({ lastOpenedNoteId: null }));
+  });
+});
+
+function mockServiceWorker(waitingState: ServiceWorkerState) {
+  const container = new EventTarget();
+  const waiting = Object.assign(new EventTarget(), { state: waitingState, postMessage: vi.fn() });
+  const reg = Object.assign(new EventTarget(), {
+    waiting: waiting as typeof waiting | null,
+    installing: null,
+    active: Object.assign(new EventTarget(), { state: 'activated', postMessage: vi.fn() }) as
+      | (EventTarget & { state: string; postMessage: ReturnType<typeof vi.fn> })
+      | null,
+    update: vi.fn().mockResolvedValue(undefined),
+  });
+  const sw = Object.assign(container, {
+    controller: reg.active,
+    ready: Promise.resolve(reg),
+    register: vi.fn().mockResolvedValue(reg),
+    getRegistration: vi.fn().mockResolvedValue(reg),
+  });
+  Object.defineProperty(navigator, 'serviceWorker', { configurable: true, value: sw });
+  Object.defineProperty(document, 'readyState', { configurable: true, get: () => 'complete' });
+  return { sw, reg, waiting };
+}
+
+describe('service worker updates', () => {
+  let dispose = () => {};
+  afterEach(() => {
+    dispose();
+    vi.useRealTimers();
+    Reflect.deleteProperty(navigator, 'serviceWorker');
+    Reflect.deleteProperty(document, 'readyState');
+  });
+
+  it('reloads when another window already activated the waiting worker', async () => {
+    const { waiting } = mockServiceWorker('installed');
+    const reload = vi.fn();
+    const onUpdate = vi.fn<(c: PwaUpdateController) => void>();
+    dispose = registerQuireServiceWorker(onUpdate, { forceProd: true, updateIntervalMs: 0, reload });
+    await vi.waitFor(() => expect(onUpdate).toHaveBeenCalledTimes(1));
+
+    waiting.state = 'activated';
+    onUpdate.mock.calls[0][0].applyUpdate();
+    expect(reload).toHaveBeenCalledTimes(1);
   });
 });
