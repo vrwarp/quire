@@ -440,6 +440,12 @@ export function hitTestStroke(stroke: VectorStroke, x: number, y: number, radius
     return dx * dx + dy * dy <= rSq;
   }
   if (pts.length === 0) return false;
+  return polylineWithin(pts, x, y, r);
+}
+
+/** True if any segment of `pts` (two points or more) comes within `r` of (x, y). */
+function polylineWithin(pts: StrokePoint[], x: number, y: number, r: number): boolean {
+  const rSq = r * r;
   // Most segments of a stroke under the eraser lie wholly beyond one side of the probe's box
   const x0 = x - r - PROBE_SLACK;
   const x1 = x + r + PROBE_SLACK;
@@ -501,6 +507,10 @@ export function partialEraseStroke(
     const dy = pts[0].y - cy;
     return dx * dx + dy * dy <= rSq ? [] : null;
   }
+
+  // The hit test above is wider than the clip radius: skip copying a stroke that nothing will cut.
+  // The margin covers segments under 1e-3 long, which the distance test treats as a single point.
+  if (!polylineWithin(pts, cx, cy, r + 2e-3)) return null;
 
   const chunks: StrokePoint[][] = [];
   let current: StrokePoint[] = [];

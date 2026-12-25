@@ -5,6 +5,7 @@ import {
   computeBBox,
   densifyStrokePoints,
   hitTestStroke,
+  partialEraseStroke,
   pointToSegmentDistSq,
   strokeHalfWidth,
   strokeInLasso,
@@ -365,5 +366,35 @@ describe('inkMath performance rewrites stay equivalent', () => {
       if (want) hits++;
     }
     expect(hits).toBeGreaterThan(200);
+  });
+
+  it('partially erases the same strokes when uncut ones are rejected early', () => {
+    const rnd = makeRandom(43);
+    let cut = 0;
+    let grazed = 0;
+    for (let k = 0; k < 6000; k++) {
+      const pts = randomStroke(rnd, 2 + (k % 25), STEPS[k % 4], true);
+      const stroke = makeStroke(pts, 4 + (k % 24));
+      const radius = 2 + (k % 12);
+      // Aim close to a sample so grazes inside the hit margin but outside the clip radius are common
+      const at = pts[k % pts.length];
+      const angle = rnd() * 7;
+      const dist = rnd() * (radius + stroke.width * 0.6);
+      const cx = at.x + Math.cos(angle) * dist;
+      const cy = at.y + Math.sin(angle) * dist;
+      const r = radius + stroke.width * 0.35;
+      // A cut happens exactly when some segment enters the open clip circle
+      const touches = pts.slice(1).some((b, i) => {
+        const a = pts[i];
+        return pointToSegmentDistSq(cx, cy, a.x, a.y, b.x, b.y) < r * r;
+      });
+      let ids = 0;
+      const split = partialEraseStroke(stroke, cx, cy, radius, () => `c${ids++}`);
+      expect(split !== null).toBe(touches);
+      if (split) cut++;
+      else if (hitTestStroke(stroke, cx, cy, radius)) grazed++;
+    }
+    expect(cut).toBeGreaterThan(500);
+    expect(grazed).toBeGreaterThan(50);
   });
 });
