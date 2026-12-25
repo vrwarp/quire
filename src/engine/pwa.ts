@@ -23,6 +23,8 @@ export interface RegisterPwaOptions {
 
 const DEFAULT_UPDATE_INTERVAL_MS = 30 * 60 * 1000;
 const DEFAULT_MIN_CHECK_INTERVAL_MS = 60 * 1000;
+/** Past this delay the user has moved on (writing, recording), so ask again before reloading. */
+const MAX_UNPROMPTED_RELOAD_DELAY_MS = 10 * 1000;
 
 /**
  * Reloading kills the storage worker together with any saves still queued in it. Wait out the
@@ -84,9 +86,20 @@ export function registerQuireServiceWorker(
           reload();
           return;
         }
-        navigator.serviceWorker.addEventListener('controllerchange', () => reload(), {
-          once: true,
-        });
+        // Activation waits for the old worker's pending fetches (e.g. a slow Tier-2 warm-up),
+        // so it can come minutes after the tap.
+        const requestedAt = Date.now();
+        navigator.serviceWorker.addEventListener(
+          'controllerchange',
+          () => {
+            if (!disposed && Date.now() - requestedAt > MAX_UNPROMPTED_RELOAD_DELAY_MS) {
+              onUpdateReady({ applyUpdate: reload });
+            } else {
+              reload();
+            }
+          },
+          { once: true }
+        );
         waiting.postMessage({ type: 'SKIP_WAITING' });
       },
     });

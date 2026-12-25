@@ -89,4 +89,21 @@ describe('service worker updates', () => {
     sw.dispatchEvent(new Event('controllerchange'));
     await vi.waitFor(() => expect(drained).toHaveBeenCalledTimes(1));
   });
+
+  it('asks again instead of reloading when activation finishes long after the tap', async () => {
+    const { sw } = mockServiceWorker('installed');
+    const reload = vi.fn();
+    const onUpdate = vi.fn<(c: PwaUpdateController) => void>();
+    dispose = registerQuireServiceWorker(onUpdate, { forceProd: true, updateIntervalMs: 0, reload });
+    await vi.waitFor(() => expect(onUpdate).toHaveBeenCalledTimes(1));
+
+    const now = Date.now();
+    onUpdate.mock.calls[0][0].applyUpdate();
+    vi.spyOn(Date, 'now').mockReturnValue(now + 60_000);
+    sw.dispatchEvent(new Event('controllerchange'));
+    expect(reload).not.toHaveBeenCalled();
+    expect(onUpdate).toHaveBeenCalledTimes(2);
+    onUpdate.mock.calls[1][0].applyUpdate();
+    expect(reload).toHaveBeenCalledTimes(1);
+  });
 });
