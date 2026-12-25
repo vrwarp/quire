@@ -699,6 +699,7 @@ export function App() {
 
   const finalizePdfImport = useCallback(
     async (bytes: Uint8Array, fileName: string, password?: string) => {
+      const openAtStart = activeNoteRef.current?.id;
       const result = await pdfEngine.importPdfBytes(bytes, fileName, password);
       const targetFolder = filter.kind === 'folder' ? filter.folderId : null;
       const baseTitle = fileName.replace(/\.pdf$/i, '');
@@ -740,10 +741,15 @@ export function App() {
         throw err;
       }
       setNoteSummaries((prev) => [noteToSummary(pdfNote), ...prev.filter((n) => n.id !== pdfNote.id)]);
-      setActiveNoteId(pdfNote.id);
-      setActiveNote(pdfNote);
-      setSidebarCollapsed(true);
-      window.history.pushState({ noteId: pdfNote.id }, '', `#/note/${pdfNote.id}`);
+      // A long import can finish after the user moved on: replacing the note they opened since
+      // would tear down its editor and drop the stroke under the pen
+      const openNow = activeNoteRef.current?.id;
+      if (!openNow || openNow === openAtStart) {
+        setActiveNoteId(pdfNote.id);
+        setActiveNote(pdfNote);
+        setSidebarCollapsed(true);
+        window.history.pushState({ noteId: pdfNote.id }, '', `#/note/${pdfNote.id}`);
+      }
       showToast(
         `Imported ${result.pageCount}-page PDF "${baseTitle}"${
           result.wasEncryptedUnlocked ? ' (unlocked locally)' : ''
@@ -823,17 +829,17 @@ export function App() {
           ]);
           setNoteSummaries(loadedSummaries);
           setFolders(loadedFolders);
-          const openId = activeNoteRef.current?.id;
-          if (!openId) return;
-          const refreshed = await loadLatestNote(openId);
-          if (refreshed && activeNoteRef.current?.id === openId && !saveQueue.getPending(openId)) {
-            setActiveNote(refreshed);
-          }
+          const open = activeNoteRef.current;
+          if (!open) return;
+          const refreshed = await loadLatestNote(open.id);
+          // Skip if it was edited or closed meanwhile: newer edits win
+          if (refreshed && activeNoteRef.current === open) setActiveNote(refreshed);
         };
         try {
           const { importQuireArchive } = await import('./engine/exportEngine');
           // Merge against the latest edits, not against what was on disk before the save debounce
           await flushPendingSaves();
+          const openAtStart = activeNoteRef.current?.id;
           const summary = await trackImport(importQuireArchive(bytes));
           const first = summary.importedNotes[0];
           if (summary.kind === 'single-note' && first?.deletedAt) {
@@ -846,7 +852,8 @@ export function App() {
             });
           }
           await reloadFromStorage();
-          if (summary.kind === 'single-note' && first) {
+          const openNow = activeNoteRef.current?.id;
+          if (summary.kind === 'single-note' && first && (!openNow || openNow === openAtStart)) {
             await openNoteById(first.id);
           }
           const conflictMsg =
@@ -905,6 +912,14 @@ export function App() {
     }, showToast);
   }, [hydrated, handleImportFile]);
 
+  // A rejected folder write must not leave the sidebar showing a change that is not on disk
+  const handleFolderWriteError = async (err: unknown) => {
+    logDiagnostic('error', 'storage', 'Folder change could not be saved', err);
+    showToast(`Could not save folder change: ${(err as Error).message}`);
+    const actual = await quireStorage.loadAllFolders().catch(() => null);
+    if (actual) setFolders(actual);
+  };
+
   // Folder CRUD (FR-ORG-02) with recursive subfolder deletion
   const handleCreateFolder = (name: string, parentId: string | null, color: string) => {
     const folder: Folder = {
@@ -916,7 +931,7 @@ export function App() {
       deletedAt: null,
     };
     setFolders((prev) => [...prev, folder]);
-    void quireStorage.saveFolder(folder);
+    quireStorage.saveFolder(folder).catch(handleFolderWriteError);
     showToast(`Created folder "${name}"`);
   };
 
@@ -925,7 +940,7 @@ export function App() {
     if (!target) return;
     const updated = { ...target, name: newName };
     setFolders((prev) => prev.map((f) => (f.id === folderId ? updated : f)));
-    void quireStorage.saveFolder(updated);
+    quireStorage.saveFolder(updated).catch(handleFolderWriteError);
     showToast(`Renamed folder to "${newName}"`);
   };
 
@@ -956,7 +971,7 @@ export function App() {
           void openNoteById(null);
         }
         setFolders((prev) => prev.filter((f) => !allIds.has(f.id)));
-        allIds.forEach((fid) => void quireStorage.deleteFolder(fid));
+        Promise.all([...allIds].map((fid) => quireStorage.deleteFolder(fid))).catch(handleFolderWriteError);
         if (filter.kind === 'folder' && allIds.has(filter.folderId)) {
           setFilter({ kind: 'all' });
         }
@@ -1773,7 +1788,7 @@ export function App() {
       {activeNote && pageManagerPageIdx !== null && (
         <PageManagerModal
           note={activeNote}
-          activePageIndex={pageManagerPageIdx}
+          activePageIndex={Math.min(pageManagerPageIdx, activeNote.pages.length - 1)}
           onClose={() => setPageManagerPageIdx(null)}
           onJumpToPage={(idx) => setJumpToPageRequest(idx)}
           onInsertPageAfter={handleInsertPageAfter}
@@ -1787,7 +1802,7 @@ export function App() {
       {activeNote && exportPageIdx !== null && (
         <ExportModal
           note={activeNote}
-          activePageIndex={exportPageIdx}
+          activePageIndex={Math.min(exportPageIdx, activeNote.pages.length - 1)}
           onClose={() => setExportPageIdx(null)}
           onToast={showToast}
         />

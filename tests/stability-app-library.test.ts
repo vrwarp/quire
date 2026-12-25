@@ -5,7 +5,13 @@ import type { NoteDocument } from '../src/types';
 const { storage, pdf, archive, pwa, editor } = vi.hoisted(() => ({
   storage: {} as Record<string, ReturnType<typeof vi.fn>>,
   pdf: { importPdfBytes: vi.fn() },
-  archive: { importQuireArchive: vi.fn(), exportFullLibraryBackup: vi.fn(), shareOrDownloadFile: vi.fn() },
+  archive: {
+    importQuireArchive: vi.fn(),
+    exportFullLibraryBackup: vi.fn(),
+    shareOrDownloadFile: vi.fn(),
+    writeBytesToDirectoryHandle: vi.fn(),
+    getSkippedBackupNotes: () => [],
+  },
   pwa: { apply: vi.fn(), notify: null as null | ((c: { applyUpdate: () => void }) => void) },
   editor: { props: null as null | Record<string, any> },
 }));
@@ -340,5 +346,49 @@ describe('App library stability', () => {
     zip.resolve(new Uint8Array(1));
     await settle(40);
     expect(archive.shareOrDownloadFile).toHaveBeenCalledTimes(1);
+  });
+
+  it('restores the real folder list when a folder delete fails', async () => {
+    await mount();
+    storage.deleteFolder.mockRejectedValueOnce(new Error('paused'));
+    button('Delete folder').click();
+    await settle();
+    (root.querySelector('#btn-confirm-action') as HTMLButtonElement).click();
+    await settle(60);
+    expect(root.querySelector('.toast-banner')!.textContent).toContain('Could not save folder change');
+    expect(button('Delete folder')).toBeTruthy();
+  });
+
+  it('does not replace a note the user opened while a PDF was still importing', async () => {
+    const note = makeNote('Writing here');
+    await mount();
+    const running = deferred<unknown>();
+    pdf.importPdfBytes.mockImplementation(() => running.promise);
+    pick(fileOf('slow.pdf'));
+    await settle();
+    (root.querySelector('.note-card') as HTMLElement).click();
+    await settle();
+    running.resolve(importedPdf('b4'));
+    await settle(60);
+    expect(editor.props!.note.id).toBe(note.id);
+    expect([...db.values()].some((n) => n.title === 'slow')).toBe(true);
+  });
+
+  it('keeps the Page Manager target page in range after pages are deleted', async () => {
+    const note = makeNote('A', 3);
+    window.history.replaceState(null, '', `#/note/${note.id}`);
+    await mount();
+    editor.props!.onOpenPageManager(2);
+    await settle();
+    for (const label of ['Delete page 3', 'Delete page 2']) {
+      button(label).click();
+      await settle();
+      (root.querySelector('#btn-confirm-action') as HTMLButtonElement).click();
+      await settle();
+    }
+    expect(root.querySelector('#btn-pm-insert-page')!.textContent).toContain('Insert After Page 1');
+    (root.querySelector('#btn-pm-apply-current') as HTMLButtonElement).click();
+    await settle();
+    expect(db.get(note.id)!.pages[0].source).toMatchObject({ template: 'lined', theme: 'cream' });
   });
 });
