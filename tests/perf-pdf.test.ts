@@ -211,6 +211,16 @@ describe('pdfEngine worker lifecycle', () => {
     expect(FakeWorker.all.length).toBe(2);
   });
 
+  it('fails the request when its worker errors while the PDF is being read', async () => {
+    loadBlob.mockImplementationOnce(async () => {
+      FakeWorker.all[0].onerror?.({ message: 'crashed' });
+      return new Uint8Array(8);
+    });
+    const engine = await freshEngine();
+    expect(await engine.renderPageTile('a', 1, 1)).toBeNull();
+    expect(await engine.renderPageTile('a', 2, 1)).not.toBeNull();
+  });
+
   it('terminates the idle second worker in the background and brings it back on demand', async () => {
     const engine = await freshEngine();
     const open = () =>

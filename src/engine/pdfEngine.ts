@@ -255,6 +255,11 @@ class PdfEngine {
   ): Promise<T> {
     const id = ++slot.rpcId;
     return new Promise<T>((resolve, reject) => {
+      // The worker may have errored while the caller was reading the PDF
+      if (!this.pool.includes(slot)) {
+        reject(new Error('PDFTileWorker was terminated'));
+        return;
+      }
       slot.pending.set(id, {
         resolve: (v) => resolve(v as T),
         reject,
