@@ -300,6 +300,42 @@ describe('input trace worker', () => {
     }
   }
 
+  it('finishes an export intact when a capture write fails while it is running', async () => {
+    const handle = makeHandle();
+    let closed = false;
+    const read = handle.read;
+    let duringRead: (() => void) | null = null;
+    handle.read = (v, o) => {
+      if (closed) throw new Error('InvalidStateError');
+      duringRead?.();
+      duringRead = null;
+      return read(v, o);
+    };
+    handle.close = () => {
+      closed = true;
+    };
+    const { sent, post } = await bootWorker(handle);
+    for (let c = 0; c < 10; c++) {
+      const buffer = makeChunk(c * CHUNK_CAPACITY).buffer as ArrayBuffer;
+      await post({ type: 'chunk', buffer, count: CHUNK_CAPACITY });
+    }
+    // While the export reads: the disk fills up and enough chunks arrive to force a write
+    duringRead = () => {
+      handle.write = () => {
+        throw new Error('QuotaExceededError');
+      };
+      for (let c = 10; c < 18; c++) {
+        const buffer = makeChunk(c * CHUNK_CAPACITY).buffer as ArrayBuffer;
+        void post({ type: 'chunk', buffer, count: CHUNK_CAPACITY });
+      }
+    };
+    await post({ type: 'export', reqId: 1, compress: true, meta });
+    const { text, msg } = exportText(sent, 1);
+    expect(msg.recordCount).toBe(10 * CHUNK_CAPACITY);
+    expect(text.trimEnd().split('\n')).toHaveLength(msg.recordCount + 1);
+    expect(closed).toBe(true);
+  });
+
   it('syncs storage only when records were written since the last sync', async () => {
     const handle = makeHandle();
     const { post } = await bootWorker(handle);

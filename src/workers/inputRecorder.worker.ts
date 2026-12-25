@@ -60,6 +60,7 @@ let opfsRecords = 0;
 let opfsReadyPromise: Promise<void> | null = null;
 let lastOpfsPersistAt = 0;
 let opfsUnsynced = false; // bytes written since the last flush() to the device
+let exportingHandle: SyncAccessHandleLike | null = null; // being read by an export
 
 // Compressed memory fallback state
 const compressedSegments: CompressedSegment[] = [];
@@ -150,11 +151,8 @@ function flushStagingToStorage(): void {
       return;
     } catch {
       // Fall through to compressed memory if OPFS write fails (e.g. quota exceeded)
-      try {
-        opfsHandle.close();
-      } catch {
-        // ignore
-      }
+      // An export still has records to read from it: it closes the handle when done
+      if (opfsHandle !== exportingHandle) closeQuietly(opfsHandle);
       opfsHandle = null;
       backend = 'memory-compressed';
     }
@@ -171,6 +169,14 @@ function flushStagingToStorage(): void {
     compressedRecords -= evicted.count;
     compressedBytes -= evicted.gz.byteLength;
     droppedRecords += evicted.count;
+  }
+}
+
+function closeQuietly(handle: SyncAccessHandleLike): void {
+  try {
+    handle.close();
+  } catch {
+    // ignore
   }
 }
 
@@ -327,8 +333,23 @@ async function writeExport(meta: Record<string, unknown>, sink: ExportSink): Pro
   flushStagingToStorage();
   syncOpfs();
 
-  // Capture chunks may land between awaits below: export exactly what the header describes.
   const handle = opfsHandle;
+  exportingHandle = handle;
+  try {
+    return await writeSnapshot(meta, sink, handle);
+  } finally {
+    exportingHandle = null;
+    // A write failed mid-export and the backend moved on: release the handle now
+    if (handle && opfsHandle !== handle) closeQuietly(handle);
+  }
+}
+
+async function writeSnapshot(
+  meta: Record<string, unknown>,
+  sink: ExportSink,
+  handle: SyncAccessHandleLike | null
+): Promise<number> {
+  // Capture chunks may land between awaits below: export exactly what the header describes.
   const opfsTotal = handle ? opfsRecords : 0;
   const segments = compressedSegments.slice();
 
