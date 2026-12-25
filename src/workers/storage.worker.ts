@@ -118,7 +118,8 @@ async function appendOpfsSync(
 
 async function readOpfsSync(
   dir: FileSystemDirectoryHandle,
-  fileName: string
+  fileName: string,
+  strict = false
 ): Promise<Uint8Array | null> {
   try {
     const fh = (await dir.getFileHandle(sanitizeFileKey(fileName))) as FileHandleWithSync;
@@ -132,7 +133,9 @@ async function readOpfsSync(
     } finally {
       sah.close();
     }
-  } catch {
+  } catch (err) {
+    // A page that exists but cannot be read must not load as empty: a full save would delete it
+    if (strict && (err as DOMException)?.name !== 'NotFoundError') throw err;
     return null;
   }
 }
@@ -292,12 +295,12 @@ function collectBlobKeysFromNote(
 async function loadPagePayload(pageId: string): Promise<PagePayload> {
   await ensureOpfsDirs();
   // Check WAL first for uncompacted latest frames
-  const walBytes = await readOpfsSync(walDir!, `${pageId}.wal`);
+  const walBytes = await readOpfsSync(walDir!, `${pageId}.wal`, true);
   if (walBytes && walBytes.byteLength > 0) {
     const walDecoded = decodeLatestWalFrame(walBytes);
     if (walDecoded) return walDecoded;
   }
-  const qbinBytes = await readOpfsSync(pagesDir!, `${pageId}.qbin`);
+  const qbinBytes = await readOpfsSync(pagesDir!, `${pageId}.qbin`, true);
   if (qbinBytes && qbinBytes.byteLength > 0) {
     return decodePageQbin(qbinBytes);
   }
