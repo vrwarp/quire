@@ -1,7 +1,7 @@
 import { h, render } from 'preact';
 import { act } from 'preact/test-utils';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import type { PageDescriptor, VectorStroke } from '../src/types';
+import type { ImageItem, PageDescriptor, VectorStroke } from '../src/types';
 
 const { pdfEngine, quireStorage } = vi.hoisted(() => ({
   pdfEngine: {
@@ -277,5 +277,49 @@ describe('PageSlot under canvas memory pressure', () => {
     await act(async () => {});
     expect(draws.map((d) => d.canvas)).toContain(host.querySelector('.highlighter-layer'));
     expect(draws.at(-1)).toMatchObject({ canvas: pdfCanvas(), op: 'multiply' });
+  });
+});
+
+describe('PageSlot embedded images', () => {
+  const image = (id: string): ImageItem => ({
+    id,
+    pageId: 'pg',
+    blobKey: `blob-${id}`,
+    x: 0,
+    y: 0,
+    width: 100,
+    height: 100,
+    rotation: 0,
+    crop: { x: 0, y: 0, w: 1, h: 1 },
+  });
+  const revoked = new Set<string>();
+
+  beforeEach(() => {
+    revoked.clear();
+    let n = 0;
+    URL.createObjectURL = () => `blob:test-${++n}`;
+    URL.revokeObjectURL = (u) => void revoked.add(u);
+  });
+
+  it('still shows the other images when one blob cannot be read', async () => {
+    quireStorage.loadBlob.mockImplementation(async (key: string) => {
+      if (key === 'blob-a') throw new Error('storage read failed');
+      return new Uint8Array([1, 2, 3]);
+    });
+    await show({ page: templatePage, images: [image('a'), image('b')] });
+    await act(async () => {});
+    expect(host.querySelectorAll('img')).toHaveLength(1);
+  });
+
+  it('never remounts an image with a revoked object URL', async () => {
+    quireStorage.loadBlob.mockResolvedValue(new Uint8Array([1]));
+    const images = [image('a')];
+    await show({ page: templatePage, images });
+    await act(async () => {});
+    expect(host.querySelectorAll('img')).toHaveLength(1);
+    await show({ page: templatePage, images, isVisible: false });
+    quireStorage.loadBlob.mockReturnValue(new Promise(() => {}));
+    await show({ page: templatePage, images });
+    for (const img of host.querySelectorAll('img')) expect(revoked.has(img.src)).toBe(false);
   });
 });

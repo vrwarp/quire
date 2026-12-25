@@ -20,6 +20,7 @@ import {
 } from '../engine/paperTemplate';
 import { pdfEngine, type PdfLinkAnnotation } from '../engine/pdfEngine';
 import { quireStorage } from '../engine/storage';
+import { logDiagnostic } from '../engine/diagnostics';
 import { inputTraceRecorder } from '../engine/inputRecorder';
 import { ArbitrationDecision, InputTypeCode } from '../engine/inputRecorderProtocol';
 
@@ -558,14 +559,26 @@ export function PageSlot({
 
   // Load object URLs for embedded images
   useEffect(() => {
-    if (!isVisible || images.length === 0) return;
+    if (!isVisible || images.length === 0) {
+      // The cleanup below revoked these: never hand a dead URL to the next <img> mount
+      setImageUrls((prev) => (Object.keys(prev).length === 0 ? prev : {}));
+      return;
+    }
     let active = true;
     const created: string[] = [];
 
     void (async () => {
       const next: Record<string, string> = {};
       for (const img of images) {
-        const bytes = await quireStorage.loadBlob(img.blobKey);
+        // Stop reading blobs for a page that has already scrolled away
+        if (!active) return;
+        let bytes: Uint8Array | null = null;
+        try {
+          bytes = await quireStorage.loadBlob(img.blobKey);
+        } catch (err) {
+          // One unreadable image must not hide the others on the page
+          logDiagnostic('warn', 'PageSlot', `Image blob ${img.blobKey} could not be loaded`, err);
+        }
         if (bytes && active) {
           const url = URL.createObjectURL(new Blob([new Uint8Array(bytes)]));
           created.push(url);
