@@ -29,15 +29,18 @@ import {
 
 type SafariGestureEvent = Event & { scale?: number; clientX?: number; clientY?: number };
 
+const NO_BUFFER = new Float64Array(0);
+
 export class InputTraceRecorder {
   private worker: Worker | null = null;
   private active = false;
   private target: HTMLElement | null = null;
   private getContextFlags: (() => number) | null = null;
 
-  private activeBuf: Float64Array = new Float64Array(CHUNK_CAPACITY * RECORD_STRIDE);
+  // Chunks are allocated by attach() and dropped by detach(): tracing is off for nearly everyone
+  private activeBuf: Float64Array = NO_BUFFER;
   private writeCount = 0;
-  private pool: Float64Array[] = [new Float64Array(CHUNK_CAPACITY * RECORD_STRIDE)];
+  private pool: Float64Array[] = [];
   private idleFlushTimer = 0;
 
   private reqSeq = 1;
@@ -63,7 +66,7 @@ export class InputTraceRecorder {
         const msg = ev.data;
         if (!msg) return;
         if (msg.type === 'recycle') {
-          if (this.pool.length < 4 && msg.buffer.byteLength === CHUNK_CAPACITY * RECORD_STRIDE * 8) {
+          if (this.active && this.pool.length < 4 && msg.buffer.byteLength === CHUNK_CAPACITY * RECORD_STRIDE * 8) {
             this.pool.push(new Float64Array(msg.buffer));
           }
         } else if (msg.type === 'stats') {
@@ -101,6 +104,8 @@ export class InputTraceRecorder {
 
     this.target = target;
     this.getContextFlags = getContextFlags;
+    this.activeBuf = new Float64Array(CHUNK_CAPACITY * RECORD_STRIDE);
+    this.pool.push(new Float64Array(CHUNK_CAPACITY * RECORD_STRIDE));
     this.active = true;
 
     const opts: AddEventListenerOptions = { capture: true, passive: true };
@@ -143,6 +148,9 @@ export class InputTraceRecorder {
     this.target = null;
     this.getContextFlags = null;
     this.active = false;
+    this.activeBuf = NO_BUFFER;
+    this.writeCount = 0;
+    this.pool.length = 0;
   }
 
   /** Zero-allocation arbitration decision marker correlated with raw Safari events. */

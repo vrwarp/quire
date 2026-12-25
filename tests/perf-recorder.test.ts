@@ -331,3 +331,32 @@ describe('InputTraceRecorder while disabled', () => {
     expect(spawned).toHaveBeenCalledTimes(1);
   });
 });
+
+describe('InputTraceRecorder capture buffers', () => {
+  it('keeps every record across chunk boundaries and re-attachment', () => {
+    const received: number[] = [];
+    vi.stubGlobal(
+      'Worker',
+      class {
+        postMessage(msg: InputRecorderToWorkerMessage) {
+          if (msg.type !== 'chunk') return;
+          const arr = new Float64Array(msg.buffer);
+          for (let i = 0; i < msg.count; i++) received.push(arr[i * RECORD_STRIDE + 3]);
+        }
+      }
+    );
+    const rec = new InputTraceRecorder();
+    const el = document.createElement('div');
+    let id = 0;
+    for (let round = 0; round < 2; round++) {
+      rec.attach(el, () => 0);
+      for (let i = 0; i < CHUNK_CAPACITY * 3 + 5; i++) {
+        rec.recordDecision(ArbitrationDecision.ACCEPTED_PEN, id++);
+      }
+      rec.detach();
+      rec.recordDecision(ArbitrationDecision.ACCEPTED_PEN, -1);
+    }
+    vi.unstubAllGlobals();
+    expect(received).toEqual(Array.from({ length: id }, (_, i) => i));
+  });
+});
