@@ -76,3 +76,19 @@ export function mergeNoteVersions(local: NoteDocument, remote: NoteDocument): Sy
 
   return { merged: local, conflictCopy };
 }
+
+/**
+ * Gives every page of `note` a new id. Page ink is stored per page id, so a copy saved next to
+ * its original must not share them: whichever is saved last would overwrite the other's ink.
+ */
+export function withFreshPageIds(note: NoteDocument): NoteDocument {
+  const copy: NoteDocument = { ...note, strokesByPage: {}, textBoxesByPage: {}, imagesByPage: {} };
+  copy.pages = note.pages.map((page) => {
+    const pageId = createId('pg');
+    copy.strokesByPage[pageId] = (note.strokesByPage[page.pageId] ?? []).map((s) => ({ ...s, pageId }));
+    copy.textBoxesByPage[pageId] = (note.textBoxesByPage[page.pageId] ?? []).map((b) => ({ ...b, pageId }));
+    copy.imagesByPage[pageId] = (note.imagesByPage[page.pageId] ?? []).map((i) => ({ ...i, pageId }));
+    return { ...page, pageId };
+  });
+  return copy;
+}

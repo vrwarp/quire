@@ -1,7 +1,9 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { WindowLockCoordinator } from '../src/engine/windowLock';
 import { decodeLatestWalFrame, encodePageQbin, encodeWalFrame } from '../src/engine/qbin';
-import type { PagePayload } from '../src/types';
+import { mergeNoteVersions, withFreshPageIds } from '../src/engine/syncEngine';
+import { DEFAULT_SETTINGS, createNewNote } from '../src/engine/storage';
+import type { HLC, NoteDocument, PagePayload, VectorStroke } from '../src/types';
 
 class FakeChannel {
   static open = new Set<FakeChannel>();
@@ -10,7 +12,7 @@ class FakeChannel {
     FakeChannel.open.add(this);
   }
   postMessage(data: unknown): void {
-    for (const peer of [...FakeChannel.open]) {
+    for (const peer of FakeChannel.open) {
       if (peer !== this) setTimeout(() => FakeChannel.open.has(peer) && peer.onmessage?.({ data }), 1);
     }
   }
@@ -195,5 +197,41 @@ describe('.wal replay after a torn append', () => {
     const wal = concat(frame('old'), new Uint8Array(64), frame('new'), frame('torn', 200).subarray(0, 900));
     expect(decodeLatestWalFrame(wal)?.strokes[0].id).toBe('new');
     expect(decodeLatestWalFrame(frame('torn', 200).subarray(0, 900))).toBeNull();
+  });
+});
+
+describe('mergeNoteVersions never drops ink', () => {
+  const ink = (id: string, pageId: string): VectorStroke => ({
+    id,
+    pageId,
+    tool: 'pen',
+    color: '#000',
+    width: 2,
+    points: [{ x: 1, y: 1, pressure: 0.5, altitude: 1, azimuth: 0, dtMs: 0 }],
+    bbox: { minX: 1, minY: 1, maxX: 1, maxY: 1 },
+  });
+  const base = createNewNote(DEFAULT_SETTINGS, null, 'Note');
+  base.pages.push({ ...base.pages[0], pageId: 'pg_second' });
+  const p1 = base.pages[0].pageId;
+  const version = (hlc: Partial<HLC>, strokes: Record<string, string[]>): NoteDocument => ({
+    ...structuredClone(base),
+    hlc: { ts: 1000, counter: 0, deviceId: 'dev_ipad', ...hlc },
+    strokesByPage: Object.fromEntries(
+      Object.entries(strokes).map(([pid, ids]) => [pid, ids.map((id) => ink(id, pid))])
+    ),
+  });
+
+  it('gives a conflict copy its own page ids so it cannot overwrite the original pages', () => {
+    const { merged, conflictCopy } = mergeNoteVersions(
+      version({}, { [p1]: ['a'] }),
+      version({ ts: 2000, deviceId: 'dev_mac' }, { [p1]: ['b'] })
+    );
+    const copy = withFreshPageIds(conflictCopy!);
+    const originalIds = merged.pages.map((p) => p.pageId);
+    expect(copy.pages).toHaveLength(2);
+    expect(new Set(copy.pages.map((p) => p.pageId)).size).toBe(2);
+    expect(copy.pages.some((p) => originalIds.includes(p.pageId))).toBe(false);
+    const moved = copy.strokesByPage[copy.pages[0].pageId];
+    expect(moved.map((s) => [s.id, s.pageId])).toEqual([['b', copy.pages[0].pageId]]);
   });
 });
