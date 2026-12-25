@@ -305,6 +305,16 @@ describe('storage worker blob GC', () => {
   const blobKeys = () =>
     sqlite.selectObjects('SELECT blob_key FROM blob_refs ORDER BY blob_key').map((r) => r.blob_key);
 
+  it('reads no note metadata when no blob is tracked', async () => {
+    await rpc('saveNote', { note: makeNote('gcnone', 2) });
+    sqlite.selectObjects('DELETE FROM blob_refs');
+    const db = sqlite as unknown as { selectObjects: (sql: string) => unknown };
+    const select = vi.spyOn(db, 'selectObjects');
+    expect(await rpc('runBlobGc')).toBe(0);
+    expect(select).toHaveBeenCalledTimes(1);
+    select.mockRestore();
+  });
+
   it('opens no page when every blob is referenced by note metadata', async () => {
     const note = makeNote('gcpdf', 10);
     note.pages[0].source = { kind: 'pdf', blobKey: 'doc.pdf', pageIndex: 0 } as never;

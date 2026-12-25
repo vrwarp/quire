@@ -517,6 +517,8 @@ async function runBlobGc(): Promise<number> {
   await ensureOpfsDirs();
   const tracked: Array<{ blob_key: string }> = db.selectObjects('SELECT blob_key FROM blob_refs');
   const orphans = new Set(tracked.map((row) => row.blob_key));
+  // Text- and ink-only libraries have no blobs: skip parsing every note's metadata
+  if (orphans.size === 0) return 0;
   const pageIds = new Set<string>();
   const allNoteRows: Array<Record<string, unknown>> = db.selectObjects(
     'SELECT id, pages_json, audio_sessions_json FROM notes'
