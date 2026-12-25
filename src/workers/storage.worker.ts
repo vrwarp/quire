@@ -283,15 +283,25 @@ async function retryWhileLocked<T>(acquire: () => Promise<T>): Promise<T> {
 }
 
 function closeAllStreamingHandles(): void {
-  for (const [, entry] of openAudioHandles) {
+  for (const key of [...openAudioHandles.keys()]) {
     try {
-      entry.handle.flush();
-      entry.handle.close();
+      closeStreamingHandle(key);
     } catch {
-      // ignore
+      // Every appended chunk was flushed already
     }
   }
-  openAudioHandles.clear();
+}
+
+/** Always releases the exclusive lock, even when the final flush fails. */
+function closeStreamingHandle(key: string): void {
+  const entry = openAudioHandles.get(key);
+  if (!entry) return;
+  openAudioHandles.delete(key);
+  try {
+    entry.handle.flush();
+  } finally {
+    entry.handle.close();
+  }
 }
 
 /** The search index is derived data: damage to it must never fail the save of a note. */
@@ -875,7 +885,16 @@ async function handleRpc(method: string, params: Record<string, unknown> = {}): 
       const key = String(params.key);
       const data = params.data as Uint8Array;
       sessionBlobKeys.add(key);
-      await writeOpfsSync(blobsDir!, key, data);
+      try {
+        await writeOpfsSync(blobsDir!, key, data);
+      } catch (err) {
+        // Without a blob_refs row GC would never find the partial file, and it holds the quota
+        // that ran out. An already tracked blob keeps its file.
+        if (!db.selectObject('SELECT 1 AS x FROM blob_refs WHERE blob_key = ?', [key])) {
+          await deleteOpfsFile(blobsDir!, key);
+        }
+        throw err;
+      }
       db.exec({
         sql: `INSERT INTO blob_refs(blob_key, ref_count, byte_size)
               VALUES (?, 1, ?)
@@ -899,9 +918,25 @@ async function handleRpc(method: string, params: Record<string, unknown> = {}): 
         entry = { handle, offset: handle.getSize() };
         openAudioHandles.set(key, entry);
       }
-      entry.handle.write(chunk, { at: entry.offset });
+      try {
+        writeFully(entry.handle, chunk, entry.offset);
+        entry.handle.flush();
+      } catch (err) {
+        // Drop the partial chunk and the handle: a handle that WebKit invalidated in the background
+        // fails forever, whereas the next chunk can reopen the file and keep recording.
+        try {
+          entry.handle.truncate(entry.offset);
+        } catch {
+          // Handle is dead
+        }
+        try {
+          closeStreamingHandle(key);
+        } catch {
+          // Report the write error instead
+        }
+        throw err;
+      }
       entry.offset += chunk.byteLength;
-      entry.handle.flush();
       db.exec({
         sql: `INSERT INTO blob_refs(blob_key, ref_count, byte_size)
               VALUES (?, 1, ?)
@@ -913,12 +948,7 @@ async function handleRpc(method: string, params: Record<string, unknown> = {}): 
 
     case 'finalizeBlobStream': {
       const key = String(params.key);
-      const entry = openAudioHandles.get(key);
-      if (entry) {
-        entry.handle.flush();
-        entry.handle.close();
-        openAudioHandles.delete(key);
-      }
+      closeStreamingHandle(key);
       return true;
     }
 

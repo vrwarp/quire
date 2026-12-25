@@ -352,3 +352,24 @@ describe('storage worker: damaged data', () => {
     expect(summaries.map((s) => s.id)).toEqual(['n1']);
   });
 });
+
+describe('storage worker: blob streams', () => {
+  it('keeps recording after one chunk write failed', async () => {
+    await rpc('appendBlobChunk', { key: 'aud', data: new Uint8Array([1, 2]) });
+    fault.onWrite = () => {
+      throw named('InvalidStateError');
+    };
+    await expect(rpc('appendBlobChunk', { key: 'aud', data: new Uint8Array([3]) })).rejects.toThrow();
+    fault.onWrite = null;
+    expect(quireDir('blobs').files.get('aud')!.locked).toBe(false);
+    await rpc('appendBlobChunk', { key: 'aud', data: new Uint8Array([4]) });
+    await rpc('finalizeBlobStream', { key: 'aud' });
+    expect(await rpc('loadBlob', { key: 'aud' })).toEqual(new Uint8Array([1, 2, 4]));
+  });
+
+  it('removes the partial file when a new blob does not fit on the disk', async () => {
+    fault.onWrite = () => 2;
+    await expect(rpc('saveBlob', { key: 'pdf', data: new Uint8Array(10) })).rejects.toThrow(/full/i);
+    expect(quireDir('blobs').files.has('pdf')).toBe(false);
+  });
+});
