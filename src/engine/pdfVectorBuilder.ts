@@ -11,9 +11,10 @@ import {
   degrees,
   rgb,
   type PDFFont,
+  type PDFRef,
 } from 'pdf-lib';
 import fontkit from '@pdf-lib/fontkit';
-import type { NoteDocument, PageDescriptor, PaperTheme, VectorStroke } from '../types';
+import type { NoteDocument, PageDescriptor, PaperTemplate, PaperTheme, VectorStroke } from '../types';
 import { buildStrokeOutline } from './inkMath';
 import { resolveStrokeColor } from './canvasRenderer';
 import { PAPER_THEME_PALETTE, getPaperTemplateGeometry } from './paperTemplate';
@@ -101,68 +102,67 @@ function pushIsolatedOps(page: PDFPage, ops: string[]): void {
   );
 }
 
-function drawPaperTemplatePdf(page: PDFPage, desc: PageDescriptor): void {
-  if (desc.source.kind !== 'template') return;
-  const { template, theme } = desc.source;
-  const { widthPt: w, heightPt: h } = desc;
+function buildPaperTemplateOps(
+  template: PaperTemplate,
+  theme: PaperTheme,
+  w: number,
+  h: number
+): string {
   const palette = PAPER_THEME_PALETTE[theme];
 
-  page.drawRectangle({
-    x: 0,
-    y: 0,
-    width: w,
-    height: h,
-    color: rgb(palette.bgRgb.r, palette.bgRgb.g, palette.bgRgb.b),
-  });
+  const bg = palette.bgRgb;
+  const ops = ['q', `${bg.r} ${bg.g} ${bg.b} rg`, `0 0 ${w} ${h} re`, 'f'];
 
-  if (template === 'blank') return;
+  if (template !== 'blank') {
+    const geom = getPaperTemplateGeometry(template, w, h);
+    const rule = palette.rulePdfRgb;
+    const hLine = (y: string) => ops.push(`0 ${y} m`, `${w} ${y} l`, 'S');
+    const vLine = (x: string) => ops.push(`${x} 0 m`, `${x} ${h} l`, 'S');
+    ops.push(`${rule.r} ${rule.g} ${rule.b} RG`, `${rule.r} ${rule.g} ${rule.b} rg`);
 
-  const geom = getPaperTemplateGeometry(template, w, h);
-  const lineColor = rgb(palette.rulePdfRgb.r, palette.rulePdfRgb.g, palette.rulePdfRgb.b);
-  const marginColor = rgb(palette.marginPdfRgb.r, palette.marginPdfRgb.g, palette.marginPdfRgb.b);
-
-  if (geom.kind === 'lined') {
-    for (const yTop of geom.ruleYsPt) {
-      const yPdf = h - yTop;
-      page.drawLine({
-        start: { x: 0, y: yPdf },
-        end: { x: w, y: yPdf },
-        thickness: geom.ruleStrokeWidthPt,
-        color: lineColor,
-      });
-    }
-    page.drawLine({
-      start: { x: geom.marginXPt, y: 0 },
-      end: { x: geom.marginXPt, y: h },
-      thickness: geom.marginStrokeWidthPt,
-      color: marginColor,
-    });
-  } else if (geom.kind === 'grid') {
-    for (const x of geom.verticalXsPt) {
-      page.drawLine({
-        start: { x, y: 0 },
-        end: { x, y: h },
-        thickness: geom.strokeWidthPt,
-        color: lineColor,
-      });
-    }
-    for (const yTop of geom.horizontalYsPt) {
-      const yPdf = h - yTop;
-      page.drawLine({
-        start: { x: 0, y: yPdf },
-        end: { x: w, y: yPdf },
-        thickness: geom.strokeWidthPt,
-        color: lineColor,
-      });
-    }
-  } else if (geom.kind === 'dotted') {
-    for (const yTop of geom.ysPt) {
-      const yPdf = h - yTop;
-      for (const x of geom.xsPt) {
-        page.drawCircle({ x, y: yPdf, size: geom.radiusPt, color: lineColor });
+    if (geom.kind === 'lined') {
+      const margin = palette.marginPdfRgb;
+      ops.push(`${geom.ruleStrokeWidthPt} w`);
+      for (const yTop of geom.ruleYsPt) hLine(n4(h - yTop));
+      ops.push(`${margin.r} ${margin.g} ${margin.b} RG`, `${geom.marginStrokeWidthPt} w`);
+      vLine(n4(geom.marginXPt));
+    } else if (geom.kind === 'grid') {
+      ops.push(`${geom.strokeWidthPt} w`);
+      for (const x of geom.verticalXsPt) vLine(n4(x));
+      for (const yTop of geom.horizontalYsPt) hLine(n4(h - yTop));
+    } else if (geom.kind === 'dotted') {
+      for (const yTop of geom.ysPt) {
+        for (const x of geom.xsPt) appendFilledCircle(ops, x, h - yTop, geom.radiusPt);
       }
     }
   }
+
+  ops.push('Q');
+  return ops.join('\n');
+}
+
+/**
+ * Draws the paper background. Pages with the same paper and size share one content stream, so a
+ * long dotted notebook does not carry thousands of dot paths per page.
+ */
+function drawPaperTemplatePdf(
+  outPdf: PDFDocument,
+  page: PDFPage,
+  desc: PageDescriptor,
+  streams: Map<string, PDFRef>
+): void {
+  if (desc.source.kind !== 'template') return;
+  const { template, theme } = desc.source;
+  const { widthPt: w, heightPt: h } = desc;
+  const key = `${template}|${theme}|${w}|${h}`;
+  let ref = streams.get(key);
+  if (!ref) {
+    ref = outPdf.context.register(
+      outPdf.context.flateStream(buildPaperTemplateOps(template, theme, w, h))
+    );
+    streams.set(key, ref);
+  }
+  page.node.addContentStream(ref);
 }
 
 /**
@@ -366,6 +366,7 @@ export async function buildVectorPdfBytes(input: VectorPdfBuildInput): Promise<U
   const times = await outPdf.embedFont(StandardFonts.TimesRoman);
   const courier = await outPdf.embedFont(StandardFonts.Courier);
 
+  const templateStreams = new Map<string, PDFRef>();
   // Remaining copied pages per source blob, in export order (null = blob missing).
   const copiedSourcePages = new Map<string, { pageCount: number; queue: PDFPage[] } | null>();
   const indices =
@@ -423,7 +424,7 @@ export async function buildVectorPdfBytes(input: VectorPdfBuildInput): Promise<U
     } else {
       pdfPage = outPdf.addPage([desc.widthPt, desc.heightPt]);
       if (includeBackground) {
-        drawPaperTemplatePdf(pdfPage, desc);
+        drawPaperTemplatePdf(outPdf, pdfPage, desc, templateStreams);
       }
     }
 
