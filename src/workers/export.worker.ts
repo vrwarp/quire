@@ -1,5 +1,5 @@
 /// <reference lib="webworker" />
-import { Zip, ZipDeflate, Unzip, UnzipInflate, strToU8, strFromU8 } from 'fflate';
+import { Zip, ZipDeflate, ZipPassThrough, Unzip, UnzipInflate, strToU8, strFromU8 } from 'fflate';
 import type { AppSettings, Folder, NoteDocument } from '../types';
 import { buildVectorPdfBytes } from '../engine/pdfVectorBuilder';
 
@@ -48,8 +48,45 @@ async function loadUnicodeFont(fontUrl?: string): Promise<Uint8Array | null> {
   }
 }
 
+/** Audio and raster images gain nothing from deflate. Blob keys carry no extension, so sniff. */
+function isCompressedMedia(d: Uint8Array): boolean {
+  if (d.byteLength < 12) return false;
+  const tag = (at: number) => String.fromCharCode(d[at], d[at + 1], d[at + 2], d[at + 3]);
+  return (
+    (d[0] === 0xff && d[1] === 0xd8 && d[2] === 0xff) || // JPEG
+    (d[0] === 0x1a && d[1] === 0x45 && d[2] === 0xdf && d[3] === 0xa3) || // WebM
+    tag(0) === '\x89PNG' ||
+    tag(4) === 'ftyp' || // MP4 / M4A / HEIC
+    (tag(0) === 'RIFF' && tag(8) === 'WEBP')
+  );
+}
+
+const isPdf = (d: Uint8Array): boolean =>
+  d[0] === 0x25 && d[1] === 0x50 && d[2] === 0x44 && d[3] === 0x46;
+
+/** Compact JSON in one chunk per array item, so a library never becomes a single huge string. */
+function* manifestChunks(manifest: Record<string, unknown>): Generator<string> {
+  let sep = '{';
+  for (const [key, value] of Object.entries(manifest)) {
+    if (value === undefined) continue;
+    yield `${sep}${JSON.stringify(key)}:`;
+    sep = ',';
+    if (Array.isArray(value)) {
+      yield '[';
+      for (let i = 0; i < value.length; i++) {
+        yield (i > 0 ? ',' : '') + (JSON.stringify(value[i]) ?? 'null');
+      }
+      yield ']';
+    } else {
+      yield JSON.stringify(value);
+    }
+  }
+  yield sep === '{' ? '{}' : '}';
+}
+
 function streamZipFiles(
-  entries: Array<{ path: string; data: Uint8Array }>,
+  manifest: Record<string, unknown>,
+  blobs: Record<string, Uint8Array>,
   onProgress?: (pct: number, label: string) => void
 ): Promise<Uint8Array> {
   return new Promise((resolve, reject) => {
@@ -76,23 +113,28 @@ function streamZipFiles(
       }
     });
 
-    for (let i = 0; i < entries.length; i++) {
-      const entry = entries[i];
-      onProgress?.(
-        Math.round(((i + 0.5) / Math.max(1, entries.length)) * 95),
-        `Packing ${entry.path}…`
-      );
-      const isAlreadyCompressed =
-        entry.path.endsWith('.pdf') ||
-        entry.path.endsWith('.m4a') ||
-        entry.path.endsWith('.webm') ||
-        entry.path.endsWith('.jpg') ||
-        entry.path.endsWith('.png') ||
-        entry.path.endsWith('.webp');
-      const stream = new ZipDeflate(entry.path, { level: isAlreadyCompressed ? 1 : 6 });
+    const keys = Object.keys(blobs);
+    const total = keys.length + 1;
+    const report = (i: number, path: string) =>
+      onProgress?.(Math.round(((i + 0.5) / total) * 95), `Packing ${path}…`);
+
+    report(0, 'manifest.json');
+    const manifestStream = new ZipDeflate('manifest.json', { level: 6 });
+    zip.add(manifestStream);
+    for (const chunk of manifestChunks(manifest)) manifestStream.push(strToU8(chunk));
+    manifestStream.push(new Uint8Array(0), true);
+
+    keys.forEach((key, i) => {
+      const path = `blobs/${key}`;
+      const data = blobs[key];
+      report(i + 1, path);
+      const stream = isCompressedMedia(data)
+        ? new ZipPassThrough(path)
+        : new ZipDeflate(path, { level: isPdf(data) ? 1 : 6 });
       zip.add(stream);
-      stream.push(entry.data, true);
-    }
+      stream.push(data, true);
+      delete blobs[key]; // lets the source go before the next one is packed
+    });
 
     zip.end();
     onProgress?.(100, 'Archive ready');
@@ -194,13 +236,7 @@ self.onmessage = async (ev: MessageEvent<ExportWorkerRequest>) => {
     if (method === 'packArchive') {
       const manifest = params.manifest as Record<string, unknown>;
       const blobs = params.blobs as Record<string, Uint8Array>;
-      const entries: Array<{ path: string; data: Uint8Array }> = [
-        { path: 'manifest.json', data: strToU8(JSON.stringify(manifest, null, 2)) },
-      ];
-      for (const [key, data] of Object.entries(blobs)) {
-        entries.push({ path: `blobs/${key}`, data });
-      }
-      const archiveBytes = await streamZipFiles(entries, emitProgress);
+      const archiveBytes = await streamZipFiles(manifest, blobs, emitProgress);
       self.postMessage({ id, ok: true, result: archiveBytes } satisfies ExportWorkerResponse, [
         archiveBytes.buffer,
       ]);
