@@ -34,6 +34,8 @@ const BLOCK_BYTES = BLOCK_RECORDS * RECORD_BYTES; // 524,288 bytes (512 KB)
 const OPFS_TRACE_FILENAME = 'quire-input-trace.bin';
 // Upper bound on how much staged input a page reload / WebContent process kill can lose
 const OPFS_PERSIST_INTERVAL_MS = 2000;
+const OPFS_LOCK_ATTEMPTS = 6;
+const OPFS_LOCK_RETRY_MS = 200;
 // The trace shares the origin's quota with the user's notes, so the file must stay bounded. Trimming
 // a quarter at a time keeps the cost of moving the retained records down rare.
 const OPFS_TRIM_TO_RECORDS = Math.floor(MAX_RETAINED_RECORDS * 0.75);
@@ -99,7 +101,16 @@ async function initOpfs(): Promise<void> {
       }
     ).createSyncAccessHandle;
     if (typeof createSync !== 'function') return;
-    handle = await createSync.call(fileHandle);
+    // After a reload the old page's worker can still hold the exclusive lock for a moment. Giving up
+    // at once would hide the saved trace and keep the whole new session in RAM.
+    for (let attempt = 1; !handle; attempt++) {
+      try {
+        handle = await createSync.call(fileHandle);
+      } catch (err) {
+        if (attempt >= OPFS_LOCK_ATTEMPTS) throw err;
+        await new Promise((resolve) => setTimeout(resolve, OPFS_LOCK_RETRY_MS));
+      }
+    }
     // Start a clean session file or keep existing records if aligned
     const existingBytes = handle.getSize();
     const existingRecs = Math.floor(existingBytes / RECORD_BYTES);

@@ -187,6 +187,19 @@ describe('input recorder worker', () => {
     expect(await w.exportIds()).toEqual([0, 1, 2, 3]);
   });
 
+  it('waits for the previous page to release the trace file after a reload', async () => {
+    const saved = new FakeHandle(new Uint8Array(makeRecords(CHUNK_CAPACITY)));
+    let attempts = 0;
+    const w = await startWorker(async () => {
+      if (++attempts < 3) throw new DOMException('locked', 'NoModificationAllowedError');
+      return saved;
+    });
+    await w.send({ type: 'chunk', buffer: makeRecords(2), count: 2 });
+    const stats = await w.stats();
+    expect(stats.backend).toBe('opfs');
+    expect(stats.retainedRecords).toBe(CHUNK_CAPACITY + 2);
+  });
+
   it('answers an export that fails instead of leaving the caller waiting', async () => {
     const handle = new FakeHandle();
     const w = await startWorker(async () => handle);
