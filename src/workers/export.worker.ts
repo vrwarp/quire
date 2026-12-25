@@ -1,5 +1,5 @@
 /// <reference lib="webworker" />
-import { Zip, ZipDeflate, Unzip, UnzipInflate, strToU8, strFromU8 } from 'fflate';
+import { Zip, ZipDeflate, unzipSync, strToU8, strFromU8 } from 'fflate';
 import type { AppSettings, Folder, NoteDocument } from '../types';
 import { buildVectorPdfBytes } from '../engine/pdfVectorBuilder';
 
@@ -10,7 +10,8 @@ import { buildVectorPdfBytes } from '../engine/pdfVectorBuilder';
  * - Zip-bomb & path-traversal safety bounds during import
  */
 
-const MAX_UNZIPPED_BYTES = 512 * 1024 * 1024; // 512 MB safety cap
+const MAX_UNZIPPED_BYTES = 512 * 1024 * 1024; // 512 MB safety cap (floor)
+const MAX_EXPANSION_RATIO = 16;
 
 export interface ExportWorkerRequest {
   id: number;
@@ -48,7 +49,7 @@ async function loadUnicodeFont(fontUrl?: string): Promise<Uint8Array | null> {
   }
 }
 
-function streamZipFiles(
+export function streamZipFiles(
   entries: Array<{ path: string; data: Uint8Array }>,
   onProgress?: (pct: number, label: string) => void
 ): Promise<Uint8Array> {
@@ -99,66 +100,45 @@ function streamZipFiles(
   });
 }
 
-function streamUnzipBytes(
-  bytes: Uint8Array,
-  onProgress?: (pct: number, label: string) => void
-): Promise<Record<string, Uint8Array>> {
-  return new Promise((resolve, reject) => {
-    const files: Record<string, Uint8Array> = {};
-    let totalExtracted = 0;
-    let failed = false;
-
-    const unzip = new Unzip((file) => {
-      const safeName = file.name.replace(/^\/+/, '');
-      if (!safeName || safeName.includes('..') || safeName.includes('\\')) {
-        failed = true;
-        reject(new Error(`Unsafe archive entry path: ${file.name}`));
-        return;
-      }
-      const chunks: Uint8Array[] = [];
-      let fileLen = 0;
-      file.ondata = (err, data, final) => {
-        if (failed) return;
-        if (err) {
-          failed = true;
-          reject(err);
-          return;
+/**
+ * Reads entries through the ZIP central directory. The streaming `Unzip` reader has to guess
+ * where each entry ends by scanning the compressed bytes for a `PK` signature (our writer emits
+ * data descriptors), so a large PDF/audio blob containing those 4 bytes made a perfectly good
+ * backup impossible to restore. A truncated file has no central directory and is rejected whole.
+ */
+export function unzipArchive(bytes: Uint8Array): Record<string, Uint8Array> {
+  // Scale the bomb guard with the archive: large libraries must restore from their own backups
+  const maxBytes = Math.max(MAX_UNZIPPED_BYTES, bytes.byteLength * MAX_EXPANSION_RATIO);
+  let totalExtracted = 0;
+  const expectedSizes = new Map<string, number>();
+  let entries: Record<string, Uint8Array>;
+  try {
+    entries = unzipSync(bytes, {
+      filter: (file) => {
+        const safeName = file.name.replace(/^\/+/, '');
+        if (!safeName || safeName.includes('..') || safeName.includes('\\')) {
+          throw new Error(`Unsafe archive entry path: ${file.name}`);
         }
-        if (data && data.byteLength > 0) {
-          totalExtracted += data.byteLength;
-          if (totalExtracted > MAX_UNZIPPED_BYTES) {
-            failed = true;
-            reject(new Error('Archive exceeds 512 MB safety limit'));
-            return;
-          }
-          chunks.push(data);
-          fileLen += data.byteLength;
+        totalExtracted += file.originalSize;
+        if (totalExtracted > maxBytes) {
+          throw new Error(`Archive exceeds ${Math.round(maxBytes / (1024 * 1024))} MB safety limit`);
         }
-        if (final) {
-          const out = new Uint8Array(fileLen);
-          let off = 0;
-          for (const c of chunks) {
-            out.set(c, off);
-            off += c.byteLength;
-          }
-          files[safeName] = out;
-        }
-      };
-      file.start();
+        expectedSizes.set(file.name, file.originalSize);
+        return true;
+      },
     });
-
-    unzip.register(UnzipInflate);
-    onProgress?.(35, 'Decompressing .quire archive…');
-    try {
-      unzip.push(bytes, true);
-      if (!failed) {
-        onProgress?.(100, 'Archive unpacked');
-        resolve(files);
-      }
-    } catch (err) {
-      if (!failed) reject(err);
+  } catch (err) {
+    if ((err as { code?: number }).code === undefined) throw err;
+    throw new Error('Archive is damaged or incomplete', { cause: err });
+  }
+  const files: Record<string, Uint8Array> = {};
+  for (const [name, data] of Object.entries(entries)) {
+    if (data.byteLength !== expectedSizes.get(name)) {
+      throw new Error('Archive is damaged or incomplete');
     }
-  });
+    files[name.replace(/^\/+/, '')] = data;
+  }
+  return files;
 }
 
 self.onmessage = async (ev: MessageEvent<ExportWorkerRequest>) => {
@@ -209,7 +189,9 @@ self.onmessage = async (ev: MessageEvent<ExportWorkerRequest>) => {
 
     if (method === 'unpackArchive') {
       const bytes = params.bytes as Uint8Array;
-      const entries = await streamUnzipBytes(bytes, emitProgress);
+      emitProgress(35, 'Decompressing .quire archive…');
+      const entries = unzipArchive(bytes);
+      emitProgress(100, 'Archive unpacked');
       const manifestBytes = entries['manifest.json'];
       if (!manifestBytes) {
         throw new Error('Invalid .quire archive: missing manifest.json');

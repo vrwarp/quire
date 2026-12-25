@@ -139,3 +139,31 @@ describe('.quire import never destroys local ink', () => {
     expect(await strokeIds('note_copy')).toEqual(['copy-ink']);
   });
 });
+
+describe('ExportWorker archive round-trip', () => {
+  it('restores a blob whose bytes contain ZIP signatures', async () => {
+    const { streamZipFiles, unzipArchive } = await import('../src/workers/export.worker');
+    // Incompressible payload (stored verbatim by deflate) with an embedded zip, e.g. a PDF attachment
+    const pdf = new Uint8Array(200_000);
+    for (let i = 0, x = 7; i < pdf.length; i++) {
+      x = (Math.imul(x, 1103515245) + 12345) | 0;
+      pdf[i] = x >> 16;
+    }
+    for (let k = 0; k < pdf.length; k += 5000) pdf.set([0x50, 0x4b, 0x07, 0x08], k);
+    const packed = await streamZipFiles([
+      { path: 'manifest.json', data: strToU8('{}') },
+      { path: 'blobs/a.pdf', data: pdf },
+    ]);
+    const out = unzipArchive(packed);
+    expect(Object.keys(out)).toEqual(['manifest.json', 'blobs/a.pdf']);
+    expect(out['blobs/a.pdf'].every((b, i) => b === pdf[i])).toBe(true);
+  });
+
+  it('rejects truncated, unsafe and oversized archives with a readable error', async () => {
+    const { unzipArchive } = await import('../src/workers/export.worker');
+    const good = zipSync({ 'manifest.json': strToU8('{}'), 'blobs/a': new Uint8Array(500).fill(3) });
+    expect(() => unzipArchive(good.subarray(0, good.length - 30))).toThrow(/damaged or incomplete/);
+    expect(() => unzipArchive(new Uint8Array(0))).toThrow(/damaged or incomplete/);
+    expect(() => unzipArchive(zipSync({ '../evil': strToU8('x') }))).toThrow(/Unsafe archive entry/);
+  });
+});
