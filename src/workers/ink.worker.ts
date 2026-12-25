@@ -241,6 +241,33 @@ function computeReplayDirtyRect(
   return { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
 }
 
+/** Device-pixel bounds of the lasso marquee; the pad covers its 1.5 px line at miter limit 10. */
+function computeMarqueeDirtyRect(
+  msg: Extract<InkWorkerMessage, { type: 'lasso-overlay' }>
+): DirtyRect | null {
+  if (!canvas || msg.polygon.length < 2) return null;
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (let i = 0; i < msg.polygon.length; i++) {
+    const p = msg.polygon[i];
+    if (p.x < minX) minX = p.x;
+    if (p.y < minY) minY = p.y;
+    if (p.x > maxX) maxX = p.x;
+    if (p.y > maxY) maxY = p.y;
+  }
+  const pad = Math.ceil(12 * dpr);
+  const ox = msg.offsetX + msg.dx * msg.zoom;
+  const oy = msg.offsetY + msg.dy * msg.zoom;
+  const x0 = Math.max(0, Math.floor((ox + minX * msg.zoom) * dpr) - pad);
+  const y0 = Math.max(0, Math.floor((oy + minY * msg.zoom) * dpr) - pad);
+  const x1 = Math.min(canvas.width, Math.ceil((ox + maxX * msg.zoom) * dpr) + pad);
+  const y1 = Math.min(canvas.height, Math.ceil((oy + maxY * msg.zoom) * dpr) + pad);
+  if (!(x1 > x0) || !(y1 > y0)) return null;
+  return { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
+}
+
 /**
  * Pen outline cache for the active wet stroke: the same vertices as
  * `buildStrokeOutline(points, width, false)`, kept across appends. Appending a point only
@@ -631,7 +658,11 @@ self.onmessage = (event: MessageEvent<InkWorkerMessage>) => {
   if (msg.type === 'lasso-overlay') {
     const t0 = performance.now();
     clearPreviousDirty();
-    fullSurfaceDirty = true;
+    if (msg.liftedStrokes.length === 0) {
+      lastDirtyRect = computeMarqueeDirtyRect(msg);
+    } else {
+      fullSurfaceDirty = true;
+    }
     ctx.save();
     ctx.scale(dpr, dpr);
     ctx.translate(msg.offsetX, msg.offsetY);
