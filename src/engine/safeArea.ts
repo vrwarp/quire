@@ -126,21 +126,43 @@ function readEnvSafeTop(): number {
   return parseFloat(getComputedStyle(probe).paddingTop) || 0;
 }
 
+let lastApplied: { insets: ChromeInsets; standalone: boolean } | null = null;
+
 function apply(): void {
-  const root = document.documentElement;
-  const insets = computeChromeInsets({
-    standalone: detectStandalone(),
+  const standalone = detectStandalone();
+  const env: ChromeEnvironment = {
+    standalone,
     iPad: detectIPad(),
     viewportWidth: window.innerWidth,
     viewportHeight: window.innerHeight,
     screenWidth: window.screen?.width ?? 0,
     screenHeight: window.screen?.height ?? 0,
-    envSafeTop: readEnvSafeTop(),
-  });
-  root.style.setProperty('--status-bar-fallback', `${insets.statusBarFallback}px`);
-  root.style.setProperty('--window-controls-inset', `${insets.windowControlsInset}px`);
-  root.toggleAttribute('data-windowed', insets.windowed);
-  root.toggleAttribute('data-standalone', detectStandalone());
+    envSafeTop: 0,
+  };
+  let insets = computeChromeInsets(env);
+  // The real env() value can only cancel the fallback, and reading it forces a
+  // synchronous style pass, so probe only when a fallback is on the table.
+  if (insets.statusBarFallback > 0) {
+    insets = computeChromeInsets({ ...env, envSafeTop: readEnvSafeTop() });
+  }
+
+  // This runs once per frame of a window resize; writing a custom property on
+  // <html> invalidates style for the whole document, so write only changes.
+  const prev = lastApplied;
+  lastApplied = { insets, standalone };
+  const root = document.documentElement;
+  if (prev?.insets.statusBarFallback !== insets.statusBarFallback) {
+    root.style.setProperty('--status-bar-fallback', `${insets.statusBarFallback}px`);
+  }
+  if (prev?.insets.windowControlsInset !== insets.windowControlsInset) {
+    root.style.setProperty('--window-controls-inset', `${insets.windowControlsInset}px`);
+  }
+  if (prev?.insets.windowed !== insets.windowed) {
+    root.toggleAttribute('data-windowed', insets.windowed);
+  }
+  if (prev?.standalone !== standalone) {
+    root.toggleAttribute('data-standalone', standalone);
+  }
 }
 
 let installed = false;
