@@ -165,3 +165,59 @@ describe('PageSlot PDF tile lifetime', () => {
     expect(draws.at(-1)).toMatchObject({ canvas: pdfCanvas(), op: 'multiply' });
   });
 });
+
+describe('PageSlot high-zoom sub-tile', () => {
+  const zoom = 3;
+  let subTiles: FakeBitmap[] = [];
+  const wait = (ms: number) => act(async () => void (await new Promise((r) => setTimeout(r, ms))));
+  const subCanvas = () => host.querySelectorAll<HTMLCanvasElement>('.pdf-canvas-layer')[1];
+
+  beforeEach(() => {
+    subTiles = [];
+    vi.stubGlobal('devicePixelRatio', 2);
+    vi.stubGlobal('innerWidth', 1366);
+    vi.stubGlobal('innerHeight', 1024);
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockReturnValue(
+      new DOMRect(0, 0, 612 * zoom, 792 * zoom)
+    );
+    pdfEngine.renderPageSubTile.mockImplementation(async (_b, _p, _s, _r, rect) => {
+      const bmp = new FakeBitmap(rect.wPx, rect.hPx);
+      subTiles.push(bmp);
+      return bmp;
+    });
+  });
+  afterEach(() => vi.unstubAllGlobals());
+
+  it('covers a landscape iPad viewport without stretching the PDF under the ink', async () => {
+    await show({ zoom });
+    await wait(170);
+    const scale = pdfEngine.renderPageSubTile.mock.calls[0][2] as number;
+    const sc = subCanvas();
+    // Pixels per CSS px must equal the scale the PDF was rasterized at, on both axes
+    expect(sc.width / parseFloat(sc.style.width)).toBeCloseTo(scale / zoom, 5);
+    expect(sc.height / parseFloat(sc.style.height)).toBeCloseTo(scale / zoom, 5);
+    expect(parseFloat(sc.style.width)).toBeCloseTo(1366, 0);
+  });
+
+  it('keeps highlights visible on the sub-tile and closes its bitmap on unmount', async () => {
+    await show({ zoom });
+    await wait(170);
+    draws = [];
+    await show({ zoom, strokes: [stroke('h1')] });
+    expect(draws.filter((d) => d.canvas === subCanvas()).at(-1)?.op).toBe('multiply');
+
+    render(null, host);
+    await wait(120); // passive cleanups run after paint
+    expect(subTiles.map((b) => b.width)).toEqual([0]);
+  });
+
+  it('drops the old sub-tile when the zoom changes and no replacement can be rendered', async () => {
+    await show({ zoom });
+    await wait(170);
+    expect(subCanvas().style.display).toBe('block');
+    pdfEngine.renderPageSubTile.mockResolvedValue(null);
+    await show({ zoom: 2.5 });
+    await wait(170);
+    expect(subCanvas().style.display).toBe('none');
+  });
+});

@@ -32,6 +32,9 @@ function sameStrokeRefs(a: VectorStroke[], b: VectorStroke[]): boolean {
   return true;
 }
 
+/** Longest sub-tile edge: covers a 13" iPad viewport at 2x in either orientation. */
+const MAX_SUB_TILE_PX = 2800;
+
 interface PageSlotProps {
   page: PageDescriptor;
   pageIndex: number;
@@ -97,6 +100,14 @@ export function PageSlot({
   const hlCanvasRef = useRef<HTMLCanvasElement>(null);
   const penCanvasRef = useRef<HTMLCanvasElement>(null);
   const pdfBitmapRef = useRef<ImageBitmap | null>(null);
+  // Viewport sub-tile owned by this component (not by pdfEngine's LRU): we must close it
+  const pdfSubTileRef = useRef<{
+    bitmap: ImageBitmap;
+    leftPx: number;
+    topPx: number;
+    widthPx: number;
+    heightPx: number;
+  } | null>(null);
 
   const prevHlStateRef = useRef<{
     strokes: VectorStroke[];
@@ -192,6 +203,38 @@ export function PageSlot({
     }
   }, []);
 
+  // The sub-tile sits above the full-page canvas, so it needs the highlighters composited in too
+  const compositeSubTileWithHighlighters = useCallback((hasHighlighters: boolean, shouldInvert: boolean) => {
+    const subCanvas = pdfSubTileCanvasRef.current;
+    const tile = pdfSubTileRef.current;
+    const slot = slotRef.current;
+    if (!subCanvas || !tile || !slot) return;
+    const ctx = subCanvas.getContext('2d');
+    if (!ctx) return;
+    ctx.globalCompositeOperation = 'source-over';
+    ctx.drawImage(tile.bitmap, 0, 0);
+    const hl = hlCanvasRef.current;
+    if (!shouldInvert && hasHighlighters && hl && hl.width > 1) {
+      const pageW = parseFloat(slot.style.width);
+      const pageH = parseFloat(slot.style.height);
+      if (!(pageW > 0) || !(pageH > 0)) return;
+      ctx.save();
+      ctx.globalCompositeOperation = 'multiply';
+      ctx.drawImage(
+        hl,
+        (tile.leftPx / pageW) * hl.width,
+        (tile.topPx / pageH) * hl.height,
+        (tile.widthPx / pageW) * hl.width,
+        (tile.heightPx / pageH) * hl.height,
+        0,
+        0,
+        subCanvas.width,
+        subCanvas.height
+      );
+      ctx.restore();
+    }
+  }, []);
+
   // Render lazy PDF tile only when page is inside the visible ±2 virtualization window
   useEffect(() => {
     if (!isVisible || page.source.kind !== 'pdf') {
@@ -220,11 +263,12 @@ export function PageSlot({
     // High-zoom crisp viewport sub-tile pass when zoom*dpr exceeds the 2400px full-page cap
     const subCanvas = pdfSubTileCanvasRef.current;
     if (subCanvas) {
-      if (zoom * dpr <= maxScaleForPage + 0.15) {
-        subCanvas.style.display = 'none';
-        subCanvas.width = 1;
-        subCanvas.height = 1;
-      } else {
+      // A sub-tile left from the previous zoom is positioned for that zoom: drop it right away
+      // instead of leaving misplaced PDF content up until (or unless) a replacement arrives.
+      subCanvas.style.display = 'none';
+      subCanvas.width = 1;
+      subCanvas.height = 1;
+      if (zoom * dpr > maxScaleForPage + 0.15) {
         const timer = window.setTimeout(() => {
           if (cancelled || !slotRef.current || !pdfSubTileCanvasRef.current) return;
           const rect = slotRef.current.getBoundingClientRect();
@@ -234,11 +278,20 @@ export function PageSlot({
           const visBottom = Math.min(rect.height, window.innerHeight - rect.top);
           if (visRight - visLeft < 16 || visBottom - visTop < 16) return;
 
-          const targetScale = Math.min(zoom * dpr, 6);
-          const xPx = Math.floor(visLeft * dpr);
-          const yPx = Math.floor(visTop * dpr);
-          const wPx = Math.min(2048, Math.ceil((visRight - visLeft) * dpr));
-          const hPx = Math.min(2048, Math.ceil((visBottom - visTop) * dpr));
+          // Fit the size and scale caps by lowering the tile's pixel density as a whole. Clamping
+          // the pixel rect or the scale on its own stretches or shifts the PDF under the ink.
+          const density = Math.min(
+            dpr,
+            6 / zoom,
+            MAX_SUB_TILE_PX / (visRight - visLeft),
+            MAX_SUB_TILE_PX / (visBottom - visTop)
+          );
+          const targetScale = zoom * density;
+          if (targetScale <= maxScaleForPage) return; // no sharper than the full-page tile
+          const xPx = Math.floor(visLeft * density);
+          const yPx = Math.floor(visTop * density);
+          const wPx = Math.ceil((visRight - visLeft) * density);
+          const hPx = Math.ceil((visBottom - visTop) * density);
 
           void pdfEngine
             .renderPageSubTile(blobKey, pdfPageNumber, targetScale, rotation, {
@@ -254,21 +307,29 @@ export function PageSlot({
                 return;
               }
               const sc = pdfSubTileCanvasRef.current;
+              const tile = {
+                bitmap: bmp,
+                leftPx: xPx / density,
+                topPx: yPx / density,
+                widthPx: wPx / density,
+                heightPx: hPx / density,
+              };
+              pdfSubTileRef.current = tile;
               sc.width = bmp.width;
               sc.height = bmp.height;
+              sc.style.left = `${tile.leftPx}px`;
+              sc.style.top = `${tile.topPx}px`;
+              sc.style.width = `${tile.widthPx}px`;
+              sc.style.height = `${tile.heightPx}px`;
+              compositeSubTileWithHighlighters((prevHlStateRef.current?.strokes.length ?? 0) > 0, invertPdf);
               sc.style.display = 'block';
-              sc.style.left = `${visLeft}px`;
-              sc.style.top = `${visTop}px`;
-              sc.style.width = `${visRight - visLeft}px`;
-              sc.style.height = `${visBottom - visTop}px`;
-              const sctx = sc.getContext('2d');
-              sctx?.drawImage(bmp, 0, 0);
-              bmp.close();
             });
         }, 140);
         return () => {
           cancelled = true;
           window.clearTimeout(timer);
+          pdfSubTileRef.current?.bitmap.close();
+          pdfSubTileRef.current = null;
         };
       }
     }
@@ -285,6 +346,7 @@ export function PageSlot({
     invertPdf,
     pdfTileEpoch,
     compositePdfWithHighlighters,
+    compositeSubTileWithHighlighters,
   ]);
 
   // Synchronously commit Dry Highlighter + Dry Pen updates BEFORE the next browser paint frame
@@ -332,6 +394,7 @@ export function PageSlot({
         };
         if (page.source.kind === 'pdf') {
           compositePdfWithHighlighters(visibleHlStrokes.length > 0, invertPdf);
+          compositeSubTileWithHighlighters(visibleHlStrokes.length > 0, invertPdf);
         }
       }
     }
@@ -414,6 +477,7 @@ export function PageSlot({
     replaySessionId,
     replayTimeMs,
     compositePdfWithHighlighters,
+    compositeSubTileWithHighlighters,
   ]);
 
   // Load object URLs for embedded images
