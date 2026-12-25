@@ -650,7 +650,25 @@ export async function importQuireArchive(
     } else {
       const { merged, conflictCopy: divergent } = mergeNoteVersions(existing, incoming);
       const conflictCopy = divergent && withFreshPageIds(divergent, () => true);
-      await quireStorage.saveNote(merged);
+      if (merged !== existing) {
+        await quireStorage.saveNote(merged);
+        // saveNote only writes non-empty pages: clear ink the newer version erased
+        for (const { pageId } of merged.pages) {
+          const isEmpty = (n: NoteDocument): boolean =>
+            !n.strokesByPage[pageId]?.length &&
+            !n.textBoxesByPage[pageId]?.length &&
+            !n.imagesByPage[pageId]?.length;
+          if (isEmpty(merged) && !isEmpty(existing)) {
+            await quireStorage.savePage(
+              merged.id,
+              { pageId, strokes: [], textBoxes: [], images: [] },
+              true
+            );
+          }
+        }
+      }
+      // Otherwise the local version won and is already stored: writing this snapshot back
+      // could overwrite an autosave that landed since it was loaded.
       importedNotes.push(merged);
       if (conflictCopy) {
         await quireStorage.saveNote(conflictCopy);

@@ -138,6 +138,27 @@ describe('.quire import never destroys local ink', () => {
     expect(await strokeIds(local.id)).toEqual(['local-ink']);
     expect(await strokeIds('note_copy')).toEqual(['copy-ink']);
   });
+
+  it('does not write the local snapshot back when the local version wins', async () => {
+    const local = createNewNote(DEFAULT_SETTINGS, null, 'Mine');
+    await quireStorage.saveNote(local);
+    fake.saveNoteCalls.length = 0;
+    const older = structuredClone(local);
+    older.hlc.ts -= 1000;
+    await importQuireArchive(archive({ kind: 'quire-note', note: older }));
+    expect(fake.saveNoteCalls).toEqual([]);
+  });
+
+  it('clears pages the newer archived version erased', async () => {
+    const local = createNewNote(DEFAULT_SETTINGS, null, 'Mine');
+    const pid = local.pages[0].pageId;
+    const newer = structuredClone(local);
+    newer.hlc.ts += 1000;
+    local.strokesByPage[pid] = [stroke('erased-later', pid)];
+    await quireStorage.saveNote(local);
+    await importQuireArchive(archive({ kind: 'quire-note', note: newer }));
+    expect(await strokeIds(local.id)).toEqual([]);
+  });
 });
 
 describe('.quire import of damaged archives', () => {
