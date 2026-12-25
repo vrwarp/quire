@@ -59,7 +59,8 @@ describe('replay timeline', () => {
 
   it('returns the same strokes in the same order as a full scan, across seeks', () => {
     const lookup = createActiveStrokeLookup(strokes, 'a');
-    for (const ms of times) expect(lookup(ms)).toEqual(scan(strokes, 'a', ms));
+    const ids = (list: VectorStroke[]) => list.map((s) => s.id).join();
+    expect(times.filter((ms) => ids(lookup(ms)) !== ids(scan(strokes, 'a', ms)))).toEqual([]);
   });
 
   it('reuses the answer while the active set cannot change', () => {
@@ -73,12 +74,12 @@ describe('replay timeline', () => {
   it('changes the reveal count whenever the dry layer would change', () => {
     const reveals = collectRevealTimes([strokes, undefined], 'a');
     const mine = strokes.filter((s) => s.audioSessionId === 'a');
-    let prev = -1;
-    for (let ms = 0.5; ms < 21500; ms += 8) {
-      if (prev >= 0 && countRevealed(reveals, prev) === countRevealed(reveals, ms)) {
-        for (const s of mine) expect(isSolid(s, ms)).toBe(isSolid(s, prev));
-      }
-      prev = ms;
+    const missed: number[] = [];
+    for (let ms = 8.5; ms < 21500; ms += 8) {
+      const prev = ms - 8;
+      if (countRevealed(reveals, prev) !== countRevealed(reveals, ms)) continue;
+      if (mine.some((s) => isSolid(s, ms) !== isSolid(s, prev))) missed.push(ms);
     }
+    expect(missed).toEqual([]);
   });
 });

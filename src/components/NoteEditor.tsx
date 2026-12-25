@@ -309,13 +309,12 @@ export function NoteEditor({
   const [sessionNameDraft, setSessionNameDraft] = useState('');
 
   // Precomputed O(log P) page layout offsets (avoids 300-node DOM getBoundingClientRect thrashing)
-  const layoutOffsetsRef = useRef<PageLayoutOffsets>(
-    computePageLayoutOffsets(note.pages, zoom, note.scrollDirection)
-  );
-  layoutOffsetsRef.current = useMemo(
+  const layoutOffsets = useMemo(
     () => computePageLayoutOffsets(note.pages, zoom, note.scrollDirection),
     [note.pages, zoom, note.scrollDirection]
   );
+  const layoutOffsetsRef = useRef<PageLayoutOffsets>(layoutOffsets);
+  layoutOffsetsRef.current = layoutOffsets;
 
   const getSpatialIndex = useCallback((pageId: string, strokes: VectorStroke[]) => {
     let idx = spatialIndexMapRef.current.get(pageId);
