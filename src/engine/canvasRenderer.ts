@@ -171,8 +171,10 @@ export function renderDryHighlighterLayer(
     return true;
   }
 
-  const pxW = Math.max(1, Math.round(widthPt * scale));
-  const pxH = Math.max(1, Math.round(heightPt * scale));
+  // `|| 1`: a damaged page without dimensions yields NaN, which a canvas turns into a size of 0,
+  // and drawing a 0-size scratch buffer throws
+  const pxW = Math.max(1, Math.round(widthPt * scale)) || 1;
+  const pxH = Math.max(1, Math.round(heightPt * scale)) || 1;
   if (canvas.width !== pxW || canvas.height !== pxH) {
     canvas.width = pxW;
     canvas.height = pxH;
@@ -191,7 +193,12 @@ export function renderDryHighlighterLayer(
 
   const scratch = getHighlighterScratch(pxW, pxH);
   const sctx = scratch.getContext('2d');
-  if (!sctx) return false;
+  if (!sctx || sctx.isContextLost?.()) {
+    // Compositing a dead scratch buffer would paint nothing and still look like a success. Its
+    // restore event is not tied to the page canvases, so start over with a new one on the retry.
+    sharedHighlighterScratch = null;
+    return false;
+  }
 
   for (const [color, group] of byColor.entries()) {
     sctx.clearRect(0, 0, pxW, pxH);
@@ -240,8 +247,8 @@ export function appendDryPenStroke(
   paperTheme: PaperTheme
 ): boolean {
   if (stroke.tool !== 'pen') return false;
-  const pxW = Math.max(1, Math.round(widthPt * scale));
-  const pxH = Math.max(1, Math.round(heightPt * scale));
+  const pxW = Math.max(1, Math.round(widthPt * scale)) || 1;
+  const pxH = Math.max(1, Math.round(heightPt * scale)) || 1;
   if (canvas.width !== pxW || canvas.height !== pxH) {
     return false;
   }
@@ -284,8 +291,8 @@ export function renderDryPenLayer(
     return true;
   }
 
-  const pxW = Math.max(1, Math.round(widthPt * scale));
-  const pxH = Math.max(1, Math.round(heightPt * scale));
+  const pxW = Math.max(1, Math.round(widthPt * scale)) || 1;
+  const pxH = Math.max(1, Math.round(heightPt * scale)) || 1;
   if (canvas.width !== pxW || canvas.height !== pxH) {
     canvas.width = pxW;
     canvas.height = pxH;

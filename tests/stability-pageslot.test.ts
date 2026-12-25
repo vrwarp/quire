@@ -15,6 +15,7 @@ vi.mock('../src/engine/pdfEngine', () => ({ pdfEngine }));
 vi.mock('../src/engine/storage', () => ({ quireStorage }));
 
 import { PageSlot } from '../src/components/PageSlot';
+import { renderDryHighlighterLayer } from '../src/engine/canvasRenderer';
 
 /** Mimics ImageBitmap: close() zeroes the size and any later draw throws, as in browsers. */
 class FakeBitmap {
@@ -352,5 +353,25 @@ describe('PageSlot PDF links', () => {
     await act(async () => {});
     const hrefs = [...host.querySelectorAll('a')].map((a) => a.getAttribute('href'));
     expect(hrefs).toEqual(['https://www.example.com/a', 'https://example.org/', '#']);
+  });
+});
+
+describe('renderDryHighlighterLayer', () => {
+  it('reports failure and replaces the shared scratch buffer when its context is lost', () => {
+    const page = document.createElement('canvas');
+    const draw = () => renderDryHighlighterLayer(page, [stroke('h1')], 612, 792, 1, 'light');
+    expect(draw()).toBe(true);
+    const scratch = draws.at(-1)!.source as HTMLCanvasElement;
+    (contexts.get(scratch) as Record<string, unknown>).isContextLost = () => true;
+    expect(draw()).toBe(false);
+    expect(draw()).toBe(true);
+    expect(draws.at(-1)!.source).not.toBe(scratch);
+  });
+
+  it('does not throw for a damaged page without dimensions', () => {
+    const page = document.createElement('canvas');
+    expect(() =>
+      renderDryHighlighterLayer(page, [stroke('h1')], NaN, undefined as unknown as number, 1, 'light')
+    ).not.toThrow();
   });
 });
