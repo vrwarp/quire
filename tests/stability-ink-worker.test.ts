@@ -139,4 +139,17 @@ describe('ink worker stability', () => {
     send({ type: 'clear', seq: 1 });
     expect(canvas.visible()).toEqual([]);
   });
+
+  it('restores a live stroke when an unrelated clear lands in the middle of it', () => {
+    send(wetStart(1));
+    send(wetAppend(1, 30));
+    send({ type: 'clear' });
+    expect(canvas.visible()).toEqual([]);
+    send(wetAppend(1, 40));
+    expect(canvas.visible()).toContain(INK);
+    // The post-commit clear still ends the stroke for good
+    send({ type: 'clear', seq: 1 });
+    send(wetAppend(1, 50));
+    expect(canvas.visible()).toEqual([]);
+  });
 });

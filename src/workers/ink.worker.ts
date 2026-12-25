@@ -255,11 +255,10 @@ self.onmessage = (event: MessageEvent<InkWorkerMessage>) => {
     // Ignore delayed post-commit clear if a newer wet stroke has already started
     if (msg.seq !== undefined && msg.seq !== activeSeq) return;
     clearPreviousDirty();
-    wetPoints = [];
-    wetMinX = Infinity;
-    wetMinY = Infinity;
-    wetMaxX = -Infinity;
-    wetMaxY = -Infinity;
+    // A clear without seq only wipes the surface: the replay effect also posts one when playback
+    // ends or the active page / zoom changes, possibly in the middle of a stroke. Keep the points,
+    // so the next append for this seq (never sent once a stroke was cancelled) restores the ink.
+    if (msg.seq !== undefined) wetPoints = [];
     return;
   }
 
