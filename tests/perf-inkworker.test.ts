@@ -1,4 +1,5 @@
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from 'vitest';
+import { drawVectorStroke } from '../src/engine/canvasRenderer';
 import { ProMotionGovernor } from '../src/engine/promotion';
 import type { VectorStroke } from '../src/types';
 import type { InkWorkerMessage } from '../src/workers/ink.worker';
@@ -142,6 +143,88 @@ describe('ProMotion governor hold', () => {
       gov.dispose();
     } finally {
       vi.useRealTimers();
+    }
+  });
+});
+
+type Pt = ReturnType<typeof pt>;
+
+/** Loops back over itself, with slow and fast parts, sharp reversals and varying pressure. */
+function scribble(n: number): Pt[] {
+  const out: Pt[] = [];
+  let x = 120;
+  let y = 90;
+  let heading = 0;
+  for (let i = 0; i < n; i++) {
+    out.push(pt(x, y, i * 4, 0.2 + 0.7 * Math.abs(Math.sin(i * 0.13))));
+    heading += i % 37 === 36 ? Math.PI : 0.16 + 0.1 * Math.sin(i * 0.05);
+    const step = 0.4 + 9 * Math.abs(Math.sin(i * 0.071));
+    x += Math.cos(heading) * step + 0.12;
+    y += Math.sin(heading) * step * 0.8;
+  }
+  return out;
+}
+
+describe.each(['pen', 'highlighter'] as const)('ink worker incremental wet %s stroke', (tool) => {
+  const color = tool === 'pen' ? '#18181b' : '#facc15';
+  const width = tool === 'pen' ? 2.8 : 14;
+  const all = scribble(400);
+  const start: InkWorkerMessage = {
+    type: 'wet-start',
+    seq: 1,
+    tool,
+    color,
+    width,
+    paperTheme: 'cream',
+    ...cam,
+    point: all[0],
+  };
+  const predictedAt = (n: number): Pt[] => {
+    const a = all[n - 1];
+    const b = all[Math.max(0, n - 2)];
+    const k = n % 3;
+    return Array.from({ length: k }, (_, i) =>
+      pt(a.x + (a.x - b.x) * (i + 1) * 0.7, a.y + (a.y - b.y) * (i + 1) * 0.7, a.dtMs, a.pressure)
+    );
+  };
+  const reference = (points: Pt[]): Op[] => {
+    const rec = makeRecordingCanvas(1600, 1200);
+    drawVectorStroke(
+      rec.ctx as unknown as CanvasRenderingContext2D,
+      { tool, color, width, points },
+      'cream'
+    );
+    return rec.ops;
+  };
+
+  it('issues the same drawing calls as drawVectorStroke after every append', () => {
+    send(start);
+    let n = 1;
+    while (n < 200) {
+      const step = 1 + (n % 4);
+      const newPoints = all.slice(n, n + step);
+      n += step;
+      const predicted = predictedAt(n);
+      surface.ops.length = 0;
+      send({ type: 'wet-append', seq: 1, ...cam, newPoints, predicted });
+      const from = surface.ops.map(([op]) => op).lastIndexOf('scale') + 1;
+      const got = surface.ops.slice(from, -1);
+      const want = reference([...all.slice(0, n), ...predicted]).filter(
+        ([op]) => op !== 'save' && op !== 'restore'
+      );
+      const clean = got.filter(([op]) => op !== 'save' && op !== 'restore');
+      expect(clean.map(([op]) => op)).toEqual(want.map(([op]) => op));
+      let worst = 0;
+      clean.forEach((op, i) => {
+        for (let a = 1; a < op.length; a++) {
+          if (typeof op[a] === 'number') {
+            worst = Math.max(worst, Math.abs((op[a] as number) - (want[i][a] as number)));
+          } else {
+            expect(op[a]).toBe(want[i][a]);
+          }
+        }
+      });
+      expect(worst).toBeLessThan(1e-9);
     }
   });
 });
