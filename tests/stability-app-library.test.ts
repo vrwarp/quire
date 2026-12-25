@@ -357,4 +357,19 @@ describe('App library stability', () => {
     expect(root.querySelector('.toast-banner')!.textContent).toContain('Could not save folder change');
     expect(button('Delete folder')).toBeTruthy();
   });
+
+  it('does not replace a note the user opened while a PDF was still importing', async () => {
+    const note = makeNote('Writing here');
+    await mount();
+    const running = deferred<unknown>();
+    pdf.importPdfBytes.mockImplementation(() => running.promise);
+    pick(fileOf('slow.pdf'));
+    await settle();
+    (root.querySelector('.note-card') as HTMLElement).click();
+    await settle();
+    running.resolve(importedPdf('b4'));
+    await settle(60);
+    expect(editor.props!.note.id).toBe(note.id);
+    expect([...db.values()].some((n) => n.title === 'slow')).toBe(true);
+  });
 });

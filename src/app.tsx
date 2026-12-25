@@ -589,6 +589,7 @@ export function App() {
 
   const finalizePdfImport = useCallback(
     async (bytes: Uint8Array, fileName: string, password?: string) => {
+      const openAtStart = activeNoteRef.current?.id;
       const result = await pdfEngine.importPdfBytes(bytes, fileName, password);
       const targetFolder = filter.kind === 'folder' ? filter.folderId : null;
       const baseTitle = fileName.replace(/\.pdf$/i, '');
@@ -630,10 +631,15 @@ export function App() {
         throw err;
       }
       setNoteSummaries((prev) => [noteToSummary(pdfNote), ...prev.filter((n) => n.id !== pdfNote.id)]);
-      setActiveNoteId(pdfNote.id);
-      setActiveNote(pdfNote);
-      setSidebarCollapsed(true);
-      window.history.pushState({ noteId: pdfNote.id }, '', `#/note/${pdfNote.id}`);
+      // A long import can finish after the user moved on: replacing the note they opened since
+      // would tear down its editor and drop the stroke under the pen
+      const openNow = activeNoteRef.current?.id;
+      if (!openNow || openNow === openAtStart) {
+        setActiveNoteId(pdfNote.id);
+        setActiveNote(pdfNote);
+        setSidebarCollapsed(true);
+        window.history.pushState({ noteId: pdfNote.id }, '', `#/note/${pdfNote.id}`);
+      }
       showToast(
         `Imported ${result.pageCount}-page PDF "${baseTitle}"${
           result.wasEncryptedUnlocked ? ' (unlocked locally)' : ''
@@ -723,6 +729,7 @@ export function App() {
           const { importQuireArchive } = await import('./engine/exportEngine');
           // Merge against the latest edits, not against what was on disk before the save debounce
           flushPendingSaves();
+          const openAtStart = activeNoteRef.current?.id;
           const summary = await trackImport(importQuireArchive(bytes));
           const first = summary.importedNotes[0];
           if (summary.kind === 'single-note' && first?.deletedAt) {
@@ -735,7 +742,8 @@ export function App() {
             });
           }
           await reloadFromStorage();
-          if (summary.kind === 'single-note' && first) {
+          const openNow = activeNoteRef.current?.id;
+          if (summary.kind === 'single-note' && first && (!openNow || openNow === openAtStart)) {
             await openNoteById(first.id);
           }
           const conflictMsg =
