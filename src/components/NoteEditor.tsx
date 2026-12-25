@@ -1135,6 +1135,23 @@ export function NoteEditor({
     };
   }, [settings.recordInputTrace]);
 
+  // A pen contact that began on a page can end elsewhere (the text and hand tools do not capture
+  // the pointer, and a page can be removed under it). The page then never sees the lift, and the
+  // palm guard would reject every finger, pinch and undo tap from there on.
+  useEffect(() => {
+    const onPenLift = (e: PointerEvent) => {
+      if (e.pointerType === 'pen' && palmGuardRef.current.isPenActive()) {
+        palmGuardRef.current.notePenUp();
+      }
+    };
+    window.addEventListener('pointerup', onPenLift, true);
+    window.addEventListener('pointercancel', onPenLift, true);
+    return () => {
+      window.removeEventListener('pointerup', onPenLift, true);
+      window.removeEventListener('pointercancel', onPenLift, true);
+    };
+  }, []);
+
   const computeFitWidthZoom = useCallback(() => {
     const scroller = scrollerRef.current;
     if (!scroller) return 1;
