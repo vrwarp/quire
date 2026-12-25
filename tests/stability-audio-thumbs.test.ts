@@ -220,6 +220,42 @@ describe('AudioSyncRecorder chunk persistence', () => {
   });
 });
 
+describe('AudioSyncRecorder late final chunk', () => {
+  it('does not append twice when a chunk arrives while stop() is still writing', async () => {
+    FakeRecorder.emitStop = false;
+    const releases: (() => void)[] = [];
+    vi.mocked(quireStorage.appendBlobChunk).mockImplementation(async (_key, chunk) => {
+      // The first write fails so that stop() itself has a chunk left to write
+      if (releases.length === 0) {
+        releases.push(() => {});
+        throw new Error('busy');
+      }
+      await new Promise<void>((resolve) => releases.push(resolve));
+      written.push(String((chunk as Blob).size));
+      return 0;
+    });
+    const rec = new AudioSyncRecorder();
+    await rec.start(0, 'n1');
+    lastRecorder().emit('a');
+    await wait(5);
+    vi.useFakeTimers();
+    try {
+      const done = rec.stop();
+      await vi.advanceTimersByTimeAsync(5_000); // stop event never fires
+      lastRecorder().emit('bb');
+      await vi.advanceTimersByTimeAsync(1);
+      while (releases.length > 1) {
+        releases.splice(1, 1)[0]();
+        await vi.advanceTimersByTimeAsync(1);
+      }
+      await done;
+    } finally {
+      vi.useRealTimers();
+    }
+    expect(written.filter((w) => w !== 'finalize')).toEqual(['1', '2']);
+  });
+});
+
 describe('AudioSyncRecorder start()', () => {
   it('releases the microphone when the recorder cannot be created', async () => {
     FakeRecorder.throwOnConstruct = true;
