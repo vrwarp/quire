@@ -349,6 +349,19 @@ describe('thumbnails', () => {
     expect(live.size).toBe(2);
   });
 
+  it('bounds and releases canvas memory for extremely tall pages', async () => {
+    const canvases: HTMLCanvasElement[] = [];
+    const create = document.createElement.bind(document);
+    vi.spyOn(document, 'createElement').mockImplementation((tag: string) => {
+      const el = create(tag);
+      if (tag === 'canvas') canvases.push(el as HTMLCanvasElement);
+      return el;
+    });
+    await generateAndCacheThumbnail(page('t4', 20, 14_400), [], []);
+    expect(created[0].height).toBeLessThanOrEqual(2560);
+    expect(canvases.map((c) => c.width * c.height)).toEqual([0]);
+  });
+
   it('does not let a slow cache read replace a newer thumbnail', async () => {
     let finish: (bytes: Uint8Array) => void = () => {};
     vi.spyOn(quireStorage, 'loadThumbnail').mockReturnValue(

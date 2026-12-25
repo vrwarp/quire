@@ -11,6 +11,8 @@ import { resolveEffectivePaperTheme } from './theme';
  * Gives Library Cards & Page Manager real visual previews of PDFs + handwritten ink.
  */
 
+const MAX_THUMB_H = 2560;
+
 const memoryThumbUrls = new Map<string, string>();
 /** One superseded URL per page, kept alive because mounted views may still reference it. */
 const retiredThumbUrls = new Map<string, string>();
@@ -48,6 +50,12 @@ export async function loadThumbUrl(pageId: string): Promise<string | null> {
   return p;
 }
 
+/** iPad Safari frees canvas memory only on GC, and its global canvas budget runs out before that. */
+function releaseCanvas(canvas: HTMLCanvasElement): void {
+  canvas.width = 0;
+  canvas.height = 0;
+}
+
 export async function generateAndCacheThumbnail(
   page: PageDescriptor,
   strokes: VectorStroke[],
@@ -55,7 +63,8 @@ export async function generateAndCacheThumbnail(
 ): Promise<string | null> {
   if (typeof document === 'undefined') return null;
   const targetW = 320;
-  const scale = targetW / Math.max(1, page.widthPt);
+  // Width drives the scale, except for extremely tall strips whose canvas would exhaust memory
+  const scale = Math.min(targetW / Math.max(1, page.widthPt), MAX_THUMB_H / Math.max(1, page.heightPt));
   const w = Math.max(1, Math.round(page.widthPt * scale));
   const h = Math.max(1, Math.round(page.heightPt * scale));
 
@@ -92,12 +101,14 @@ export async function generateAndCacheThumbnail(
       ctx.drawImage(hlCanvas, 0, 0, w, h);
       ctx.restore();
     }
+    releaseCanvas(hlCanvas);
 
     const penCanvas = document.createElement('canvas');
     renderDryPenLayer(penCanvas, strokes, page.widthPt, page.heightPt, scale, paperTheme);
     if (penCanvas.width > 1) {
       ctx.drawImage(penCanvas, 0, 0, w, h);
     }
+    releaseCanvas(penCanvas);
   }
 
   if (textBoxes.length > 0) {
@@ -116,6 +127,7 @@ export async function generateAndCacheThumbnail(
   const blob = await new Promise<Blob | null>((resolve) => {
     canvas.toBlob((b) => resolve(b), 'image/webp', 0.78);
   });
+  releaseCanvas(canvas);
   if (!blob) return null;
 
   // Publish the preview before storing it: it is valid even when the disk cache cannot be written
