@@ -5,7 +5,12 @@ import type { NoteDocument } from '../src/types';
 const { storage, pdf, archive, pwa, editor } = vi.hoisted(() => ({
   storage: {} as Record<string, ReturnType<typeof vi.fn>>,
   pdf: { importPdfBytes: vi.fn() },
-  archive: { importQuireArchive: vi.fn(), exportFullLibraryBackup: vi.fn(), shareOrDownloadFile: vi.fn() },
+  archive: {
+    importQuireArchive: vi.fn(),
+    exportFullLibraryBackup: vi.fn(),
+    shareOrDownloadFile: vi.fn(),
+    writeBytesToDirectoryHandle: vi.fn(),
+  },
   pwa: { apply: vi.fn(), notify: null as null | ((c: { applyUpdate: () => void }) => void) },
   editor: { props: null as null | Record<string, any> },
 }));
@@ -340,5 +345,16 @@ describe('App library stability', () => {
     zip.resolve(new Uint8Array(1));
     await settle(40);
     expect(archive.shareOrDownloadFile).toHaveBeenCalledTimes(1);
+  });
+
+  it('restores the real folder list when a folder delete fails', async () => {
+    await mount();
+    storage.deleteFolder.mockRejectedValueOnce(new Error('paused'));
+    button('Delete folder').click();
+    await settle();
+    (root.querySelector('#btn-confirm-action') as HTMLButtonElement).click();
+    await settle(60);
+    expect(root.querySelector('.toast-banner')!.textContent).toContain('Could not save folder change');
+    expect(button('Delete folder')).toBeTruthy();
   });
 });

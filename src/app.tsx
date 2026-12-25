@@ -713,12 +713,11 @@ export function App() {
           ]);
           setNoteSummaries(loadedSummaries);
           setFolders(loadedFolders);
-          const openId = activeNoteRef.current?.id;
-          if (!openId) return;
-          const refreshed = await quireStorage.loadNote(openId);
-          if (refreshed && activeNoteRef.current?.id === openId && !pendingSavesRef.current.has(openId)) {
-            setActiveNote(refreshed);
-          }
+          const open = activeNoteRef.current;
+          if (!open) return;
+          const refreshed = await quireStorage.loadNote(open.id);
+          // Skip if it was edited or closed meanwhile: newer edits win
+          if (refreshed && activeNoteRef.current === open) setActiveNote(refreshed);
         };
         try {
           const { importQuireArchive } = await import('./engine/exportEngine');
@@ -786,6 +785,14 @@ export function App() {
     });
   }, [hydrated, handleImportFile]);
 
+  // A rejected folder write must not leave the sidebar showing a change that is not on disk
+  const handleFolderWriteError = async (err: unknown) => {
+    logDiagnostic('error', 'storage', 'Folder change could not be saved', err);
+    showToast(`Could not save folder change: ${(err as Error).message}`);
+    const actual = await quireStorage.loadAllFolders().catch(() => null);
+    if (actual) setFolders(actual);
+  };
+
   // Folder CRUD (FR-ORG-02) with recursive subfolder deletion
   const handleCreateFolder = (name: string, parentId: string | null, color: string) => {
     const folder: Folder = {
@@ -797,7 +804,7 @@ export function App() {
       deletedAt: null,
     };
     setFolders((prev) => [...prev, folder]);
-    void quireStorage.saveFolder(folder);
+    quireStorage.saveFolder(folder).catch(handleFolderWriteError);
     showToast(`Created folder "${name}"`);
   };
 
@@ -806,7 +813,7 @@ export function App() {
     if (!target) return;
     const updated = { ...target, name: newName };
     setFolders((prev) => prev.map((f) => (f.id === folderId ? updated : f)));
-    void quireStorage.saveFolder(updated);
+    quireStorage.saveFolder(updated).catch(handleFolderWriteError);
     showToast(`Renamed folder to "${newName}"`);
   };
 
@@ -837,7 +844,7 @@ export function App() {
           void openNoteById(null);
         }
         setFolders((prev) => prev.filter((f) => !allIds.has(f.id)));
-        allIds.forEach((fid) => void quireStorage.deleteFolder(fid));
+        Promise.all([...allIds].map((fid) => quireStorage.deleteFolder(fid))).catch(handleFolderWriteError);
         if (filter.kind === 'folder' && allIds.has(filter.folderId)) {
           setFilter({ kind: 'all' });
         }
@@ -1119,17 +1126,18 @@ export function App() {
       showToast('Stop audio recording before updating Quire.');
       return;
     }
-    flushPendingSaves();
     // The update reloads the page and kills the storage worker. Worker RPCs run strictly in
-    // order, so once this read settles every save queued above has reached disk.
+    // order, so once the read settles every save queued before it has reached disk.
     showToast('Saving notes before updating…');
-    void quireStorage.loadSettings().then(
-      () => pwaUpdate.applyUpdate(),
-      (err) => {
-        logDiagnostic('error', 'pwa', 'Update postponed: storage did not confirm saves', err);
-        showToast('Update postponed: your latest changes could not be saved yet.');
-      }
-    );
+    void Promise.resolve(flushPendingSaves())
+      .then(() => quireStorage.loadSettings())
+      .then(
+        () => pwaUpdate.applyUpdate(),
+        (err) => {
+          logDiagnostic('error', 'pwa', 'Update postponed: storage did not confirm saves', err);
+          showToast('Update postponed: your latest changes could not be saved yet.');
+        }
+      );
   }, [pwaUpdate, recordingState, showToast, flushPendingSaves]);
 
   const handleCheckForUpdates = useCallback(async () => {
