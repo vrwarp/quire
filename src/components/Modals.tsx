@@ -465,7 +465,8 @@ export function ExportModal({
         pageIndices: parseRange(),
         onProgress: (pct, label) => setProgress({ pct, label }),
       });
-      await shareOrDownloadFile(bytes, `${safeName}.pdf`, 'application/pdf', preferShare);
+      const outcome: string = await shareOrDownloadFile(bytes, `${safeName}.pdf`, 'application/pdf', preferShare);
+      if (outcome === 'cancelled') return; // share sheet dismissed: nothing was saved
       onToast(`Exported crisp Vector PDF (${(bytes.byteLength / 1024).toFixed(1)} KB)`);
       if (openRef.current) onClose();
     } catch (err) {
@@ -482,7 +483,8 @@ export function ExportModal({
     try {
       const { exportPageToPng, shareOrDownloadFile } = await import('../engine/exportEngine');
       const blob = await exportPageToPng(note, activePageIndex, includeBg);
-      await shareOrDownloadFile(blob, `${safeName}_page_${activePageIndex + 1}.png`, 'image/png', preferShare);
+      const outcome: string = await shareOrDownloadFile(blob, `${safeName}_page_${activePageIndex + 1}.png`, 'image/png', preferShare);
+      if (outcome === 'cancelled') return; // share sheet dismissed: nothing was saved
       onToast(`Exported Page ${activePageIndex + 1} as 2x PNG`);
       if (openRef.current) onClose();
     } catch (err) {
@@ -499,7 +501,8 @@ export function ExportModal({
     try {
       const { exportNoteToQuireBundle, shareOrDownloadFile } = await import('../engine/exportEngine');
       const bytes = await exportNoteToQuireBundle(note, (pct, label) => setProgress({ pct, label }));
-      await shareOrDownloadFile(bytes, `${safeName}.quire`, 'application/zip', preferShare);
+      const outcome: string = await shareOrDownloadFile(bytes, `${safeName}.quire`, 'application/zip', preferShare);
+      if (outcome === 'cancelled') return; // share sheet dismissed: nothing was saved
       onToast(`Exported lossless .quire archive (${(bytes.byteLength / 1024).toFixed(1)} KB)`);
       if (openRef.current) onClose();
     } catch (err) {

@@ -110,6 +110,19 @@ describe('ExportModal', () => {
     expect(onToast).toHaveBeenCalledTimes(1);
     expect(onClose).not.toHaveBeenCalled();
   });
+
+  it('does not report a dismissed share sheet as a finished export', async () => {
+    engine.shareOrDownloadFile.mockResolvedValue('cancelled');
+    const onClose = vi.fn();
+    const onToast = vi.fn();
+    mount(h(ExportModal, { note: makeNote(1), activePageIndex: 0, onClose, onToast }));
+    byId('btn-export-vector-pdf').click();
+    await vi.waitFor(() => expect(engine.shareOrDownloadFile).toHaveBeenCalledTimes(1));
+    await settle();
+    expect(onToast).not.toHaveBeenCalled();
+    expect(onClose).not.toHaveBeenCalled();
+    expect(byId<HTMLButtonElement>('btn-export-vector-pdf').disabled).toBe(false);
+  });
 });
 
 describe('PasswordModal', () => {
