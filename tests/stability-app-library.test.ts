@@ -185,4 +185,21 @@ describe('App library stability', () => {
     expect(root.querySelector('.toast-banner')!.textContent).toContain('Could not delete');
     expect(root.querySelector('.note-card')).toBeTruthy();
   });
+
+  it('closes the open note when its folder is deleted, without a pending save undoing it', async () => {
+    const note = makeNote('In folder');
+    db.set(note.id, { ...note, folderId: folder.id });
+    await mount();
+    (root.querySelector('.note-card') as HTMLElement).click();
+    await settle();
+    button('Delete folder').click();
+    await settle();
+    editor.props!.onUpdateNote({ ...editor.props!.note, title: 'Late edit' }, [note.pages[0].pageId]);
+    await settle();
+    (root.querySelector('#btn-confirm-action') as HTMLButtonElement).click();
+    await settle(260);
+    expect(db.get(note.id)!.title).toBe('Late edit');
+    expect(db.get(note.id)!.deletedAt).toBeTruthy();
+    expect(root.querySelector('#editor-stub')).toBeNull();
+  });
 });

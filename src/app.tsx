@@ -789,7 +789,17 @@ export function App() {
       confirmLabel: 'Delete Folder',
       onConfirm: () => {
         const now = Date.now();
-        affectedNotes.forEach((n) => persistSummaryOnly({ ...n, deletedAt: now }));
+        // Land queued edits first: a pending save still carries `deletedAt: null` and would
+        // silently bring its note back. Re-read the list too, the dialog may have been open a while.
+        flushPendingSaves();
+        const doomed = noteSummariesRef.current.filter(
+          (n) => !n.deletedAt && n.folderId && allIds.has(n.folderId)
+        );
+        doomed.forEach((n) => persistSummaryOnly({ ...n, deletedAt: now }));
+        if (doomed.some((n) => n.id === activeNoteRef.current?.id)) {
+          // Never keep writing into a note that is scheduled for purge
+          void openNoteById(null);
+        }
         setFolders((prev) => prev.filter((f) => !allIds.has(f.id)));
         allIds.forEach((fid) => void quireStorage.deleteFolder(fid));
         if (filter.kind === 'folder' && allIds.has(filter.folderId)) {
@@ -797,7 +807,7 @@ export function App() {
         }
         setConfirmDialog(null);
         showToast(
-          `Deleted folder (${affectedNotes.length} note${affectedNotes.length === 1 ? '' : 's'} moved to Recently Deleted)`
+          `Deleted folder (${doomed.length} note${doomed.length === 1 ? '' : 's'} moved to Recently Deleted)`
         );
       },
     });
