@@ -322,3 +322,32 @@ describe('mergeNoteVersions never drops ink', () => {
     expect(mergeNoteVersions(backup, damaged)).toEqual({ merged: backup, conflictCopy: null });
   });
 });
+
+describe('storage pause for a window handoff', () => {
+  afterEach(() => vi.unstubAllGlobals());
+
+  it('hands pending saves to the worker before pausing it', async () => {
+    const calls: string[] = [];
+    class FakeWorker {
+      onmessage: ((ev: { data: unknown }) => void) | null = null;
+      postMessage(req: { id: number; method: string }): void {
+        calls.push(req.method);
+        setTimeout(() => this.onmessage?.({ data: { id: req.id, ok: true, result: true } }), 0);
+      }
+      terminate(): void {}
+    }
+    vi.stubGlobal('Worker', FakeWorker);
+    vi.stubGlobal('navigator', { storage: { getDirectory: async () => ({}) } });
+    vi.resetModules();
+    const { quireStorage } = await import('../src/engine/storage');
+    const launching = quireStorage.init();
+    await quireStorage.pauseForLockHandoff(); // claimed by another window during launch
+    await launching;
+    expect(calls.at(-1)).toBe('pause');
+
+    calls.length = 0;
+    void quireStorage.saveNote(createNewNote(DEFAULT_SETTINGS, null, 'Last words'));
+    await quireStorage.pauseForLockHandoff();
+    expect(calls).toEqual(['saveNote', 'pause']);
+  });
+});
