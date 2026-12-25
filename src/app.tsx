@@ -182,7 +182,36 @@ export function App() {
     });
   }, []);
 
+  // Slider drags change settings per input event: keep one write in flight plus the latest value.
+  const settingsWriteRef = useRef<{ busy: boolean; queued: AppSettings | null }>({
+    busy: false,
+    queued: null,
+  });
+
+  const persistSettings = useCallback((next: AppSettings) => {
+    const state = settingsWriteRef.current;
+    if (state.busy) {
+      state.queued = next;
+      return;
+    }
+    const write = (value: AppSettings) => {
+      state.busy = true;
+      void quireStorage.saveSettings(value).finally(() => {
+        state.busy = false;
+        const queued = state.queued;
+        state.queued = null;
+        if (queued) write(queued);
+      });
+    };
+    write(next);
+  }, []);
+
   const flushPendingSaves = useCallback(() => {
+    const queuedSettings = settingsWriteRef.current.queued;
+    if (queuedSettings) {
+      settingsWriteRef.current.queued = null;
+      void quireStorage.saveSettings(queuedSettings);
+    }
     for (const [id, entry] of pendingSavesRef.current.entries()) {
       window.clearTimeout(entry.timer);
       pendingSavesRef.current.delete(id);
@@ -233,7 +262,7 @@ export function App() {
         if (settingsRef.current.lastOpenedNoteId !== null) {
           const nextSettings = { ...settingsRef.current, lastOpenedNoteId: null };
           setSettings(nextSettings);
-          void quireStorage.saveSettings(nextSettings);
+          persistSettings(nextSettings);
         }
         return;
       }
@@ -258,10 +287,10 @@ export function App() {
       if (settingsRef.current.lastOpenedNoteId !== loaded.id) {
         const nextSettings = { ...settingsRef.current, lastOpenedNoteId: loaded.id };
         setSettings(nextSettings);
-        void quireStorage.saveSettings(nextSettings);
+        persistSettings(nextSettings);
       }
     },
-    [flushPendingSaves, setSaveBaseline, commitDeferredClocks]
+    [flushPendingSaves, setSaveBaseline, commitDeferredClocks, persistSettings]
   );
 
   // Covers the paths that switch notes without openNoteById (new note, imports, onboarding).
@@ -455,8 +484,8 @@ export function App() {
 
   const updateSettings = useCallback((next: AppSettings) => {
     setSettings(next);
-    void quireStorage.saveSettings(next);
-  }, []);
+    persistSettings(next);
+  }, [persistSettings]);
 
   useEffect(() => {
     const onVisibility = () => {
