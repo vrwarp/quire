@@ -153,6 +153,8 @@ function ensureOpenDoc(
 }
 
 function saveUnlockedCopy(mod: WrappedPdfiumModule, docPtr: number): Uint8Array | null {
+  // SaveAsCopy alone writes the file back encrypted with the same password.
+  if (!mod.EPDF_RemoveEncryption(docPtr)) return null;
   const writerPtr = mod.PDFiumExt_OpenFileWriter();
   if (!writerPtr) return null;
   try {
