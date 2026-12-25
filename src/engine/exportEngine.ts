@@ -115,35 +115,49 @@ function getUnicodeFontUrl(): string | undefined {
   return new URL(`${base}fonts/DejaVuSans.ttf`, window.location.origin).href;
 }
 
-async function collectBlobsForNotes(notes: NoteDocument[]): Promise<Record<string, Uint8Array>> {
+async function collectBlobsForNotes(
+  notes: NoteDocument[],
+  /** Receives the titles of notes with at least one attachment that could not be read. */
+  incompleteTitles: string[] = []
+): Promise<Record<string, Uint8Array>> {
   const blobKeys = new Set<string>();
+  const usedBy = new Map<string, Set<NoteDocument>>();
   for (const note of notes) {
+    const use = (key: string) => {
+      blobKeys.add(key);
+      usedBy.set(key, (usedBy.get(key) ?? new Set()).add(note));
+    };
     for (const p of note.pages) {
-      if (p.source.kind === 'pdf') blobKeys.add(p.source.blobKey);
+      if (p.source.kind === 'pdf') use(p.source.blobKey);
     }
     for (const imgs of Object.values(note.imagesByPage)) {
-      for (const img of imgs) blobKeys.add(img.blobKey);
+      for (const img of imgs) use(img.blobKey);
     }
-    for (const aud of note.audioSessions) {
-      blobKeys.add(aud.blobKey);
-    }
+    for (const aud of note.audioSessions) use(aud.blobKey);
   }
 
   const blobs: Record<string, Uint8Array> = {};
   const missing: string[] = [];
+  const incomplete = new Set<NoteDocument>();
+  const markIncomplete = (key: string) => usedBy.get(key)?.forEach((n) => incomplete.add(n));
   for (const key of blobKeys) {
     try {
       const data = await quireStorage.loadBlob(key);
       if (data) blobs[key] = data;
-      else missing.push(key);
+      else {
+        missing.push(key);
+        markIncomplete(key);
+      }
     } catch (err) {
       // One unreadable attachment must not stop everything else from being exported
       missing.push(`${key} (${(err as Error)?.message ?? err})`);
+      markIncomplete(key);
     }
   }
   if (missing.length > 0) {
     logDiagnostic('error', 'export', `${missing.length} attachment(s) could not be read`, missing.join(', '));
   }
+  incompleteTitles.push(...[...incomplete].map((n) => n.title));
   return blobs;
 }
 
@@ -159,9 +173,23 @@ function blobBuffers(blobs: Record<string, Uint8Array>): Transferable[] {
 
 let skippedBackupNotes: string[] = [];
 
-/** Titles of notes the most recent full-library backup had to leave out because they are unreadable. */
-export function getSkippedBackupNotes(): string[] {
-  return skippedBackupNotes;
+let incompleteArchiveNotes: string[] = [];
+
+/**
+ * What the most recent `.quire` export had to leave out, phrased to follow "exported WITHOUT", or
+ * null when the archive is complete.
+ */
+export function describeArchiveOmissions(): string | null {
+  const list = (titles: string[]) =>
+    titles.slice(0, 5).join(', ') + (titles.length > 5 ? ` and ${titles.length - 5} more` : '');
+  const parts: string[] = [];
+  if (skippedBackupNotes.length > 0) {
+    parts.push(`${skippedBackupNotes.length} unreadable note(s): ${list(skippedBackupNotes)}`);
+  }
+  if (incompleteArchiveNotes.length > 0) {
+    parts.push(`some PDFs, images or recordings in: ${list(incompleteArchiveNotes)}`);
+  }
+  return parts.length > 0 ? parts.join('; and ') : null;
 }
 
 /**
@@ -367,7 +395,9 @@ export async function exportNoteToQuireBundle(
   note: NoteDocument,
   onProgress?: (pct: number, label: string) => void
 ): Promise<Uint8Array> {
-  const blobs = await collectBlobsForNotes([note]);
+  skippedBackupNotes = [];
+  incompleteArchiveNotes = [];
+  const blobs = await collectBlobsForNotes([note], incompleteArchiveNotes);
   const manifest = {
     formatVersion: 2,
     kind: 'quire-note',
@@ -411,7 +441,8 @@ export async function exportFullLibraryBackup(
       return undefined;
     }),
   ]);
-  const blobs = await collectBlobsForNotes(notes);
+  incompleteArchiveNotes = [];
+  const blobs = await collectBlobsForNotes(notes, incompleteArchiveNotes);
   const manifest = {
     formatVersion: 2,
     kind: 'quire-library-backup',

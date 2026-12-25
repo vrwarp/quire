@@ -10,7 +10,7 @@ const { storage, pdf, archive, pwa, editor } = vi.hoisted(() => ({
     exportFullLibraryBackup: vi.fn(),
     shareOrDownloadFile: vi.fn(),
     writeBytesToDirectoryHandle: vi.fn(),
-    getSkippedBackupNotes: () => [],
+    describeArchiveOmissions: () => null,
   },
   pwa: { apply: vi.fn(), notify: null as null | ((c: { applyUpdate: () => void }) => void) },
   editor: { props: null as null | Record<string, any> },
@@ -430,14 +430,32 @@ describe('App library stability', () => {
     expect(db.get(note.id)!.pages[0].source).toMatchObject({ template: 'lined', theme: 'cream' });
   });
 
-  it('explains what to do with a shared picture instead of failing it as a PDF', async () => {
+  it('puts a shared picture into a new note, in proportion and inside the page', async () => {
+    storage.saveBlob = vi.fn(async () => {});
+    vi.stubGlobal('createImageBitmap', vi.fn(async () => ({ width: 3000, height: 4000, close() {} })));
     await mount();
-    const picture = Object.assign(new File(['x'], 'photo.jpg', { type: 'image/jpeg' }), {
-      arrayBuffer: vi.fn(async () => new ArrayBuffer(1)),
-    });
-    pick(picture);
-    await vi.waitFor(() => expect(root.textContent).toContain('Insert Image'));
+    pick(new File(['x'], 'photo.jpg', { type: 'image/jpeg' }));
+    await vi.waitFor(() => expect(editor.props?.note.title).toBe('photo'));
+    const saved = db.get(editor.props!.note.id)!;
+    const page = saved.pages[0];
+    const [img] = saved.imagesByPage[page.pageId];
+    expect(storage.saveBlob).toHaveBeenCalledWith(img.blobKey, expect.any(File));
+    expect(img.width / img.height).toBeCloseTo(0.75);
+    expect(img.x + img.width).toBeLessThanOrEqual(page.widthPt);
+    expect(img.y + img.height).toBeLessThanOrEqual(page.heightPt);
     expect(pdf.importPdfBytes).not.toHaveBeenCalled();
+    vi.unstubAllGlobals();
+  });
+
+  it('reports a shared picture that cannot be decoded and stores nothing', async () => {
+    storage.saveBlob = vi.fn(async () => {});
+    vi.stubGlobal('createImageBitmap', vi.fn(async () => Promise.reject(new Error('decode'))));
+    await mount();
+    pick(new File(['x'], 'photo.heic', { type: 'image/heic' }));
+    await vi.waitFor(() => expect(root.textContent).toContain('format is not supported'));
+    expect(storage.saveBlob).not.toHaveBeenCalled();
+    expect(db.size).toBe(0);
+    vi.unstubAllGlobals();
   });
 
   it('keeps a recording whose end could not be saved for one more Stop, then lets go', async () => {

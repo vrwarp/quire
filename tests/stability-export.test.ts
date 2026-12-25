@@ -75,7 +75,7 @@ vi.mock('../src/engine/storage', async (importOriginal) => {
 import {
   exportFullLibraryBackup,
   exportNoteToQuireBundle,
-  getSkippedBackupNotes,
+  describeArchiveOmissions,
   importQuireArchive,
   shareOrDownloadFile,
   writeBytesToDirectoryHandle,
@@ -351,7 +351,9 @@ describe('Full-library backup', () => {
     const manifest = JSON.parse(strFromU8(entries['manifest.json']));
     expect(manifest.notes.map((n: NoteDocument) => n.title)).toEqual(['Good']);
     expect(entries['blobs/kept']).toEqual(new Uint8Array([1, 2]));
-    expect(getSkippedBackupNotes()).toEqual(['Corrupt']);
+    expect(describeArchiveOmissions()).toBe(
+      '1 unreadable note(s): Corrupt; and some PDFs, images or recordings in: Good'
+    );
 
     fake.unreadableNotes.add(good.id);
     await expect(exportFullLibraryBackup()).rejects.toThrow(/Corrupt .qbin/);

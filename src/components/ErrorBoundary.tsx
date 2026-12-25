@@ -26,18 +26,18 @@ export class ErrorBoundary extends Component<{ children: ComponentChildren }, Er
   private handleEmergencyBackup = async () => {
     this.setState({ exporting: true, statusMsg: 'Packing emergency .quire backup…' });
     try {
-      const { exportFullLibraryBackup, getSkippedBackupNotes, triggerFileDownload } = await import(
+      const { exportFullLibraryBackup, describeArchiveOmissions, triggerFileDownload } = await import(
         '../engine/exportEngine'
       );
       const bytes = await exportFullLibraryBackup();
       const stamp = new Date().toISOString().slice(0, 10);
       triggerFileDownload(bytes, `Quire_Emergency_Backup_${stamp}.quire`, 'application/zip');
-      const skipped = getSkippedBackupNotes();
+      const omissions = describeArchiveOmissions();
       this.setState({
         exporting: false,
         statusMsg:
-          skipped.length > 0
-            ? `Backup downloaded WITHOUT ${skipped.length} unreadable note(s): ${skipped.join(', ')}`
+          omissions
+            ? `Backup downloaded WITHOUT ${omissions}`
             : 'Emergency backup downloaded safely.',
       });
     } catch (err) {

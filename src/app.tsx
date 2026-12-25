@@ -782,6 +782,63 @@ export function App() {
     [filter, showToast, refreshStorageHealth]
   );
 
+  /** Puts a picture shared into the app on the first page of a new note. */
+  const importPictureAsNote = useCallback(
+    async (file: File) => {
+      const openAtStart = activeNoteRef.current?.id;
+      const bitmap = await createImageBitmap(file).catch(() => {
+        throw new Error('This picture format is not supported here.');
+      });
+      const { width: pxW, height: pxH } = bitmap;
+      bitmap.close();
+      const fresh = createNewNote(
+        settingsRef.current,
+        filter.kind === 'folder' ? filter.folderId : null,
+        file.name.replace(/\.[^.]+$/, '') || 'Picture'
+      );
+      const page = fresh.pages[0];
+      const margin = 48;
+      const scale = Math.min((page.widthPt - 2 * margin) / pxW, (page.heightPt - 2 * margin) / pxH, 1);
+      const blobKey = `img_${createId('blob')}`;
+      fresh.imagesByPage = {
+        ...fresh.imagesByPage,
+        [page.pageId]: [
+          {
+            id: createId('img'),
+            pageId: page.pageId,
+            blobKey,
+            x: (page.widthPt - pxW * scale) / 2,
+            y: margin,
+            width: pxW * scale,
+            height: pxH * scale,
+            rotation: 0,
+            crop: { x: 0, y: 0, w: 1, h: 1 },
+          },
+        ],
+      };
+      await quireStorage.saveBlob(blobKey, file);
+      try {
+        await quireStorage.saveNote(fresh);
+      } catch (err) {
+        // Only free the picture when it is certain that no stored note references it
+        const stored = await quireStorage.loadNote(fresh.id).catch(() => undefined);
+        if (stored === null) await quireStorage.deleteBlob(blobKey).catch(() => {});
+        throw err;
+      }
+      setNoteSummaries((prev) => [noteToSummary(fresh), ...prev.filter((n) => n.id !== fresh.id)]);
+      const openNow = activeNoteRef.current?.id;
+      if (!openNow || openNow === openAtStart) {
+        setActiveNoteId(fresh.id);
+        setActiveNote(fresh);
+        setSidebarCollapsed(true);
+        window.history.pushState({ noteId: fresh.id }, '', `#/note/${fresh.id}`);
+      }
+      showToast(`Added "${file.name}" to a new note`);
+      void refreshStorageHealth();
+    },
+    [filter, showToast, refreshStorageHealth]
+  );
+
   // Imports store blobs before the note that references them. Permanent deletion runs a blob GC
   // that would purge those blobs, so it waits for the imports in progress.
   const importsInFlightRef = useRef<Set<Promise<unknown>>>(new Set());
@@ -831,8 +888,13 @@ export function App() {
     async (file: File) => {
       const isArchive = file.name.toLowerCase().endsWith('.quire');
       if (!isArchive && file.type.startsWith('image/')) {
-        // The share sheet offers Quire for pictures too, and parsing one as a PDF can only fail
-        showToast(`"${file.name}" is a picture. Open a note and use Insert Image to add it.`);
+        // The share sheet offers Quire for pictures too
+        try {
+          await trackImport(importPictureAsNote(file));
+        } catch (err) {
+          logDiagnostic('error', 'import', `Failed to import picture ${file.name}`, err);
+          showToast(`Could not import "${file.name}": ${(err as Error).message}`);
+        }
         return;
       }
       if (!isArchive && file.size > 200 * 1024 * 1024) {
@@ -924,6 +986,7 @@ export function App() {
     },
     [
       finalizePdfImport,
+      importPictureAsNote,
       trackImport,
       flushPendingSaves,
       loadLatestNote,
@@ -1161,11 +1224,12 @@ export function App() {
       flushPendingSaves();
       const {
         exportFullLibraryBackup,
-        getSkippedBackupNotes,
+        describeArchiveOmissions,
         shareOrDownloadFile,
         writeBytesToDirectoryHandle,
       } = await import('./engine/exportEngine');
       const bytes = await exportFullLibraryBackup();
+      const omissions = describeArchiveOmissions();
       const stamp = new Date().toISOString().slice(0, 10);
       const fileName = `Quire_Library_Backup_${stamp}.quire`;
 
@@ -1176,10 +1240,9 @@ export function App() {
             ...settingsRef.current,
             backup: { ...settingsRef.current.backup, lastBackupAt: Date.now() },
           });
-          const omitted = getSkippedBackupNotes();
           showToast(
-            omitted.length > 0
-              ? `Backup saved WITHOUT ${omitted.length} unreadable note(s): ${omitted.join(', ')}`
+            omissions
+              ? `Backup saved WITHOUT ${omissions}`
               : `Saved full backup to ${settingsRef.current.backup.localFolderName}/${fileName}`
           );
           return;
@@ -1197,10 +1260,9 @@ export function App() {
         ...settingsRef.current,
         backup: { ...settingsRef.current.backup, lastBackupAt: Date.now() },
       });
-      const skipped = getSkippedBackupNotes();
       showToast(
-        skipped.length > 0
-          ? `Backup exported WITHOUT ${skipped.length} unreadable note(s): ${skipped.join(', ')}`
+        omissions
+          ? `Backup exported WITHOUT ${omissions}`
           : `Exported Full-Library Backup (${(bytes.byteLength / 1024).toFixed(1)} KB)`
       );
     } catch (err) {

@@ -14,6 +14,7 @@ const engine = vi.hoisted(() => ({
   exportNoteToVectorPdf: vi.fn(),
   exportPageToPng: vi.fn(),
   exportNoteToQuireBundle: vi.fn(),
+  describeArchiveOmissions: vi.fn((): string | null => null),
   shareOrDownloadFile: vi.fn(),
 }));
 vi.mock('../src/engine/exportEngine', () => engine);

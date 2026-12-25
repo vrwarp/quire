@@ -500,11 +500,18 @@ export function ExportModal({
     setBusy(true);
     setProgress({ pct: 10, label: 'Streaming .quire package…' });
     try {
-      const { exportNoteToQuireBundle, shareOrDownloadFile } = await import('../engine/exportEngine');
+      const { exportNoteToQuireBundle, describeArchiveOmissions, shareOrDownloadFile } = await import(
+        '../engine/exportEngine'
+      );
       const bytes = await exportNoteToQuireBundle(note, (pct, label) => setProgress({ pct, label }));
+      const omissions = describeArchiveOmissions();
       const outcome: string = await shareOrDownloadFile(bytes, `${safeName}.quire`, 'application/zip', preferShare);
       if (outcome === 'cancelled') return; // share sheet dismissed: nothing was saved
-      onToast(`Exported lossless .quire archive (${(bytes.byteLength / 1024).toFixed(1)} KB)`);
+      onToast(
+        omissions
+          ? `Exported .quire archive WITHOUT ${omissions}`
+          : `Exported lossless .quire archive (${(bytes.byteLength / 1024).toFixed(1)} KB)`
+      );
       if (openRef.current) onClose();
     } catch (err) {
       onToast(`.quire export failed: ${(err as Error).message}`);
