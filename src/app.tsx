@@ -232,6 +232,7 @@ export function App() {
         setSettings(loadedSettings);
         setNoteSummaries(loadedSummaries);
         setFolders(loadedFolders);
+        setHydrated(true); // The launch sequence was cut short if this tab was paused during it
         if (activeNoteRef.current) {
           const refreshed = await quireStorage.loadNote(activeNoteRef.current.id);
           if (mounted) setActiveNote(refreshed);
@@ -1014,7 +1015,18 @@ export function App() {
   if (!hydrated) {
     return (
       <div class="app-shell" style={{ alignItems: 'center', justifyContent: 'center' }}>
-        <span style={{ color: 'var(--text-secondary)', fontSize: '14px' }}>Loading Quire…</span>
+        {pausedByOtherTab ? (
+          <button
+            id="btn-resume-tab-lock"
+            type="button"
+            class="btn-primary"
+            onClick={() => void lockCoordinatorRef.current?.claimOwnership()}
+          >
+            Quire is open in another tab. Resume Here
+          </button>
+        ) : (
+          <span style={{ color: 'var(--text-secondary)', fontSize: '14px' }}>Loading Quire…</span>
+        )}
       </div>
     );
   }

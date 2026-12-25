@@ -443,6 +443,8 @@ class QuireStorage {
   }
 
   async pauseForLockHandoff(): Promise<void> {
+    // A claim can arrive while this window is still opening its handles: let init finish first
+    await this.initPromise;
     if (this.backend === 'sqlite-opfs' && this.worker) {
       await this.callWorker('pause');
     }
