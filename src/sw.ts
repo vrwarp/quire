@@ -98,6 +98,10 @@ self.addEventListener('message', (event) => {
             // Retry next online session
           }
         }
+        // Drop versions left by older releases; each PDF engine is several MB of storage quota
+        for (const key of await cache.keys()) {
+          if (!data.urls!.includes(key.url)) await cache.delete(key);
+        }
       })()
     );
   }
