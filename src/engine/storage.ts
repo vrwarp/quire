@@ -410,28 +410,17 @@ class QuireStorage {
           req.onerror = () => reject(req.error);
         });
 
-      const readAllWithKeys = <T>(storeName: string): Promise<Array<{ key: string; value: T }>> =>
+      const fromStore = <T>(storeName: string, ask: (store: IDBObjectStore) => IDBRequest): Promise<T> =>
         new Promise((resolve, reject) => {
-          const tx = db.transaction(storeName, 'readonly');
-          const store = tx.objectStore(storeName);
-          const keysReq = store.getAllKeys();
-          const valsReq = store.getAll();
-          tx.oncomplete = () => {
-            const keys = (keysReq.result ?? []) as string[];
-            const vals = (valsReq.result ?? []) as T[];
-            const pairs: Array<{ key: string; value: T }> = [];
-            for (let i = 0; i < keys.length; i++) {
-              pairs.push({ key: String(keys[i]), value: vals[i] });
-            }
-            resolve(pairs);
-          };
-          tx.onerror = () => reject(tx.error);
+          const req = ask(db.transaction(storeName, 'readonly').objectStore(storeName));
+          req.onsuccess = () => resolve(req.result as T);
+          req.onerror = () => reject(req.error);
         });
 
-      const [legacyNotes, legacyFolders, legacyBlobs, legacySettings] = await Promise.all([
+      const [legacyNotes, legacyFolders, legacyBlobKeys, legacySettings] = await Promise.all([
         readAll<NoteDocument>(STORE_NOTES),
         readAll<Folder>(STORE_FOLDERS),
-        readAllWithKeys<Uint8Array>(STORE_BLOBS),
+        fromStore<IDBValidKey[]>(STORE_BLOBS, (store) => store.getAllKeys()),
         new Promise<Record<string, unknown> | undefined>((resolve, reject) => {
           const tx = db.transaction(STORE_META, 'readonly');
           const req = tx.objectStore(STORE_META).get('settings');
@@ -462,10 +451,11 @@ class QuireStorage {
       }
 
       if (legacyNotes.length > 0 || legacyFolders.length > 0 || legacySettings) {
-        for (const pair of legacyBlobs) {
-          if (pair.value instanceof Uint8Array) {
-            const copy = new Uint8Array(pair.value);
-            await this.callWorker('saveBlob', { key: pair.key, data: copy }, [copy.buffer]);
+        // One at a time: all PDFs and recordings together can exceed an iPad tab's memory limit
+        for (const key of legacyBlobKeys) {
+          const data = await fromStore<unknown>(STORE_BLOBS, (store) => store.get(key));
+          if (data instanceof Uint8Array) {
+            await this.callWorker('saveBlob', { key: String(key), data }, [data.buffer]);
           }
         }
         for (const folder of legacyFolders) {
