@@ -1422,9 +1422,13 @@ export function NoteEditor({
           }
         }
       }
-      window.setTimeout(() => {
-        if (!stopped) ch.port2.postMessage(null);
-      }, 8);
+      // Media paused from outside (call, Siri, refused play()) holds its position: poll slowly.
+      window.setTimeout(
+        () => {
+          if (!stopped) ch.port2.postMessage(null);
+        },
+        el?.paused ? PLAYBACK_UI_INTERVAL_MS : 8
+      );
     };
 
     ch.port1.onmessage = step;
