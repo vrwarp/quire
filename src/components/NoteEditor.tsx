@@ -1491,8 +1491,29 @@ export function NoteEditor({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [performUndo, performRedo]);
 
+  const thumbPendingRef = useRef(new Map<string, () => void>());
+
+  // Built outside mutatePageStrokes on purpose: closures sharing a scope share their captured
+  // variables, so an inline version would pin `before`/`after` on the Add stroke entries too.
+  const snapshotCommand = (
+    description: string,
+    apply: (list: VectorStroke[]) => void,
+    before: VectorStroke[],
+    after: VectorStroke[]
+  ): UndoCommand => ({
+    description,
+    undo: () => apply(before),
+    redo: () => apply(after),
+  });
+
   const mutatePageStrokes = useCallback(
-    (pageId: string, updater: (prev: VectorStroke[]) => VectorStroke[], label: string) => {
+    (
+      pageId: string,
+      updater: (prev: VectorStroke[]) => VectorStroke[],
+      label: string,
+      /** Set when `updater` only appends this stroke: undo then keeps it, not two page snapshots. */
+      appended?: VectorStroke
+    ) => {
       const before = noteRef.current.strokesByPage[pageId] ?? [];
       const after = updater(before);
       const apply = (list: VectorStroke[]) => {
@@ -1539,21 +1560,43 @@ export function NoteEditor({
         const targetPageDesc = nextPages.find((p) => p.pageId === pageId);
         if (targetPageDesc) {
           window.clearTimeout(thumbTimerRef.current);
-          thumbTimerRef.current = window.setTimeout(() => {
+          // Kept per page: a deferred refresh must survive a later edit on another page.
+          thumbPendingRef.current.set(pageId, () => {
             void generateAndCacheThumbnail(
               targetPageDesc,
               nextStrokesByPage[pageId] ?? [],
               nextTextBoxesByPage[pageId] ?? []
             );
-          }, 900);
+          });
+          const refreshThumb = () => {
+            // Redrawing a dense page here would drop frames under a stroke, erase or lasso still
+            // in contact: wait for a quiet moment.
+            if (
+              activeStrokeRef.current ||
+              lassoDrawingRef.current ||
+              lassoDragRef.current.active
+            ) {
+              thumbTimerRef.current = window.setTimeout(refreshThumb, 900);
+              return;
+            }
+            thumbPendingRef.current.forEach((run) => run());
+            thumbPendingRef.current.clear();
+          };
+          thumbTimerRef.current = window.setTimeout(refreshThumb, 900);
         }
       };
       apply(after);
-      pushCommand({
-        description: label,
-        undo: () => apply(before),
-        redo: () => apply(after),
-      });
+      if (appended) {
+        const others = () =>
+          (noteRef.current.strokesByPage[pageId] ?? []).filter((s) => s.id !== appended.id);
+        pushCommand({
+          description: label,
+          undo: () => apply(others()),
+          redo: () => apply([...others(), appended]),
+        });
+        return;
+      }
+      pushCommand(snapshotCommand(label, apply, before, after));
     },
     [onUpdateNote, pushCommand, settings.defaultTemplate, settings.defaultPaperTheme]
   );
@@ -1564,8 +1607,74 @@ export function NoteEditor({
     return { offsetX: pRect.left - wrapRect.left, offsetY: pRect.top - wrapRect.top, pRect };
   };
 
+  // Page geometry for the lasso's per-move path. Anything that can move the page drops it: a
+  // re-render (zoom, layout), any scroll, a resize, or a new contact (see handlePointerDown).
+  const lassoGeomRef = useRef<
+    (ReturnType<typeof getPageOffsets> & { pageEl: HTMLDivElement }) | null
+  >(null);
+  lassoGeomRef.current = null;
+  useEffect(() => {
+    const drop = () => {
+      lassoGeomRef.current = null;
+    };
+    window.addEventListener('scroll', drop, { capture: true, passive: true });
+    window.addEventListener('resize', drop);
+    return () => {
+      window.removeEventListener('scroll', drop, { capture: true });
+      window.removeEventListener('resize', drop);
+    };
+  }, []);
+  const getLassoPageOffsets = (pageEl: HTMLDivElement) => {
+    // A pinch or its settle glide transforms the track every frame: always measure then.
+    if (pinchActiveRef.current || zoomSettleRef.current) return getPageOffsets(pageEl);
+    const cached = lassoGeomRef.current;
+    if (cached && cached.pageEl === pageEl) return cached;
+    return (lassoGeomRef.current = { ...getPageOffsets(pageEl), pageEl });
+  };
+
+  // Lifted selection, cached so a drag does not re-filter the whole page on every pointermove.
+  const lassoLiftedRef = useRef<{
+    strokes: VectorStroke[];
+    ids: Set<string>;
+    lifted: VectorStroke[];
+  } | null>(null);
+  const getLassoLiftedStrokes = (pageId: string): VectorStroke[] => {
+    const strokes = noteRef.current.strokesByPage[pageId] ?? EMPTY_STROKES;
+    const cached = lassoLiftedRef.current;
+    if (cached && cached.strokes === strokes && cached.ids === hiddenStrokeIds) {
+      return cached.lifted;
+    }
+    // Every drag message structured-clones these points, so leave out the per-point stylus angles
+    // and timing that the overlay never draws.
+    const lifted = strokes
+      .filter((s) => hiddenStrokeIds.has(s.id))
+      .map((s) => ({
+        ...s,
+        points: s.points.map((p) => ({ x: p.x, y: p.y, pressure: p.pressure }) as StrokePoint),
+      }));
+    lassoLiftedRef.current = { strokes, ids: hiddenStrokeIds, lifted };
+    return lifted;
+  };
+
   const getEraserRadiusPt = () =>
     (ERASER_SIZE_PX[settingsRef.current.eraserSize ?? 'medium'] ?? 16) / zoomRef.current;
+
+  /** Unpadded bounds of every point, without materializing one page-sized point array. */
+  const computeStrokesBBox = (strokes: VectorStroke[]): BBox => {
+    let minX = Infinity;
+    let minY = Infinity;
+    let maxX = -Infinity;
+    let maxY = -Infinity;
+    for (const s of strokes) {
+      if (s.points.length === 0) continue;
+      const b = computeBBox(s.points, 0);
+      if (b.minX < minX) minX = b.minX;
+      if (b.minY < minY) minY = b.minY;
+      if (b.maxX > maxX) maxX = b.maxX;
+      if (b.maxY > maxY) maxY = b.maxY;
+    }
+    return { minX, minY, maxX, maxY };
+  };
 
   const commitLassoMarquee = (page: PageDescriptor, pageEl: HTMLDivElement, cancelled = false) => {
     const cleanup = lassoWindowCleanupRef.current;
@@ -1596,8 +1705,7 @@ export function NoteEditor({
       const matched = candidates.filter((s) => strokeInLasso(s, poly));
       if (matched.length > 0) {
         const ids = matched.map((s) => s.id);
-        const allPts = matched.flatMap((s) => s.points);
-        const box = computeBBox(allPts, 0);
+        const box = computeStrokesBBox(matched);
         lassoBBoxRef.current = box;
         lassoDragRef.current.anchorX = (box.minX + box.maxX) / 2;
         lassoDragRef.current.anchorY = (box.minY + box.maxY) / 2;
@@ -1635,6 +1743,7 @@ export function NoteEditor({
     governorRef.current?.wake();
     // Page rects are measured below; a zoom glide still in flight would offset them.
     cancelZoomSettle();
+    lassoGeomRef.current = null;
 
     if (pinchActiveRef.current) {
       inputTraceRecorder.recordDecision(
@@ -1702,7 +1811,21 @@ export function NoteEditor({
       return;
     }
 
-    setClosePopoverSignal((n) => n + 1);
+    // Bumping the signal re-renders the whole editor in the middle of a pen-down, so only do it
+    // when the toolbar actually has a popover or edit mode to dismiss.
+    if (
+      document.getElementsByClassName('toolbar-popover').length > 0 ||
+      document.getElementsByClassName('is-editing').length > 0
+    ) {
+      setClosePopoverSignal((n) => n + 1);
+    }
+
+    // Plain panning needs no page coordinates: do not force layout at the start of a scroll.
+    if (tool === 'pan' && !playbackSessionId) {
+      setSelectedTextBoxId(null);
+      setSelectedImageId(null);
+      return;
+    }
 
     const { offsetX, offsetY, pRect } = getPageOffsets(pageEl);
     const xPt = (e.clientX - pRect.left) / zoom;
@@ -1872,7 +1995,8 @@ export function NoteEditor({
       lassoWindowCleanupRef.current?.();
       lassoWindowCleanupRef.current = null;
       setLassoPageId(page.pageId);
-      setLassoStrokeIds([]);
+      // A fresh [] would re-render the whole editor on every marquee pen-down.
+      setLassoStrokeIds((prev) => (prev.length === 0 ? prev : []));
       lassoPolygonRef.current = [{ x: xPt, y: yPt }];
       lassoDrawingRef.current = true;
       lassoPointerIdRef.current = e.pointerId;
@@ -1883,9 +2007,11 @@ export function NoteEditor({
       const onWinMove = (we: PointerEvent) => {
         if (!lassoDrawingRef.current || we.pointerId !== drawPointerId) return;
         if (pageEl.contains(we.target as Node | null)) return;
-        const { offsetX: ox, offsetY: oy, pRect: pr } = getPageOffsets(pageEl);
+        const { offsetX: ox, offsetY: oy, pRect: pr } = getLassoPageOffsets(pageEl);
         const curZoom = zoomRef.current;
         const pt = { x: (we.clientX - pr.left) / curZoom, y: (we.clientY - pr.top) / curZoom };
+        const last = lassoPolygonRef.current[lassoPolygonRef.current.length - 1];
+        if (last && last.x === pt.x && last.y === pt.y) return;
         lassoPolygonRef.current.push(pt);
         sendToWetWorker({
           type: 'lasso-overlay',
@@ -1996,6 +2122,13 @@ export function NoteEditor({
     });
   };
 
+  const lastEraserSampleRef = useRef<{
+    stroke: object | null;
+    ink: VectorStroke[] | undefined;
+    x: number;
+    y: number;
+  }>({ stroke: null, ink: undefined, x: 0, y: 0 });
+
   const handlePointerMove = (e: PointerEvent, page: PageDescriptor, pageEl: HTMLDivElement) => {
     if (e.pointerType === 'touch' && palmGuardRef.current.shouldRejectTouch(e)) return;
 
@@ -2019,11 +2152,15 @@ export function NoteEditor({
 
     // Active Lasso marquee, move, or corner resize
     if (tool === 'lasso') {
-      const { offsetX, offsetY, pRect } = getPageOffsets(pageEl);
+      // Hovering (Pencil or mouse) with no drag or marquee in progress: nothing to measure.
+      if (!lassoDragRef.current.active && !lassoDrawingRef.current) return;
+      const pageMayHaveMoved = lassoGeomRef.current === null || pinchActiveRef.current;
+      const { offsetX, offsetY, pRect } = getLassoPageOffsets(pageEl);
       const pt = { x: (e.clientX - pRect.left) / zoom, y: (e.clientY - pRect.top) / zoom };
       const paperTheme: PaperTheme = getEffectivePaperTheme(page);
       if (lassoDragRef.current.active) {
         if (lassoDragRef.current.pointerId !== e.pointerId) return;
+        const { dx: sentDx, dy: sentDy, scale: sentScale } = lassoDragRef.current;
         if (lassoDragRef.current.mode === 'resize') {
           const curDist = Math.max(
             8,
@@ -2040,16 +2177,24 @@ export function NoteEditor({
           lassoDragRef.current.dy = pt.y - lassoDragRef.current.startY;
           lassoDragRef.current.scale = 1;
         }
-        const lifted = (noteRef.current.strokesByPage[page.pageId] ?? []).filter((s) =>
-          lassoStrokeIds.includes(s.id)
-        );
+        // Pressure/tilt-only moves would re-send and redraw the identical overlay.
+        if (
+          !pageMayHaveMoved &&
+          lassoDragRef.current.dx === sentDx &&
+          lassoDragRef.current.dy === sentDy &&
+          lassoDragRef.current.scale === sentScale
+        ) {
+          return;
+        }
+        const lifted = getLassoLiftedStrokes(page.pageId);
         sendToWetWorker({
           type: 'lasso-overlay',
           offsetX,
           offsetY,
           zoom,
           paperTheme,
-          polygon: lassoPolygonRef.current,
+          // The marquee is not drawn while strokes are lifted: do not clone it on every move.
+          polygon: lifted.length > 0 && lassoBBoxRef.current ? [] : lassoPolygonRef.current,
           bbox: lassoBBoxRef.current,
           liftedStrokes: lifted,
           dx: lassoDragRef.current.dx,
@@ -2065,6 +2210,9 @@ export function NoteEditor({
         lassoPointerIdRef.current === e.pointerId &&
         lassoPolygonRef.current.length > 0
       ) {
+        // A Pencil held still keeps firing pressure/tilt moves: they add nothing to the outline.
+        const last = lassoPolygonRef.current[lassoPolygonRef.current.length - 1];
+        if (last.x === pt.x && last.y === pt.y) return;
         lassoPolygonRef.current.push(pt);
         sendToWetWorker({
           type: 'lasso-overlay',
@@ -2098,6 +2246,19 @@ export function NoteEditor({
     // Active Eraser sweep + live 120 Hz circular cursor ring
     if (active.color === 'eraser') {
       const pt = toPageCoords(e.clientX, e.clientY);
+      // Pressure/tilt-only moves of a still Pencil: this exact spot was just swept, so there is
+      // nothing left to test, commit or redraw unless the page's ink changed since.
+      const inkNow = noteRef.current.strokesByPage[page.pageId];
+      const swept = lastEraserSampleRef.current;
+      if (
+        swept.stroke === active &&
+        swept.ink === inkNow &&
+        swept.x === pt.x &&
+        swept.y === pt.y
+      ) {
+        return;
+      }
+      lastEraserSampleRef.current = { stroke: active, ink: inkNow, x: pt.x, y: pt.y };
       applyEraserAt(page.pageId, pt.x, pt.y);
       sendToWetWorker({
         type: 'eraser-cursor',
@@ -2138,10 +2299,12 @@ export function NoteEditor({
       const prev = active.points[active.points.length - 1];
       const d = Math.hypot(fx - prev.x, fy - prev.y);
       if (d >= 0.35) {
-        const accepted: StrokePoint = { ...raw, x: fx, y: fy };
-        active.points.push(accepted);
-        newPoints.push(accepted);
-        predictorRef.current.pushSample(accepted, item.exactTimeMs);
+        // `raw` was built for this batch alone, so keep it instead of copying every 240 Hz sample.
+        raw.x = fx;
+        raw.y = fy;
+        active.points.push(raw);
+        newPoints.push(raw);
+        predictorRef.current.pushSample(raw, item.exactTimeMs);
       }
     }
 
@@ -2184,6 +2347,7 @@ export function NoteEditor({
         const { dx, dy, scale, anchorX, anchorY } = lassoDragRef.current;
         lassoDragRef.current.active = false;
         lassoDragRef.current.pointerId = null;
+        lassoLiftedRef.current = null;
         const idSet = new Set(lassoStrokeIds);
         let updatedLifted: VectorStroke[] = (noteRef.current.strokesByPage[page.pageId] ?? []).filter(
           (s) => idSet.has(s.id)
@@ -2203,9 +2367,8 @@ export function NoteEditor({
             (prev) => prev.map((s) => updatedMap.get(s.id) ?? s),
             'Transform Lasso selection'
           );
-          const allPts = updatedLifted.flatMap((s) => s.points);
-          if (allPts.length > 0) {
-            const newBox = computeBBox(allPts, 0);
+          if (updatedLifted.some((s) => s.points.length > 0)) {
+            const newBox = computeStrokesBBox(updatedLifted);
             lassoBBoxRef.current = newBox;
             lassoDragRef.current.anchorX = (newBox.minX + newBox.maxX) / 2;
             lassoDragRef.current.anchorY = (newBox.minY + newBox.maxY) / 2;
@@ -2300,7 +2463,7 @@ export function NoteEditor({
       endAudioMs,
     };
 
-    mutatePageStrokes(page.pageId, (prev) => [...prev, committed], 'Add stroke');
+    mutatePageStrokes(page.pageId, (prev) => [...prev, committed], 'Add stroke', committed);
 
     // Clear Wet OffscreenCanvas in a post-rAF macrotask strictly AFTER WebKit flushes the Dry CommitLayerTree
     window.requestAnimationFrame(() => {
