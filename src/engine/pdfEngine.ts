@@ -206,12 +206,14 @@ class PdfEngine {
         const bytes = await quireStorage.loadBlob(job.blobKey);
         if (bytes) {
           this.blobSizes.set(job.blobKey, bytes.byteLength);
-          const copy = new Uint8Array(bytes);
+          // loadBlob returns a private buffer, so it can move to the worker as it is
+          const owned =
+            bytes.byteLength === bytes.buffer.byteLength ? bytes : new Uint8Array(bytes);
           const opening = this.callSlot<{ needsBytes?: boolean } | null>(
             slot,
             job.method,
-            { ...job.params, bytes: copy },
-            [copy.buffer]
+            { ...job.params, bytes: owned },
+            [owned.buffer]
           );
           this.pumpQueue(); // the size is known now: the other worker may join in
           res = await opening;
