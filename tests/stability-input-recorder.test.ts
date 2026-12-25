@@ -186,4 +186,78 @@ describe('input recorder worker', () => {
     first.broken = true;
     expect(await w.exportIds()).toEqual([0, 1, 2, 3]);
   });
+
+  it('answers an export that fails instead of leaving the caller waiting', async () => {
+    const handle = new FakeHandle();
+    const w = await startWorker(async () => handle);
+    await w.send({ type: 'chunk', buffer: makeRecords(4), count: 4 });
+    await w.send({ type: 'persist' });
+    handle.read = () => {
+      throw new Error('read failed');
+    };
+    await w.send({ type: 'export', reqId: 77, compress: true, meta: {} as never });
+    expect(w.posted).toContainEqual({ type: 'export-error', reqId: 77, message: 'read failed' });
+  });
+});
+
+describe('input recorder main-thread shim', () => {
+  class FakeWorker {
+    static all: FakeWorker[] = [];
+    onmessage: ((ev: { data: InputRecorderFromWorkerMessage }) => void) | null = null;
+    onerror: ((ev: { message: string }) => void) | null = null;
+    terminated = false;
+    sent: InputRecorderToWorkerMessage[] = [];
+    constructor() {
+      FakeWorker.all.push(this);
+    }
+    postMessage(msg: InputRecorderToWorkerMessage) {
+      this.sent.push(msg);
+    }
+    terminate() {
+      this.terminated = true;
+    }
+  }
+
+  async function makeRecorder() {
+    FakeWorker.all = [];
+    vi.stubGlobal('Worker', FakeWorker);
+    const { InputTraceRecorder } = await import('../src/engine/inputRecorder');
+    return new InputTraceRecorder();
+  }
+
+  afterEach(() => vi.unstubAllGlobals());
+
+  it('settles stats and export when the worker script fails to load, then recovers', async () => {
+    const rec = await makeRecorder();
+    const stats = rec.getStats();
+    const trace = rec.exportTrace();
+    FakeWorker.all[0].onerror!({ message: 'Load failed' });
+    expect(await stats).toBeNull();
+    expect(await trace).toBeNull();
+    expect(FakeWorker.all[0].terminated).toBe(true);
+    void rec.getStats();
+    expect(FakeWorker.all).toHaveLength(2);
+  });
+
+  it('settles an export the worker reports as failed', async () => {
+    const rec = await makeRecorder();
+    const trace = rec.exportTrace();
+    FakeWorker.all[0].onmessage!({ data: { type: 'export-error', reqId: 1, message: 'nope' } });
+    expect(await trace).toBeNull();
+  });
+
+  it('keeps chunks valid while the worker is gone', async () => {
+    const rec = await makeRecorder();
+    rec.attach(document.createElement('div'), () => 0);
+    FakeWorker.all[0].onerror!({ message: 'Load failed' });
+    for (let i = 0; i < CHUNK_CAPACITY + 3; i++) rec.recordDecision(ArbitrationDecision.UNDO_2F, i);
+    void rec.getStats();
+    const chunk = FakeWorker.all[1].sent[0] as Extract<
+      InputRecorderToWorkerMessage,
+      { type: 'chunk' }
+    >;
+    expect(chunk.count).toBe(3);
+    expect(new Float64Array(chunk.buffer)[3]).toBe(CHUNK_CAPACITY);
+    rec.detach();
+  });
 });

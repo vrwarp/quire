@@ -447,23 +447,32 @@ self.onmessage = async (ev: MessageEvent<InputRecorderToWorkerMessage>) => {
     if (opfsReadyPromise) await opfsReadyPromise;
     postBack({ type: 'stats', reqId: msg.reqId, stats: getStats() });
   } else if (msg.type === 'export') {
-    const { bytes, recordCount } = await buildStreamingExport(
-      msg.meta as unknown as Record<string, unknown>,
-      msg.compress
-    );
-    const outBuf =
-      bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength
-        ? (bytes.buffer as ArrayBuffer)
-        : (bytes.slice().buffer as ArrayBuffer);
-    postBack(
-      {
-        type: 'export-result',
+    try {
+      const { bytes, recordCount } = await buildStreamingExport(
+        msg.meta as unknown as Record<string, unknown>,
+        msg.compress
+      );
+      const outBuf =
+        bytes.byteOffset === 0 && bytes.byteLength === bytes.buffer.byteLength
+          ? (bytes.buffer as ArrayBuffer)
+          : (bytes.slice().buffer as ArrayBuffer);
+      postBack(
+        {
+          type: 'export-result',
+          reqId: msg.reqId,
+          buffer: outBuf,
+          compressed: msg.compress,
+          recordCount,
+        },
+        [outBuf]
+      );
+    } catch (err) {
+      // Always answer, or the caller waits forever
+      postBack({
+        type: 'export-error',
         reqId: msg.reqId,
-        buffer: outBuf,
-        compressed: msg.compress,
-        recordCount,
-      },
-      [outBuf]
-    );
+        message: err instanceof Error ? err.message : String(err),
+      });
+    }
   }
 };
