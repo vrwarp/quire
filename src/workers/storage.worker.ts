@@ -789,7 +789,6 @@ async function handleRpc(method: string, params: Record<string, unknown> = {}): 
           ? note.pages.filter((p) => dirtyPageIds.includes(p.pageId))
           : note.pages.filter(
               (p) =>
-                indexedPageIds.has(p.pageId) ||
                 (note.strokesByPage[p.pageId]?.length ?? 0) > 0 ||
                 (note.textBoxesByPage[p.pageId]?.length ?? 0) > 0 ||
                 (note.imagesByPage[p.pageId]?.length ?? 0) > 0 ||
@@ -953,13 +952,23 @@ async function handleRpc(method: string, params: Record<string, unknown> = {}): 
         }
         throw err;
       }
+      const previousEnd = entry.offset;
       entry.offset += chunk.byteLength;
-      db.exec({
-        sql: `INSERT INTO blob_refs(blob_key, ref_count, byte_size)
-              VALUES (?, 1, ?)
-              ON CONFLICT(blob_key) DO UPDATE SET byte_size = excluded.byte_size`,
-        bind: [key, entry.offset],
-      });
+      try {
+        db.exec({
+          sql: `INSERT INTO blob_refs(blob_key, ref_count, byte_size)
+                VALUES (?, 1, ?)
+                ON CONFLICT(blob_key) DO UPDATE SET byte_size = excluded.byte_size`,
+          bind: [key, entry.offset],
+        });
+      } catch (err) {
+        // A failed append is repeated (by runRpc and by the recorder): take the chunk out again,
+        // because storing it twice would corrupt the audio.
+        entry.offset = previousEnd;
+        entry.handle.truncate(previousEnd);
+        entry.handle.flush();
+        throw err;
+      }
       return entry.offset;
     }
 
@@ -1062,8 +1071,6 @@ async function runRpc(method: string, params?: Record<string, unknown>): Promise
     if (resultCode === undefined || (resultCode & 0xff) !== SQLITE_IOERR) throw err;
     console.warn(`Storage I/O error during ${method}: reopening the catalog`, err);
     await reopenStorage();
-    // The chunk itself is in the file already: appending it twice would corrupt the audio
-    if (method === 'appendBlobChunk') throw err;
     return await handleRpc(method, params);
   }
 }

@@ -794,7 +794,7 @@ export function App() {
         // Re-reads what the archive changed on disk, including the open note: its in-memory copy
         // would otherwise overwrite the restored version on the next edit.
         const reloadFromStorage = async () => {
-          flushPendingSaves();
+          await flushPendingSaves();
           const [loadedSummaries, loadedFolders] = await Promise.all([
             quireStorage.loadNoteSummaries(),
             quireStorage.loadAllFolders(),
@@ -803,15 +803,15 @@ export function App() {
           setFolders(loadedFolders);
           const openId = activeNoteRef.current?.id;
           if (!openId) return;
-          const refreshed = await quireStorage.loadNote(openId);
-          if (refreshed && activeNoteRef.current?.id === openId && !pendingSavesRef.current.has(openId)) {
+          const refreshed = await loadLatestNote(openId);
+          if (refreshed && activeNoteRef.current?.id === openId && !saveQueue.getPending(openId)) {
             setActiveNote(refreshed);
           }
         };
         try {
           const { importQuireArchive } = await import('./engine/exportEngine');
           // Merge against the latest edits, not against what was on disk before the save debounce
-          flushPendingSaves();
+          await flushPendingSaves();
           const summary = await trackImport(importQuireArchive(bytes));
           const first = summary.importedNotes[0];
           if (summary.kind === 'single-note' && first?.deletedAt) {
@@ -863,7 +863,16 @@ export function App() {
         }
       }
     },
-    [finalizePdfImport, trackImport, flushPendingSaves, openNoteById, showToast, refreshStorageHealth]
+    [
+      finalizePdfImport,
+      trackImport,
+      flushPendingSaves,
+      loadLatestNote,
+      saveQueue,
+      openNoteById,
+      showToast,
+      refreshStorageHealth,
+    ]
   );
 
   // Attach OS `launchQueue` (`file_handlers`) & SW `POST ?share-target=1` handlers once hydrated

@@ -15,7 +15,7 @@ import { drawPaperTemplateCanvas } from './paperTemplate';
 import { buildVectorPdfBytes } from './pdfVectorBuilder';
 import { createId, noteToSummary, quireStorage } from './storage';
 import { pdfEngine } from './pdfEngine';
-import { mergeNoteVersions } from './syncEngine';
+import { mergeNoteVersions, tickHLC } from './syncEngine';
 import { computeBBox } from './inkMath';
 import { logDiagnostic } from './diagnostics';
 import type { ExportWorkerRequest, ExportWorkerResponse } from '../workers/export.worker';
@@ -720,9 +720,8 @@ export async function importQuireArchive(
       // could overwrite an autosave that landed since it was loaded.
       importedNotes.push(merged);
       if (conflictCopy) {
-        const copy = withFreshPageIds(conflictCopy);
-        await quireStorage.saveNote(copy);
-        conflictCopies.push(copy);
+        await quireStorage.saveNote(conflictCopy);
+        conflictCopies.push(conflictCopy);
       }
     }
   }
