@@ -546,7 +546,12 @@ export function NoteEditor({
 
     const onScroll = () => scrollBus.wake();
     scroller.addEventListener('scroll', onScroll, { passive: true });
-    scroller.addEventListener('touchstart', onScroll, { passive: true });
+    // A Pencil contact writes instead of scrolling: waking the bus for it would poll the scroll
+    // offsets at 240 Hz through every stroke start. A real scroll still wakes it by itself.
+    const onScrollTouchStart = (e: TouchEvent) => {
+      if (!hasStylusTouch(e.changedTouches)) scrollBus.wake();
+    };
+    scroller.addEventListener('touchstart', onScrollTouchStart, { passive: true });
     scroller.addEventListener('wheel', onScroll, { passive: true });
 
     // Pinch-to-Zoom (2-finger touch with temporary touchmove, Safari gesture*, and Ctrl+Wheel trackpad)
@@ -1110,7 +1115,7 @@ export function NoteEditor({
       document.removeEventListener('visibilitychange', onVisibilityChange);
       detachMultiFinger();
       scroller.removeEventListener('scroll', onScroll);
-      scroller.removeEventListener('touchstart', onScroll);
+      scroller.removeEventListener('touchstart', onScrollTouchStart);
       scroller.removeEventListener('wheel', onScroll);
       scrollBus.dispose();
       resizeObs.disconnect();
