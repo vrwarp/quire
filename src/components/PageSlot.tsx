@@ -172,6 +172,32 @@ function sameColorOrder(prev: string[], next: string[]): boolean {
   return kept.every((c, i) => c === shared[i]);
 }
 
+/** Whole-pixel canvas rect covering `damaged`, or null when it lies outside the canvas. */
+function damagedPixelRect(
+  canvas: HTMLCanvasElement,
+  scaleX: number,
+  scaleY: number,
+  damaged: VectorStroke[]
+): { x0: number; y0: number; x1: number; y1: number } | null {
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (const s of damaged) {
+    const b = strokeInkBounds(s);
+    minX = Math.min(minX, b.minX);
+    minY = Math.min(minY, b.minY);
+    maxX = Math.max(maxX, b.maxX);
+    maxY = Math.max(maxY, b.maxY);
+  }
+  const x0 = Math.max(0, Math.floor(minX * scaleX) - 1);
+  const y0 = Math.max(0, Math.floor(minY * scaleY) - 1);
+  const x1 = Math.min(canvas.width, Math.ceil(maxX * scaleX) + 1);
+  const y1 = Math.min(canvas.height, Math.ceil(maxY * scaleY) + 1);
+  if (!(x1 > x0 && y1 > y0)) return null;
+  return { x0, y0, x1, y1 };
+}
+
 /**
  * Repaints only the part of a stroke layer covered by `damaged`, passing the strokes that touch it to
  * `paint`. The clip sits on whole device pixels, so the result matches a full redraw exactly.
@@ -192,22 +218,9 @@ function repaintDamage(
   }
   const ctx = canvas.getContext('2d');
   if (!ctx) return false;
-  let minX = Infinity;
-  let minY = Infinity;
-  let maxX = -Infinity;
-  let maxY = -Infinity;
-  for (const s of damaged) {
-    const b = strokeInkBounds(s);
-    minX = Math.min(minX, b.minX);
-    minY = Math.min(minY, b.minY);
-    maxX = Math.max(maxX, b.maxX);
-    maxY = Math.max(maxY, b.maxY);
-  }
-  const x0 = Math.max(0, Math.floor(minX * scale) - 1);
-  const y0 = Math.max(0, Math.floor(minY * scale) - 1);
-  const x1 = Math.min(canvas.width, Math.ceil(maxX * scale) + 1);
-  const y1 = Math.min(canvas.height, Math.ceil(maxY * scale) + 1);
-  if (!(x1 > x0 && y1 > y0)) return true;
+  const rect = damagedPixelRect(canvas, scale, scale, damaged);
+  if (!rect) return true;
+  const { x0, y0, x1, y1 } = rect;
 
   const region = { minX: x0 / scale, minY: y0 / scale, maxX: x1 / scale, maxY: y1 / scale };
   const touching = strokes.filter((s) => bboxesIntersect(strokeInkBounds(s), region));
@@ -389,7 +402,11 @@ const PageSlotBody = memo(function PageSlotBody({
     [isVisible, strokes, hiddenStrokeIds]
   );
 
-  const compositePdfWithHighlighters = useCallback((hasHighlighters: boolean, shouldInvert: boolean) => {
+  const compositePdfWithHighlighters = useCallback((
+    hasHighlighters: boolean,
+    shouldInvert: boolean,
+    damage?: { strokes: VectorStroke[]; widthPt: number; heightPt: number }
+  ) => {
     const pdfCanvas = pdfCanvasRef.current;
     const bitmap = pdfBitmapRef.current;
     if (!pdfCanvas || !bitmap) return;
@@ -420,14 +437,31 @@ const PageSlotBody = memo(function PageSlotBody({
     }
     const ctx = pdfCanvas.getContext('2d');
     if (!ctx) return;
+    ctx.save();
+    if (
+      damage &&
+      withHighlighters &&
+      shown?.withHighlighters &&
+      shown.canvas === pdfCanvas &&
+      shown.bitmap === bitmap
+    ) {
+      const { width, height } = pdfCanvas;
+      const rect = damagedPixelRect(pdfCanvas, width / damage.widthPt, height / damage.heightPt, damage.strokes);
+      if (rect) {
+        // Extra margin for the filtering that scales the highlighter layer onto the tile
+        const m = 2 + 3 * Math.ceil(width / hlCanvas.width);
+        ctx.beginPath();
+        ctx.rect(rect.x0 - m, rect.y0 - m, rect.x1 - rect.x0 + 2 * m, rect.y1 - rect.y0 + 2 * m);
+        ctx.clip();
+      }
+    }
     ctx.globalCompositeOperation = 'source-over';
     ctx.drawImage(bitmap, 0, 0);
     if (withHighlighters) {
-      ctx.save();
       ctx.globalCompositeOperation = 'multiply';
       ctx.drawImage(hlCanvas, 0, 0, pdfCanvas.width, pdfCanvas.height);
-      ctx.restore();
     }
+    ctx.restore();
     pdfShownRef.current = { canvas: pdfCanvas, bitmap, withHighlighters };
   }, []);
 
@@ -604,7 +638,13 @@ const PageSlotBody = memo(function PageSlotBody({
           invertPdf,
         };
         if (page.source.kind === 'pdf') {
-          compositePdfWithHighlighters(visibleHlStrokes.length > 0, invertPdf);
+          compositePdfWithHighlighters(
+            visibleHlStrokes.length > 0,
+            invertPdf,
+            repainted
+              ? { strokes: hlDiff.damaged, widthPt: page.widthPt, heightPt: page.heightPt }
+              : undefined
+          );
         }
       }
     }
