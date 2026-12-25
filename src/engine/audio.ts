@@ -21,6 +21,8 @@ const SILENT_FALLBACK_VIDEO =
   'data:video/mp4;base64,AAAAIGZ0eXBpc29tAAACAGlzb21pc28yYXZjMW1wNDEAAAAIZnJlZQAAAu1tZGF0AAACrgYF//+q3EXpvebZSLeWLNgg2SPu73gyNjQgLSBjb3JlIDE0OCByMjY0MyA1YzY1NzA0IC0gSC4yNjQvTVBFRy00IEFWQyBjb2RlYyAtIENvcHlyaWdodCAyMDAzLTIwMTUgLSBodHRwOi8vd3d3LnZpZGVvbGFuLm9yZy94MjY0Lmh0bWwgLSBvcHRpb25zOiBjYWJhYz0xIHJlZj0zIGRlYmxvY2s9MTowOjAgYW5hbHlzZT0weDM6MHgxMTMgbWU9aGV4IHN1Ym1lPTcgcHN5PTEgcHN5X3JkPTEuMDA6MC4wMCBtaXhlZF9yZWY9MSBtZV9yYW5nZT0xNiBjaHJvbWFfbWU9MSB0cmVsbGlzPTEgOHg4ZGN0PTEgY3FtPTAgZGVhZHpvbmU9MjEsMTEgZmFzdF9wc2tpcD0xIGNocm9tYV9xcF9vZmZzZXQ9LTIgdGhyZWFkcz0xIGxvb2thaGVhZF90aHJlYWRzPTEgc2xpY2VkX3RocmVhZHM9MCBucj0wIGRlY2ltYXRlPTEgaW50ZXJsYWNlZD0wIGJsdXJheV9jb21wYXQ9MCBjb25zdHJhaW5lZF9pbnRyYT0wIGJmcmFtZXM9MyBiX3B5cmFtaWQ9MiBiX2FkYXB0PTEgYl9iaWFzPTAgZGlyZWN0PTEgd2VpZ2h0Yj0xIG9wZW5fZ29wPTAgd2VpZ2h0cD0yIGtleWludD0yNTAga2V5aW50X21pbj0yNSBzY2VuZWN1dD00MCBpbnRyYV9yZWZyZXNoPTAgcmNfbG9va2FoZWFkPTQwIHJjPWNyZiBtYnRyZWU9MSBjcmY9MjMuMCBxY29tcD0wLjYwIHFwbWluPTAgcXBtYXg9NjkgcXBzdGVwPTQgZmlsbGVyPTEgaXBfcmF0aW89MS40MCBhcT0xOjEuMDAAgAAAAW1lAQAA//8=';
 
 const RECORDER_STOP_TIMEOUT_MS = 4000;
+/** Consecutive 10s flush failures tolerated (and buffered) before recording is paused. */
+const MAX_FLUSH_FAILURES = 3;
 
 const CAPTURE_LOST_MESSAGE =
   'The microphone was disconnected. Stop the recording to save the audio captured so far.';
@@ -42,6 +44,9 @@ export class AudioSyncRecorder {
   private onCheckpoint?: (durationMs: number, segments: AudioSegment[]) => void;
   private visibilityListener: (() => void) | null = null;
   private pendingFlushChain: Promise<void> = Promise.resolve();
+  /** Encoded chunks not yet on disk, oldest first. A chunk leaves only once its append succeeded. */
+  private pendingChunks: Blob[] = [];
+  private flushFailures = 0;
   /** Settles on the recorder's `stop` event, i.e. after its final `dataavailable` was delivered. */
   private recorderStopped: Promise<void> = Promise.resolve();
   private isStopping = false;
@@ -189,9 +194,10 @@ export class AudioSyncRecorder {
     const sessionId = this.sessionId;
     if (!key) return;
 
+    this.pendingChunks.push(chunk);
     this.pendingFlushChain = this.pendingFlushChain
       .then(async () => {
-        await quireStorage.appendBlobChunk(key, chunk);
+        await this.drainPendingChunks(key);
         const elapsed = this.getElapsedMs();
         const liveSegments: AudioSegment[] =
           this.state === 'recording'
@@ -204,7 +210,25 @@ export class AudioSyncRecorder {
       })
       .catch((err) => {
         logDiagnostic('error', 'audio', 'Failed to flush 10s audio chunk to OPFS', err);
+        if (this.pendingChunks.length === 0) return;
+        this.flushFailures += 1;
+        if (this.flushFailures >= MAX_FLUSH_FAILURES && this.state === 'recording') {
+          this.flushFailures = 0;
+          this.pause();
+          this.onInterruption?.(
+            'Recording paused: audio cannot be saved right now. Storage may be full.'
+          );
+        }
       });
+  }
+
+  /** Writes queued chunks strictly in order: a skipped chunk would corrupt everything after it. */
+  private async drainPendingChunks(key: string): Promise<void> {
+    while (this.pendingChunks.length > 0) {
+      await quireStorage.appendBlobChunk(key, this.pendingChunks[0]);
+      this.pendingChunks.shift();
+    }
+    this.flushFailures = 0;
   }
 
   /** The microphone or encoder died under us: freeze the clock and tell the UI to stop and save. */
@@ -301,6 +325,16 @@ export class AudioSyncRecorder {
 
     await this.pendingFlushChain;
     if (this.blobKey) {
+      try {
+        await this.drainPendingChunks(this.blobKey);
+      } catch (err) {
+        // Keep the unsaved chunks and stay stoppable, so that tapping Stop again retries them
+        this.isStopping = false;
+        this.onInterruption?.(
+          'The end of the recording could not be saved. Free up storage, then stop again to retry.'
+        );
+        throw err;
+      }
       try {
         await quireStorage.finalizeBlobStream(this.blobKey);
       } catch (err) {

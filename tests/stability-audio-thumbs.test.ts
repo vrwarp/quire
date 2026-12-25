@@ -163,3 +163,50 @@ describe('AudioSyncRecorder stop()', () => {
     }
   });
 });
+
+describe('AudioSyncRecorder chunk persistence', () => {
+  const failNextAppends = (count: number) => {
+    for (let i = 0; i < count; i++) {
+      vi.mocked(quireStorage.appendBlobChunk).mockRejectedValueOnce(new Error('QuotaExceeded'));
+    }
+  };
+
+  it('retries a failed chunk before writing later ones', async () => {
+    const rec = new AudioSyncRecorder();
+    await rec.start(0, 'n1');
+    failNextAppends(1);
+    lastRecorder().emit('a');
+    await wait(5);
+    lastRecorder().emit('bb');
+    await rec.stop();
+    expect(written).toEqual(['1', '2', '4', 'finalize']);
+  });
+
+  it('pauses and tells the user when chunks keep failing', async () => {
+    const onInterruption = vi.fn();
+    const rec = new AudioSyncRecorder({ onInterruption });
+    await rec.start(0, 'n1');
+    failNextAppends(3);
+    for (const chunk of ['a', 'bb', 'ccc']) {
+      lastRecorder().emit(chunk);
+      await wait(2);
+    }
+    expect(rec.recordingState).toBe('paused');
+    expect(onInterruption).toHaveBeenCalledTimes(1);
+    await rec.stop();
+    expect(written).toEqual(['1', '2', '3', '4', 'finalize']);
+  });
+
+  it('keeps unsaved audio when stop() cannot write it, so that a second stop saves it', async () => {
+    const onInterruption = vi.fn();
+    const rec = new AudioSyncRecorder({ onInterruption });
+    await rec.start(0, 'n1');
+    failNextAppends(2);
+    await expect(rec.stop()).rejects.toThrow('QuotaExceeded');
+    expect(onInterruption).toHaveBeenCalledTimes(1);
+    expect(tracks[0].stop).toHaveBeenCalled();
+    await rec.stop();
+    expect(written).toEqual(['4', 'finalize']);
+    expect(rec.recordingState).toBe('idle');
+  });
+});
