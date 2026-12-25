@@ -443,3 +443,18 @@ describe('note saves while another window owns the lock', () => {
     expect([...notes.values()].some((n) => n.title === 'late stroke (recovered)')).toBe(true);
   });
 });
+
+describe('reads while another window owns the lock', () => {
+  it('lets launch hydration finish after resume when the claim arrived mid-init', async () => {
+    const { quireStorage } = await freshStorage();
+    const hydrated = (async () => {
+      await quireStorage.init();
+      return await Promise.all([quireStorage.loadSettings(), quireStorage.loadNoteSummaries()]);
+    })();
+    hydrated.catch(() => {});
+    await quireStorage.pauseForLockHandoff();
+    await new Promise((r) => setTimeout(r, 5));
+    await quireStorage.resumeAfterLockHandoff();
+    expect(await hydrated).toHaveLength(2);
+  });
+});

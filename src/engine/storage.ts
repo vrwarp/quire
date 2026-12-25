@@ -795,6 +795,12 @@ class QuireStorage {
     }
   }
 
+  /** Reads issued while another window owns the lock (e.g. launch hydration) wait for resume. */
+  private async readWorker<T>(method: string, params?: Record<string, unknown>): Promise<T> {
+    if (this.resumeGate) await this.waitWhilePaused();
+    return await this.callWorker<T>(method, params);
+  }
+
   private openResumeGate(): void {
     this.heldSavedTs.clear();
     this.resumeGate?.open();
@@ -844,7 +850,7 @@ class QuireStorage {
     let noteCount = 0;
     let blobCount = 0;
     if (this.backend === 'sqlite-opfs') {
-      const stats = await this.callWorker<{ noteCount: number; blobCount: number }>('getStats');
+      const stats = await this.readWorker<{ noteCount: number; blobCount: number }>('getStats');
       noteCount = stats.noteCount;
       blobCount = stats.blobCount;
     } else {
@@ -912,7 +918,7 @@ class QuireStorage {
   async loadBlob(key: string): Promise<Uint8Array | null> {
     await this.init();
     if (this.backend === 'sqlite-opfs') {
-      return await this.callWorker<Uint8Array | null>('loadBlob', { key });
+      return await this.readWorker<Uint8Array | null>('loadBlob', { key });
     }
     return (await this.readLegacy<Uint8Array>(STORE_BLOBS, (store) => store.get(key))) ?? null;
   }
@@ -941,7 +947,7 @@ class QuireStorage {
   async loadThumbnail(pageId: string): Promise<Uint8Array | null> {
     await this.init();
     if (this.backend === 'sqlite-opfs') {
-      return await this.callWorker<Uint8Array | null>('loadThumbnail', { pageId });
+      return await this.readWorker<Uint8Array | null>('loadThumbnail', { pageId });
     }
     return this.fallbackThumbs.get(pageId) ?? null;
   }
@@ -1011,7 +1017,7 @@ class QuireStorage {
   async loadNoteSummaries(): Promise<NoteSummary[]> {
     await this.init();
     if (this.backend === 'sqlite-opfs') {
-      return await this.callWorker<NoteSummary[]>('loadNoteSummaries');
+      return await this.readWorker<NoteSummary[]>('loadNoteSummaries');
     }
     const all = await this.loadAllNotes();
     return all.map(noteToSummary);
@@ -1020,7 +1026,7 @@ class QuireStorage {
   async loadNote(noteId: string): Promise<NoteDocument | null> {
     await this.init();
     if (this.backend === 'sqlite-opfs') {
-      return await this.callWorker<NoteDocument | null>('loadNote', { noteId });
+      return await this.readWorker<NoteDocument | null>('loadNote', { noteId });
     }
     return (await this.readLegacy<NoteDocument>(STORE_NOTES, (store) => store.get(noteId))) ?? null;
   }
@@ -1028,7 +1034,7 @@ class QuireStorage {
   async loadAllNotes(): Promise<NoteDocument[]> {
     await this.init();
     if (this.backend === 'sqlite-opfs') {
-      return await this.callWorker<NoteDocument[]>('loadAllNotes');
+      return await this.readWorker<NoteDocument[]>('loadAllNotes');
     }
     const all = (await this.readLegacy<NoteDocument[]>(STORE_NOTES, (store) => store.getAll())) ?? [];
 
@@ -1059,7 +1065,7 @@ class QuireStorage {
   async searchNoteIds(query: string): Promise<string[] | null> {
     await this.init();
     if (this.backend === 'sqlite-opfs') {
-      return await this.callWorker<string[] | null>('searchNoteIds', { query });
+      return await this.readWorker<string[] | null>('searchNoteIds', { query });
     }
     const [allNotes, allFolders] = await Promise.all([
       this.loadAllNotes(),
@@ -1091,7 +1097,7 @@ class QuireStorage {
   async loadAllFolders(): Promise<Folder[]> {
     await this.init();
     if (this.backend === 'sqlite-opfs') {
-      return await this.callWorker<Folder[]>('loadAllFolders');
+      return await this.readWorker<Folder[]>('loadAllFolders');
     }
     return (await this.readLegacy<Folder[]>(STORE_FOLDERS, (store) => store.getAll())) ?? [];
   }
@@ -1110,7 +1116,7 @@ class QuireStorage {
   async loadSettings(): Promise<AppSettings> {
     await this.init();
     if (this.backend === 'sqlite-opfs') {
-      const stored = await this.callWorker<Record<string, unknown> | null>('loadSettings');
+      const stored = await this.readWorker<Record<string, unknown> | null>('loadSettings');
       return normalizeLoadedSettings(stored);
     }
     const stored = await this.readLegacy<Record<string, unknown>>(STORE_META, (store) => store.get('settings'));
