@@ -772,6 +772,15 @@ export function App() {
     });
   }, [showToast]);
 
+  // Page order and templates live in the note's metadata row, which every save writes. Naming one page
+  // as dirty avoids re-encoding and rewriting the .qbin of every inked page in the note. If an earlier
+  // edit is still waiting to be saved, fall back to a full save so that it cannot be dropped.
+  const pagesOnlyDirtyIds = useCallback(
+    (noteId: string, pageId: string | undefined) =>
+      pageId && !pendingSavesRef.current.has(noteId) ? [pageId] : undefined,
+    []
+  );
+
   // Page Manager actions (FR-PDF-04, FR-INK-07)
   const handleInsertPageAfter = useCallback((
     index: number,
@@ -854,8 +863,12 @@ export function App() {
     const nextPages = [...activeNote.pages];
     const [moved] = nextPages.splice(fromIndex, 1);
     nextPages.splice(toIndex, 0, moved);
-    persistNote({ ...activeNote, updatedAt: Date.now(), pages: nextPages }, undefined, true);
-  }, [persistNote]);
+    persistNote(
+      { ...activeNote, updatedAt: Date.now(), pages: nextPages },
+      pagesOnlyDirtyIds(activeNote.id, moved?.pageId),
+      true
+    );
+  }, [persistNote, pagesOnlyDirtyIds]);
 
   const handleDeletePage = useCallback((index: number) => {
     const activeNote = activeNoteRef.current;
@@ -868,11 +881,15 @@ export function App() {
         const cur = activeNoteRef.current;
         if (!cur || cur.pages.length <= 1) return;
         const nextPages = cur.pages.filter((_, i) => i !== index);
-        persistNote({ ...cur, updatedAt: Date.now(), pages: nextPages }, undefined, true);
+        persistNote(
+          { ...cur, updatedAt: Date.now(), pages: nextPages },
+          pagesOnlyDirtyIds(cur.id, nextPages[Math.min(index, nextPages.length - 1)]?.pageId),
+          true
+        );
         setConfirmDialog(null);
       },
     });
-  }, [persistNote]);
+  }, [persistNote, pagesOnlyDirtyIds]);
 
   const handleChangePageTemplate = useCallback((
     index: number,
@@ -890,13 +907,17 @@ export function App() {
         source: { kind: 'template' as const, template, theme },
       };
     });
-    persistNote({ ...activeNote, updatedAt: Date.now(), pages: nextPages }, undefined, true);
+    persistNote(
+      { ...activeNote, updatedAt: Date.now(), pages: nextPages },
+      pagesOnlyDirtyIds(activeNote.id, nextPages[index]?.pageId),
+      true
+    );
     showToast(
       applyToAll
         ? `Applied ${template} template to all template pages`
         : `Switched Page ${index + 1} to ${template} paper`
     );
-  }, [persistNote, showToast]);
+  }, [persistNote, pagesOnlyDirtyIds, showToast]);
 
   // Full-Library Backup / Restore & Chromium local-folder auto-backup
   const handleExportFullBackup = async (preferShare: boolean) => {
