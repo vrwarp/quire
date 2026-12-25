@@ -188,3 +188,34 @@ describe('deleting a recording', () => {
     expect(quireStorage.deleteBlob).toHaveBeenCalledWith('audio_b');
   });
 });
+
+describe('inserting an image', () => {
+  const pick = () => {
+    const input = host.querySelector<HTMLInputElement>('input[type="file"]')!;
+    Object.defineProperty(input, 'files', { value: [new File(['x'], 'x.png', { type: 'image/png' })] });
+    Object.defineProperty(input, 'value', { value: '', writable: true });
+    input.dispatchEvent(new Event('change', { bubbles: true }));
+  };
+
+  it('reports a failed save and leaves the note alone', async () => {
+    vi.mocked(quireStorage.saveBlob).mockRejectedValue(new Error('Quota exceeded'));
+    await mount();
+    pick();
+    await tick();
+    expect(updates).toHaveLength(0);
+    expect(toasts[0]).toContain('Quota exceeded');
+  });
+
+  it('does not save a stale note when the image lands after the note was closed', async () => {
+    let finish!: () => void;
+    vi.mocked(quireStorage.saveBlob).mockReturnValue(new Promise<void>((r) => (finish = r)));
+    await mount();
+    pick();
+    render(null, host);
+    finish();
+    await tick();
+    expect(updates).toHaveLength(0);
+    expect(quireStorage.deleteBlob).toHaveBeenCalledTimes(1);
+    expect(toasts).toHaveLength(1);
+  });
+});

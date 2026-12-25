@@ -2459,7 +2459,19 @@ export function NoteEditor({
     const page = note.pages.find((p) => p.pageId === targetPageId) ?? note.pages[activePageIndex];
     if (!page) return;
     const blobKey = `img_${createId('blob')}`;
-    await quireStorage.saveBlob(blobKey, file);
+    try {
+      await quireStorage.saveBlob(blobKey, file);
+    } catch (err) {
+      onToast(`Could not insert image: ${(err as Error)?.message || 'storage error'}`);
+      return;
+    }
+    if (unmountedRef.current) {
+      // `noteRef` stopped following the note when this editor closed. Saving that snapshot would
+      // overwrite anything written since, e.g. ink added after opening the note again.
+      onToast('Image not inserted: the note was closed before it was saved.');
+      void quireStorage.deleteBlob(blobKey).catch(() => {});
+      return;
+    }
     const newImg: ImageItem = {
       id: createId('img'),
       pageId: page.pageId,
