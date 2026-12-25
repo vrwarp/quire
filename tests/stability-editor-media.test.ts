@@ -266,3 +266,22 @@ describe('switching recordings', () => {
     expect(FakeAudio.last?.dataset.sessionId).toBe('b');
   });
 });
+
+describe('unreadable recordings', () => {
+  it('reports a missing or unreadable audio file instead of doing nothing', async () => {
+    await mount();
+    vi.mocked(quireStorage.loadBlob).mockResolvedValueOnce(null);
+    button('Play audio').click();
+    await tick();
+    expect(toasts).toHaveLength(1);
+    vi.mocked(quireStorage.loadBlob).mockRejectedValueOnce(new Error('worker gone'));
+    button('Play audio').click();
+    await tick();
+    expect(toasts[1]).toContain('worker gone');
+    vi.mocked(quireStorage.loadBlob).mockRejectedValueOnce(new Error('worker gone'));
+    button('Download audio').click();
+    await tick();
+    expect(toasts[2]).toContain('worker gone');
+    expect(button('Play audio')).toBeTruthy();
+  });
+});

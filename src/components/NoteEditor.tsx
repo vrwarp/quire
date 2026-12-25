@@ -2369,16 +2369,20 @@ export function NoteEditor({
   const handleDownloadAudioSession = async (sessionId: string) => {
     const target = noteRef.current.audioSessions.find((s) => s.id === sessionId);
     if (!target) return;
-    const bytes = await quireStorage.loadBlob(target.blobKey);
-    if (!bytes) {
-      onToast('Audio recording data not found.');
-      return;
+    try {
+      const bytes = await quireStorage.loadBlob(target.blobKey);
+      if (!bytes) {
+        onToast('Audio recording data not found.');
+        return;
+      }
+      const { shareOrDownloadFile } = await import('../engine/exportEngine');
+      const ext = target.mimeType.includes('mp4') ? 'm4a' : 'webm';
+      const safe = target.name.replace(/[^a-z0-9\-_ ]/gi, '_').slice(0, 48) || 'recording';
+      await shareOrDownloadFile(bytes, `${safe}.${ext}`, target.mimeType, false);
+      onToast(`Exported "${target.name}.${ext}"`);
+    } catch (err) {
+      onToast(`Could not export audio: ${(err as Error)?.message || 'storage error'}`);
     }
-    const { shareOrDownloadFile } = await import('../engine/exportEngine');
-    const ext = target.mimeType.includes('mp4') ? 'm4a' : 'webm';
-    const safe = target.name.replace(/[^a-z0-9\-_ ]/gi, '_').slice(0, 48) || 'recording';
-    await shareOrDownloadFile(bytes, `${safe}.${ext}`, target.mimeType, false);
-    onToast(`Exported "${target.name}.${ext}"`);
   };
 
   const ensurePlaybackAudioLoaded = async (sessionId: string): Promise<HTMLAudioElement | null> => {
@@ -2402,9 +2406,18 @@ export function NoteEditor({
     const seq = ++audioLoadSeqRef.current;
     if (el.dataset.sessionId !== sessionId) {
       el.pause();
-      const bytes = await quireStorage.loadBlob(session.blobKey);
+      let bytes: Uint8Array | null = null;
+      let failure = 'Audio recording data not found.';
+      try {
+        bytes = await quireStorage.loadBlob(session.blobKey);
+      } catch (err) {
+        failure = `Could not load audio: ${(err as Error)?.message || 'storage error'}`;
+      }
       if (seq !== audioLoadSeqRef.current) return null;
-      if (!bytes) return null;
+      if (!bytes || bytes.byteLength === 0) {
+        onToast(failure);
+        return null;
+      }
       if (audioObjectUrlRef.current) {
         URL.revokeObjectURL(audioObjectUrlRef.current);
       }
