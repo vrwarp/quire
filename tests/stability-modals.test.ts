@@ -1,7 +1,12 @@
 import { h, render } from 'preact';
 import type { VNode } from 'preact';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { ExportModal, PasswordModal, SettingsModal } from '../src/components/Modals';
+import {
+  ExportModal,
+  PageManagerModal,
+  PasswordModal,
+  SettingsModal,
+} from '../src/components/Modals';
 import { DEFAULT_SETTINGS, createNewNote } from '../src/engine/storage';
 import type { NoteDocument } from '../src/types';
 
@@ -169,5 +174,33 @@ describe('SettingsModal restore', () => {
     await settle();
     expect(onImport).toHaveBeenCalledTimes(2);
     expect(root.querySelector('[role="alert"]')).toBeNull();
+  });
+});
+
+describe('PageManagerModal', () => {
+  const pageManager = (over: Partial<Parameters<typeof PageManagerModal>[0]> = {}) =>
+    h(PageManagerModal, {
+      note: makeNote(3),
+      activePageIndex: 0,
+      onClose: noop,
+      onJumpToPage: noop,
+      onInsertPageAfter: noop,
+      onDuplicatePage: noop,
+      onMovePage: noop,
+      onDeletePage: noop,
+      onChangePageTemplate: noop,
+      ...over,
+    });
+
+  it('targets an existing page after the page it was opened on is deleted', async () => {
+    const onInsertPageAfter = vi.fn();
+    const onChangePageTemplate = vi.fn();
+    const props = { activePageIndex: 4, onInsertPageAfter, onChangePageTemplate };
+    mount(pageManager({ ...props, note: makeNote(5) }));
+    mount(pageManager({ ...props, note: makeNote(3) }));
+    byId('btn-pm-insert-page').click();
+    byId('btn-pm-apply-current').click();
+    expect(onInsertPageAfter.mock.calls[0][0]).toBe(2);
+    expect(onChangePageTemplate.mock.calls[0][0]).toBe(2);
   });
 });

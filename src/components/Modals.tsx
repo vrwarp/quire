@@ -146,9 +146,14 @@ export function WelcomeSheet({
 /* ============================================================================
    2. Page Manager Modal (CUJ 3 / FR-PDF-04 / FR-INK-07) with Cached Thumbnails
    ============================================================================ */
+/** The opener's page index is a snapshot: pages can be deleted while a modal is up. */
+function clampPageIndex(index: number, pageCount: number): number {
+  return Math.max(0, Math.min(index, pageCount - 1));
+}
+
 export function PageManagerModal({
   note,
-  activePageIndex,
+  activePageIndex: openedAtIndex,
   onClose,
   onJumpToPage,
   onInsertPageAfter,
@@ -172,6 +177,7 @@ export function PageManagerModal({
     applyToAll: boolean
   ) => void;
 }) {
+  const activePageIndex = clampPageIndex(openedAtIndex, note.pages.length);
   const [newTpl, setNewTpl] = useState<PaperTemplate>('lined');
   const [newTheme, setNewTheme] = useState<PaperTheme>('cream');
   const [thumbUrls, setThumbUrls] = useState<Record<string, string>>({});
@@ -392,7 +398,7 @@ export function PageManagerModal({
    ============================================================================ */
 export function ExportModal({
   note,
-  activePageIndex,
+  activePageIndex: openedAtIndex,
   onClose,
   onToast,
 }: {
@@ -401,6 +407,7 @@ export function ExportModal({
   onClose: () => void;
   onToast: (msg: string) => void;
 }) {
+  const activePageIndex = clampPageIndex(openedAtIndex, note.pages.length);
   const [includeBg, setIncludeBg] = useState(true);
   const [rangeMode, setRangeMode] = useState<'all' | 'current' | 'custom'>('all');
   const [customRange, setCustomRange] = useState(`1-${note.pages.length}`);
