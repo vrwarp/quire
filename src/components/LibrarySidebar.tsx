@@ -1,4 +1,6 @@
-import { useState } from 'preact/hooks';
+import type { ComponentChildren } from 'preact';
+import { memo } from 'preact/compat';
+import { useMemo, useRef, useState } from 'preact/hooks';
 import {
   Clock,
   FilePlus2,
@@ -47,9 +49,420 @@ interface LibrarySidebarProps {
 
 const FOLDER_COLORS = ['#c85a32', '#2563eb', '#15803d', '#b45309', '#475569'];
 
-export function LibrarySidebar({
+export interface LibraryStats {
+  activeCount: number;
+  favoriteCount: number;
+  trashCount: number;
+  folderCounts: ReadonlyMap<string, number>;
+  tags: readonly string[];
+}
+
+/**
+ * Aggregates everything the sidebar shows about notes in one pass. `notes` gets a new
+ * identity after every stroke, so unchanged parts of `prev` are returned as-is to let
+ * the memoized sections below bail out.
+ */
+export function computeLibraryStats(notes: NoteSummary[], prev?: LibraryStats | null): LibraryStats {
+  let activeCount = 0;
+  let favoriteCount = 0;
+  const counts = new Map<string, number>();
+  const tagSet = new Set<string>();
+  for (const n of notes) {
+    if (n.deletedAt) continue;
+    activeCount++;
+    if (n.isFavorite) favoriteCount++;
+    if (n.folderId !== null) counts.set(n.folderId, (counts.get(n.folderId) ?? 0) + 1);
+    for (const tag of n.tags) tagSet.add(tag);
+  }
+
+  let folderCounts: ReadonlyMap<string, number> = counts;
+  if (prev && prev.folderCounts.size === counts.size) {
+    let same = true;
+    for (const [id, count] of counts) {
+      if (prev.folderCounts.get(id) !== count) {
+        same = false;
+        break;
+      }
+    }
+    if (same) folderCounts = prev.folderCounts;
+  }
+
+  const tags =
+    prev && prev.tags.length === tagSet.size && prev.tags.every((t) => tagSet.has(t))
+      ? prev.tags
+      : Array.from(tagSet).sort();
+
+  return {
+    activeCount,
+    favoriteCount,
+    trashCount: notes.length - activeCount,
+    folderCounts,
+    tags,
+  };
+}
+
+/** Live folders grouped by parent, preserving `folders` order within each group. */
+export function groupFoldersByParent(folders: Folder[]): ReadonlyMap<string | null, Folder[]> {
+  const byParent = new Map<string | null, Folder[]>();
+  for (const f of folders) {
+    if (f.deletedAt) continue;
+    const siblings = byParent.get(f.parentId);
+    if (siblings) siblings.push(f);
+    else byParent.set(f.parentId, [f]);
+  }
+  return byParent;
+}
+
+interface FolderRowProps {
+  folder: Folder;
+  depth: number;
+  count: number;
+  isActive: boolean;
+  isRenaming: boolean;
+  onRenamingChange: (folderId: string | null) => void;
+  onSelectFilter: LibrarySidebarProps['onSelectFilter'];
+  onRenameFolder: LibrarySidebarProps['onRenameFolder'];
+  onDeleteFolder: LibrarySidebarProps['onDeleteFolder'];
+  onMoveNoteToFolder: LibrarySidebarProps['onMoveNoteToFolder'];
+}
+
+const FolderRow = memo(function FolderRow({
+  folder,
+  depth,
+  count,
+  isActive,
+  isRenaming,
+  onRenamingChange,
+  onSelectFilter,
+  onRenameFolder,
+  onDeleteFolder,
+  onMoveNoteToFolder,
+}: FolderRowProps) {
+  const [renameDraft, setRenameDraft] = useState('');
+
+  return (
+    <div
+      class={`nav-item ${isActive ? 'active' : ''}`}
+      style={{ paddingLeft: `${10 + depth * 14}px` }}
+      onClick={() => {
+        if (!isRenaming) onSelectFilter({ kind: 'folder', folderId: folder.id });
+      }}
+      onKeyDown={(e) => {
+        if ((e.key === 'Enter' || e.key === ' ') && !isRenaming) {
+          e.preventDefault();
+          onSelectFilter({ kind: 'folder', folderId: folder.id });
+        }
+      }}
+      onDragOver={(e) => e.preventDefault()}
+      onDrop={(e) => {
+        e.preventDefault();
+        const noteId = e.dataTransfer?.getData('text/quire-note-id');
+        if (noteId) onMoveNoteToFolder(noteId, folder.id);
+      }}
+      role="button"
+      tabIndex={0}
+    >
+      <span class="folder-dot" style={{ background: folder.color }} />
+      <FolderIcon size={15} />
+      {isRenaming ? (
+        <form
+          style={{ flex: 1, minWidth: 0 }}
+          onClick={(e) => e.stopPropagation()}
+          onSubmit={(e) => {
+            e.preventDefault();
+            const clean = renameDraft.trim();
+            if (clean) onRenameFolder(folder.id, clean);
+            onRenamingChange(null);
+          }}
+        >
+          <input
+            type="text"
+            autoFocus
+            value={renameDraft}
+            onInput={(e) => setRenameDraft((e.target as HTMLInputElement).value)}
+            onBlur={() => {
+              const clean = renameDraft.trim();
+              if (clean) onRenameFolder(folder.id, clean);
+              onRenamingChange(null);
+            }}
+            style={{
+              width: '100%',
+              padding: '2px 5px',
+              borderRadius: '4px',
+              border: '1px solid var(--border-strong)',
+              background: 'var(--surface-1)',
+              fontSize: '12.5px',
+            }}
+          />
+        </form>
+      ) : (
+        <span
+          style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
+          onDblClick={(e) => {
+            e.stopPropagation();
+            onRenamingChange(folder.id);
+            setRenameDraft(folder.name);
+          }}
+        >
+          {folder.name}
+        </span>
+      )}
+      <span class="nav-count">{count}</span>
+      <button
+        type="button"
+        class="btn-icon"
+        style={{ width: '20px', height: '20px', fontSize: '11px' }}
+        title="Rename folder"
+        aria-label={`Rename folder ${folder.name}`}
+        onClick={(e) => {
+          e.stopPropagation();
+          onRenamingChange(folder.id);
+          setRenameDraft(folder.name);
+        }}
+      >
+        ✎
+      </button>
+      <button
+        type="button"
+        class="btn-icon"
+        style={{ width: '20px', height: '20px' }}
+        title="Delete folder"
+        aria-label={`Delete folder ${folder.name}`}
+        onClick={(e) => {
+          e.stopPropagation();
+          onDeleteFolder(folder.id);
+        }}
+      >
+        ×
+      </button>
+    </div>
+  );
+});
+
+interface FolderTreeProps {
+  folders: Folder[];
+  folderCounts: ReadonlyMap<string, number>;
+  activeFolderId: string | null;
+  onSelectFilter: LibrarySidebarProps['onSelectFilter'];
+  onRenameFolder: LibrarySidebarProps['onRenameFolder'];
+  onDeleteFolder: LibrarySidebarProps['onDeleteFolder'];
+  onMoveNoteToFolder: LibrarySidebarProps['onMoveNoteToFolder'];
+}
+
+const FolderTree = memo(function FolderTree({
+  folders,
+  folderCounts,
+  activeFolderId,
+  onSelectFilter,
+  onRenameFolder,
+  onDeleteFolder,
+  onMoveNoteToFolder,
+}: FolderTreeProps) {
+  const [renamingFolderId, setRenamingFolderId] = useState<string | null>(null);
+  const byParent = useMemo(() => groupFoldersByParent(folders), [folders]);
+
+  const renderLevel = (parentId: string | null, depth: number): ComponentChildren =>
+    byParent.get(parentId)?.map((folder) => (
+      <div key={folder.id}>
+        <FolderRow
+          folder={folder}
+          depth={depth}
+          count={folderCounts.get(folder.id) ?? 0}
+          isActive={activeFolderId === folder.id}
+          isRenaming={renamingFolderId === folder.id}
+          onRenamingChange={setRenamingFolderId}
+          onSelectFilter={onSelectFilter}
+          onRenameFolder={onRenameFolder}
+          onDeleteFolder={onDeleteFolder}
+          onMoveNoteToFolder={onMoveNoteToFolder}
+        />
+        {depth < 4 && renderLevel(folder.id, depth + 1)}
+      </div>
+    ));
+
+  return <>{renderLevel(null, 0)}</>;
+});
+
+/** Owns the "new folder" draft so typing a name re-renders this form, not the whole sidebar. */
+const NewFolderSection = memo(function NewFolderSection({
+  folders,
+  onCreateFolder,
+}: Pick<LibrarySidebarProps, 'folders' | 'onCreateFolder'>) {
+  const [creatingFolder, setCreatingFolder] = useState(false);
+  const [folderName, setFolderName] = useState('');
+  const [folderParentId, setFolderParentId] = useState<string | null>(null);
+  const [folderColor, setFolderColor] = useState(FOLDER_COLORS[0]);
+
+  const parentOptions = useMemo(
+    () =>
+      creatingFolder
+        ? folders.filter((f) => !f.deletedAt && getFolderDepth(f.id, folders) < 5)
+        : [],
+    [creatingFolder, folders]
+  );
+
+  const submitFolder = (e: Event) => {
+    e.preventDefault();
+    const trimmed = folderName.trim();
+    if (!trimmed) return;
+    if (getFolderDepth(folderParentId, folders) >= 5) return;
+    onCreateFolder(trimmed, folderParentId, folderColor);
+    setFolderName('');
+    setCreatingFolder(false);
+  };
+
+  return (
+    <>
+      <div class="nav-section-label">
+        <span>Folders (up to 5 levels)</span>
+        <button
+          id="btn-add-folder"
+          type="button"
+          class="btn-icon"
+          style={{ width: '24px', height: '24px' }}
+          title="New Folder"
+          aria-label="Create Folder"
+          onClick={() => setCreatingFolder((v) => !v)}
+        >
+          <FolderPlus size={14} />
+        </button>
+      </div>
+
+      {creatingFolder && (
+        <form
+          onSubmit={submitFolder}
+          style={{
+            padding: '8px',
+            margin: '0 4px 8px',
+            borderRadius: '10px',
+            background: 'var(--surface-2)',
+            display: 'flex',
+            flexDirection: 'column',
+            gap: '6px',
+          }}
+        >
+          <input
+            id="input-new-folder-name"
+            type="text"
+            placeholder="Folder name (e.g. Fall 2026)"
+            value={folderName}
+            onInput={(e) => setFolderName((e.target as HTMLInputElement).value)}
+            style={{
+              padding: '6px 8px',
+              borderRadius: '6px',
+              border: '1px solid var(--border-strong)',
+              background: 'var(--surface-1)',
+              fontSize: '12.5px',
+            }}
+          />
+          <select
+            aria-label="Parent folder"
+            value={folderParentId ?? ''}
+            onChange={(e) =>
+              setFolderParentId((e.target as HTMLSelectElement).value || null)
+            }
+            style={{
+              padding: '5px 8px',
+              borderRadius: '6px',
+              border: '1px solid var(--border-subtle)',
+              background: 'var(--surface-1)',
+              fontSize: '12px',
+            }}
+          >
+            <option value="">Top-level folder</option>
+            {parentOptions.map((f) => (
+              <option key={f.id} value={f.id}>
+                Inside: {f.name}
+              </option>
+            ))}
+          </select>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
+            <div style={{ display: 'flex', gap: '5px' }}>
+              {FOLDER_COLORS.map((c) => (
+                <button
+                  key={c}
+                  type="button"
+                  class={`color-swatch ${folderColor === c ? 'active' : ''}`}
+                  style={{ background: c, width: '16px', height: '16px' }}
+                  onClick={() => setFolderColor(c)}
+                  aria-label={`Color ${c}`}
+                />
+              ))}
+            </div>
+            <button
+              id="btn-confirm-folder"
+              type="submit"
+              class="btn-primary"
+              style={{ padding: '4px 10px', fontSize: '12px' }}
+            >
+              Add
+            </button>
+          </div>
+        </form>
+      )}
+    </>
+  );
+});
+
+const TagChip = memo(function TagChip({
+  tag,
+  isActive,
+  onSelectFilter,
+}: {
+  tag: string;
+  isActive: boolean;
+  onSelectFilter: LibrarySidebarProps['onSelectFilter'];
+}) {
+  return (
+    <button
+      type="button"
+      class={`tag-chip ${isActive ? 'active' : ''}`}
+      onClick={() => onSelectFilter(isActive ? { kind: 'all' } : { kind: 'tag', tag })}
+    >
+      <Hash size={11} />
+      {tag}
+    </button>
+  );
+});
+
+const TagSection = memo(function TagSection({
+  tags,
+  activeTag,
+  onSelectFilter,
+}: {
+  tags: readonly string[];
+  activeTag: string | null;
+  onSelectFilter: LibrarySidebarProps['onSelectFilter'];
+}) {
+  if (tags.length === 0) return null;
+  return (
+    <>
+      <div class="nav-section-label">
+        <span>Tags</span>
+      </div>
+      <div class="tag-cloud">
+        {tags.map((tag) => (
+          <TagChip
+            key={tag}
+            tag={tag}
+            isActive={activeTag === tag}
+            onSelectFilter={onSelectFilter}
+          />
+        ))}
+      </div>
+    </>
+  );
+});
+
+type SidebarBodyProps = Omit<LibrarySidebarProps, 'notes'> & LibraryStats;
+
+const SidebarBody = memo(function SidebarBody({
   collapsed,
-  notes,
+  activeCount,
+  favoriteCount,
+  trashCount,
+  folderCounts,
+  tags,
   folders,
   filter,
   searchQuery,
@@ -64,139 +477,7 @@ export function LibrarySidebar({
   onDeleteFolder,
   onMoveNoteToFolder,
   onOpenSettings,
-}: LibrarySidebarProps) {
-  const [creatingFolder, setCreatingFolder] = useState(false);
-  const [folderName, setFolderName] = useState('');
-  const [folderParentId, setFolderParentId] = useState<string | null>(null);
-  const [folderColor, setFolderColor] = useState(FOLDER_COLORS[0]);
-  const [renamingFolderId, setRenamingFolderId] = useState<string | null>(null);
-  const [renameDraft, setRenameDraft] = useState('');
-
-  const activeNotes = notes.filter((n) => !n.deletedAt);
-  const trashNotes = notes.filter((n) => !!n.deletedAt);
-  const favoriteNotes = activeNotes.filter((n) => n.isFavorite);
-
-  const allTags = Array.from(new Set(activeNotes.flatMap((n) => n.tags))).sort();
-
-  const submitFolder = (e: Event) => {
-    e.preventDefault();
-    const trimmed = folderName.trim();
-    if (!trimmed) return;
-    if (getFolderDepth(folderParentId, folders) >= 5) return;
-    onCreateFolder(trimmed, folderParentId, folderColor);
-    setFolderName('');
-    setCreatingFolder(false);
-  };
-
-  const renderFolderTree = (parentId: string | null, depth: number) => {
-    const children = folders.filter((f) => !f.deletedAt && f.parentId === parentId);
-    return children.map((folder) => {
-      const count = activeNotes.filter((n) => n.folderId === folder.id).length;
-      const isActive = filter.kind === 'folder' && filter.folderId === folder.id;
-      const isRenaming = renamingFolderId === folder.id;
-      return (
-        <div key={folder.id}>
-          <div
-            class={`nav-item ${isActive ? 'active' : ''}`}
-            style={{ paddingLeft: `${10 + depth * 14}px` }}
-            onClick={() => {
-              if (!isRenaming) onSelectFilter({ kind: 'folder', folderId: folder.id });
-            }}
-            onKeyDown={(e) => {
-              if ((e.key === 'Enter' || e.key === ' ') && !isRenaming) {
-                e.preventDefault();
-                onSelectFilter({ kind: 'folder', folderId: folder.id });
-              }
-            }}
-            onDragOver={(e) => e.preventDefault()}
-            onDrop={(e) => {
-              e.preventDefault();
-              const noteId = e.dataTransfer?.getData('text/quire-note-id');
-              if (noteId) onMoveNoteToFolder(noteId, folder.id);
-            }}
-            role="button"
-            tabIndex={0}
-          >
-            <span class="folder-dot" style={{ background: folder.color }} />
-            <FolderIcon size={15} />
-            {isRenaming ? (
-              <form
-                style={{ flex: 1, minWidth: 0 }}
-                onClick={(e) => e.stopPropagation()}
-                onSubmit={(e) => {
-                  e.preventDefault();
-                  const clean = renameDraft.trim();
-                  if (clean) onRenameFolder(folder.id, clean);
-                  setRenamingFolderId(null);
-                }}
-              >
-                <input
-                  type="text"
-                  autoFocus
-                  value={renameDraft}
-                  onInput={(e) => setRenameDraft((e.target as HTMLInputElement).value)}
-                  onBlur={() => {
-                    const clean = renameDraft.trim();
-                    if (clean) onRenameFolder(folder.id, clean);
-                    setRenamingFolderId(null);
-                  }}
-                  style={{
-                    width: '100%',
-                    padding: '2px 5px',
-                    borderRadius: '4px',
-                    border: '1px solid var(--border-strong)',
-                    background: 'var(--surface-1)',
-                    fontSize: '12.5px',
-                  }}
-                />
-              </form>
-            ) : (
-              <span
-                style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}
-                onDblClick={(e) => {
-                  e.stopPropagation();
-                  setRenamingFolderId(folder.id);
-                  setRenameDraft(folder.name);
-                }}
-              >
-                {folder.name}
-              </span>
-            )}
-            <span class="nav-count">{count}</span>
-            <button
-              type="button"
-              class="btn-icon"
-              style={{ width: '20px', height: '20px', fontSize: '11px' }}
-              title="Rename folder"
-              aria-label={`Rename folder ${folder.name}`}
-              onClick={(e) => {
-                e.stopPropagation();
-                setRenamingFolderId(folder.id);
-                setRenameDraft(folder.name);
-              }}
-            >
-              ✎
-            </button>
-            <button
-              type="button"
-              class="btn-icon"
-              style={{ width: '20px', height: '20px' }}
-              title="Delete folder"
-              aria-label={`Delete folder ${folder.name}`}
-              onClick={(e) => {
-                e.stopPropagation();
-                onDeleteFolder(folder.id);
-              }}
-            >
-              ×
-            </button>
-          </div>
-          {depth < 4 && renderFolderTree(folder.id, depth + 1)}
-        </div>
-      );
-    });
-  };
-
+}: SidebarBodyProps) {
   return (
     <aside class={`sidebar ${collapsed ? 'collapsed' : ''}`} aria-label="Library Navigation">
       <div class="sidebar-header">
@@ -284,7 +565,7 @@ export function LibrarySidebar({
         >
           <Inbox size={16} />
           <span>All Notes</span>
-          <span class="nav-count">{activeNotes.length}</span>
+          <span class="nav-count">{activeCount}</span>
         </button>
         <button
           type="button"
@@ -293,7 +574,7 @@ export function LibrarySidebar({
         >
           <Clock size={16} />
           <span>Recents</span>
-          <span class="nav-count">{Math.min(12, activeNotes.length)}</span>
+          <span class="nav-count">{Math.min(12, activeCount)}</span>
         </button>
         <button
           type="button"
@@ -302,7 +583,7 @@ export function LibrarySidebar({
         >
           <Star size={16} />
           <span>Favorites</span>
-          <span class="nav-count">{favoriteNotes.length}</span>
+          <span class="nav-count">{favoriteCount}</span>
         </button>
         <button
           id="btn-filter-trash"
@@ -312,133 +593,42 @@ export function LibrarySidebar({
         >
           <Trash2 size={16} />
           <span>Recently Deleted</span>
-          <span class="nav-count">{trashNotes.length}</span>
+          <span class="nav-count">{trashCount}</span>
         </button>
 
-        <div class="nav-section-label">
-          <span>Folders (up to 5 levels)</span>
-          <button
-            id="btn-add-folder"
-            type="button"
-            class="btn-icon"
-            style={{ width: '24px', height: '24px' }}
-            title="New Folder"
-            aria-label="Create Folder"
-            onClick={() => setCreatingFolder((v) => !v)}
-          >
-            <FolderPlus size={14} />
-          </button>
-        </div>
+        <NewFolderSection folders={folders} onCreateFolder={onCreateFolder} />
 
-        {creatingFolder && (
-          <form
-            onSubmit={submitFolder}
-            style={{
-              padding: '8px',
-              margin: '0 4px 8px',
-              borderRadius: '10px',
-              background: 'var(--surface-2)',
-              display: 'flex',
-              flexDirection: 'column',
-              gap: '6px',
-            }}
-          >
-            <input
-              id="input-new-folder-name"
-              type="text"
-              placeholder="Folder name (e.g. Fall 2026)"
-              value={folderName}
-              onInput={(e) => setFolderName((e.target as HTMLInputElement).value)}
-              style={{
-                padding: '6px 8px',
-                borderRadius: '6px',
-                border: '1px solid var(--border-strong)',
-                background: 'var(--surface-1)',
-                fontSize: '12.5px',
-              }}
-            />
-            <select
-              aria-label="Parent folder"
-              value={folderParentId ?? ''}
-              onChange={(e) =>
-                setFolderParentId((e.target as HTMLSelectElement).value || null)
-              }
-              style={{
-                padding: '5px 8px',
-                borderRadius: '6px',
-                border: '1px solid var(--border-subtle)',
-                background: 'var(--surface-1)',
-                fontSize: '12px',
-              }}
-            >
-              <option value="">Top-level folder</option>
-              {folders
-                .filter((f) => !f.deletedAt && getFolderDepth(f.id, folders) < 5)
-                .map((f) => (
-                  <option key={f.id} value={f.id}>
-                    Inside: {f.name}
-                  </option>
-                ))}
-            </select>
-            <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-              <div style={{ display: 'flex', gap: '5px' }}>
-                {FOLDER_COLORS.map((c) => (
-                  <button
-                    key={c}
-                    type="button"
-                    class={`color-swatch ${folderColor === c ? 'active' : ''}`}
-                    style={{ background: c, width: '16px', height: '16px' }}
-                    onClick={() => setFolderColor(c)}
-                    aria-label={`Color ${c}`}
-                  />
-                ))}
-              </div>
-              <button
-                id="btn-confirm-folder"
-                type="submit"
-                class="btn-primary"
-                style={{ padding: '4px 10px', fontSize: '12px' }}
-              >
-                Add
-              </button>
-            </div>
-          </form>
-        )}
+        <FolderTree
+          folders={folders}
+          folderCounts={folderCounts}
+          activeFolderId={filter.kind === 'folder' ? filter.folderId : null}
+          onSelectFilter={onSelectFilter}
+          onRenameFolder={onRenameFolder}
+          onDeleteFolder={onDeleteFolder}
+          onMoveNoteToFolder={onMoveNoteToFolder}
+        />
 
-        {renderFolderTree(null, 0)}
-
-        {allTags.length > 0 && (
-          <>
-            <div class="nav-section-label">
-              <span>Tags</span>
-            </div>
-            <div class="tag-cloud">
-              {allTags.map((tag) => {
-                const isActive = filter.kind === 'tag' && filter.tag === tag;
-                return (
-                  <button
-                    key={tag}
-                    type="button"
-                    class={`tag-chip ${isActive ? 'active' : ''}`}
-                    onClick={() =>
-                      onSelectFilter(isActive ? { kind: 'all' } : { kind: 'tag', tag })
-                    }
-                  >
-                    <Hash size={11} />
-                    {tag}
-                  </button>
-                );
-              })}
-            </div>
-          </>
-        )}
+        <TagSection
+          tags={tags}
+          activeTag={filter.kind === 'tag' ? filter.tag : null}
+          onSelectFilter={onSelectFilter}
+        />
       </div>
 
       <div class="sidebar-footer">
         <span>
-          {activeNotes.length} {activeNotes.length === 1 ? 'Note' : 'Notes'} · Local-First
+          {activeCount} {activeCount === 1 ? 'Note' : 'Notes'} · Local-First
         </span>
       </div>
     </aside>
   );
-}
+});
+
+export const LibrarySidebar = memo(function LibrarySidebar({ notes, ...rest }: LibrarySidebarProps) {
+  const statsRef = useRef<LibraryStats | null>(null);
+  const stats = useMemo(
+    () => (statsRef.current = computeLibraryStats(notes, statsRef.current)),
+    [notes]
+  );
+  return <SidebarBody {...rest} {...stats} />;
+});

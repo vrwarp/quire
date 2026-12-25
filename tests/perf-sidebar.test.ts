@@ -1,0 +1,161 @@
+import { h, render } from 'preact';
+import { act } from 'preact/test-utils';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import {
+  computeLibraryStats,
+  groupFoldersByParent,
+  LibrarySidebar,
+} from '../src/components/LibrarySidebar';
+import type { Folder, NoteSummary } from '../src/types';
+
+function makeNote(i: number, extra: Partial<NoteSummary> = {}): NoteSummary {
+  return {
+    id: `n${i}`,
+    title: `Note ${i}`,
+    folderId: i % 4 === 0 ? null : `f${i % 7}`,
+    tags: i % 3 === 0 ? [`t${i % 11}`, 'Zed'] : [],
+    isFavorite: i % 5 === 0,
+    deletedAt: i % 9 === 0 ? 1000 + i : null,
+    createdAt: i,
+    updatedAt: i,
+    pages: [],
+    audioSessions: [],
+    ...extra,
+  } as unknown as NoteSummary;
+}
+
+function makeFolder(id: string, parentId: string | null, extra: Partial<Folder> = {}): Folder {
+  return { id, name: `Folder ${id}`, parentId, color: '#fff', createdAt: 1, deletedAt: null, ...extra };
+}
+
+describe('computeLibraryStats', () => {
+  const notes = Array.from({ length: 200 }, (_, i) => makeNote(i));
+
+  it('matches the per-folder / per-kind filters it replaced', () => {
+    const active = notes.filter((n) => !n.deletedAt);
+    const stats = computeLibraryStats(notes);
+    expect(stats.activeCount).toBe(active.length);
+    expect(stats.trashCount).toBe(notes.filter((n) => !!n.deletedAt).length);
+    expect(stats.favoriteCount).toBe(active.filter((n) => n.isFavorite).length);
+    expect(stats.tags).toEqual(Array.from(new Set(active.flatMap((n) => n.tags))).sort());
+    for (let f = 0; f < 8; f++) {
+      expect(stats.folderCounts.get(`f${f}`) ?? 0).toBe(
+        active.filter((n) => n.folderId === `f${f}`).length
+      );
+    }
+  });
+
+  it('reuses unchanged aggregates but never returns stale ones', () => {
+    const first = computeLibraryStats(notes);
+    const touched = notes.map((n) => (n.id === 'n1' ? { ...n, updatedAt: 999 } : n));
+    const second = computeLibraryStats(touched, first);
+    expect(second.folderCounts).toBe(first.folderCounts);
+    expect(second.tags).toBe(first.tags);
+
+    // Same number of folders and tags, different contents.
+    const moved = [makeNote(1, { folderId: 'a', tags: ['x'] }), makeNote(2, { folderId: 'b' })];
+    const before = computeLibraryStats(moved);
+    const after = computeLibraryStats(
+      [
+        { ...moved[0], tags: ['y'] },
+        { ...moved[1], folderId: 'c' },
+      ],
+      before
+    );
+    expect(after.tags).toEqual(['y']);
+    expect([...after.folderCounts]).toEqual([
+      ['a', 1],
+      ['c', 1],
+    ]);
+  });
+});
+
+describe('groupFoldersByParent', () => {
+  it('keeps folder order and drops deleted folders', () => {
+    const folders = [
+      makeFolder('b', null),
+      makeFolder('b1', 'b'),
+      makeFolder('gone', null, { deletedAt: 5 }),
+      makeFolder('a', null),
+      makeFolder('b0', 'b'),
+    ];
+    const grouped = groupFoldersByParent(folders);
+    expect(grouped.get(null)?.map((f) => f.id)).toEqual(['b', 'a']);
+    expect(grouped.get('b')?.map((f) => f.id)).toEqual(['b1', 'b0']);
+  });
+});
+
+describe('LibrarySidebar', () => {
+  const root = document.createElement('div');
+  afterEach(() => render(null, root));
+
+  function setup() {
+    let nameReads = 0;
+    const counted = makeFolder('f1', null);
+    Object.defineProperty(counted, 'name', {
+      get() {
+        nameReads++;
+        return 'Counted';
+      },
+    });
+    const props = {
+      collapsed: false,
+      notes: [makeNote(1, { tags: ['x'] }), makeNote(2)],
+      folders: [counted, makeFolder('f2', 'f1')],
+      filter: { kind: 'all' } as const,
+      searchQuery: '',
+      themeMode: 'system' as const,
+      onCycleTheme: vi.fn(),
+      onSearchChange: vi.fn(),
+      onSelectFilter: vi.fn(),
+      onNewNote: vi.fn(),
+      onTriggerPdfImport: vi.fn(),
+      onCreateFolder: vi.fn(),
+      onRenameFolder: vi.fn(),
+      onDeleteFolder: vi.fn(),
+      onMoveNoteToFolder: vi.fn(),
+      onOpenSettings: vi.fn(),
+    };
+    const show = (extra: Partial<Parameters<typeof LibrarySidebar>[0]> = {}) =>
+      act(() => render(h(LibrarySidebar, { ...props, ...extra }), root));
+    return { props, show, reads: () => nameReads };
+  }
+
+  it('does not re-render folder rows for note saves or search typing', async () => {
+    const { props, show, reads } = setup();
+    await show();
+    const html = root.innerHTML;
+    const initial = reads();
+    expect(initial).toBeGreaterThan(0);
+
+    await show({ notes: props.notes.map((n) => ({ ...n, updatedAt: n.updatedAt + 1 })) });
+    await show({ searchQuery: 'abc' });
+    expect(reads()).toBe(initial);
+    await show();
+    expect(root.innerHTML).toBe(html);
+
+    await show({ notes: [...props.notes, makeNote(15)] });
+    expect(reads()).toBeGreaterThan(initial);
+    expect(root.querySelector('[role="button"] .nav-count')?.textContent).toBe('2');
+  });
+
+  it('still renames a folder from its row', async () => {
+    const { props, show } = setup();
+    await show();
+    await act(() =>
+      root.querySelector<HTMLButtonElement>('[aria-label="Rename folder Folder f2"]')!.click()
+    );
+    const input = root.querySelector<HTMLInputElement>('.nav-item form input')!;
+    expect(input.value).toBe('Folder f2');
+    await act(() => {
+      input.value = ' Renamed ';
+      input.dispatchEvent(new Event('input', { bubbles: true }));
+    });
+    await act(() => {
+      input.form!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+    });
+    expect(props.onRenameFolder).toHaveBeenCalledWith('f2', 'Renamed');
+    expect(root.querySelector('.nav-item form')).toBeNull();
+    expect(props.onSelectFilter).not.toHaveBeenCalled();
+  });
+});
