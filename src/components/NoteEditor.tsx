@@ -1554,6 +1554,9 @@ export function NoteEditor({
      Pointer Input Handling (240 Hz Coalesced + Predicted + Palm Rejection)
      ============================================================================ */
   const handlePointerDown = (e: PointerEvent, page: PageDescriptor, pageEl: HTMLDivElement) => {
+    // A right/middle click opens a context menu that swallows its pointerup: never start a gesture.
+    if (e.pointerType === 'mouse' && e.button !== 0) return;
+
     governorRef.current?.wake();
     // Page rects are measured below; a zoom glide still in flight would offset them.
     cancelZoomSettle();
@@ -1923,6 +1926,13 @@ export function NoteEditor({
 
   const handlePointerMove = (e: PointerEvent, page: PageDescriptor, pageEl: HTMLDivElement) => {
     if (e.pointerType === 'touch' && palmGuardRef.current.shouldRejectTouch(e)) return;
+
+    // Hovering mouse with no button held: if its pointerup was lost (released outside the window,
+    // over a dialog), end the gesture here instead of inking along with the hover.
+    if (e.pointerType === 'mouse' && e.buttons === 0) {
+      handlePointerUp(e, page, pageEl);
+      return;
+    }
 
     // Safari 27 dispatches every Apple Pencil pointermove a second time right after the matching
     // touchmove, carrying the identical coalesced batch (45% of all pen moves in device traces).

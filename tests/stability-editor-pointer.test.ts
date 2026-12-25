@@ -169,6 +169,29 @@ describe('ink stroke lifecycle', () => {
   });
 });
 
+describe('mouse gestures', () => {
+  const mouse = { pointerType: 'mouse' };
+
+  it('does not start a stroke on a right click', () => {
+    const pageId = mount();
+    fire(slot(), 'pointerdown', 10, 10, { ...mouse, button: 2, buttons: 2 });
+    fire(slot(), 'pointermove', 60, 60, { ...mouse, buttons: 0 });
+    fire(slot(), 'pointerdown', 100, 100, { ...mouse });
+    fire(slot(), 'pointerup', 100, 100, { ...mouse });
+    expect(strokesOf(pageId)).toHaveLength(1);
+  });
+
+  it('ends the stroke once the mouse comes back with no button held', () => {
+    const pageId = mount();
+    fire(slot(), 'pointerdown', 10, 10, mouse);
+    fire(slot(), 'pointermove', 40, 40, mouse);
+    fire(slot(), 'pointermove', 300, 300, { ...mouse, buttons: 0 });
+    fire(slot(), 'pointermove', 400, 300, { ...mouse, buttons: 0 });
+    expect(strokesOf(pageId)).toHaveLength(1);
+    expect(strokesOf(pageId)[0].bbox.maxX).toBeLessThan(100);
+  });
+});
+
 describe('lasso gesture lifecycle', () => {
   it('detaches the marquee window listeners when the note closes mid-lasso', () => {
     mount();
