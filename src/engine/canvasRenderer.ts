@@ -150,12 +150,14 @@ interface PenGeometry extends PxBounds {
 }
 
 // Committed strokes are immutable (edits always build a new points array), so their outline is reused
-// across redraws. Two WeakMap generations bound the memory: once the young one holds ~10 MB it becomes
+// across redraws. Two WeakMap generations bound the memory: once the young one holds ~20 MB it becomes
 // the old one, and entries not drawn again before the next rotation are dropped.
-const PEN_GEOMETRY_GENERATION_FLOATS = 2_500_000;
+const PEN_GEOMETRY_GENERATION_FLOATS = 5_000_000;
 let youngPenGeometry = new WeakMap<StrokePoint[], PenGeometry>();
 let oldPenGeometry = new WeakMap<StrokePoint[], PenGeometry>();
 let youngPenGeometryFloats = 0;
+// Bounds outlive evicted outlines so culling a partial repaint never re-tessellates the whole page
+const penBounds = new WeakMap<StrokePoint[], PxBounds & { width: number; pointCount: number }>();
 
 function buildPenGeometry(pts: StrokePoint[], width: number): PenGeometry {
   const first = pts[0];
@@ -218,6 +220,8 @@ function getPenGeometry(stroke: VectorStroke): PenGeometry {
   geom = oldPenGeometry.get(pts);
   if (!geom || geom.width !== stroke.width || geom.pointCount !== pts.length) {
     geom = buildPenGeometry(pts, stroke.width);
+    const { minX, minY, maxX, maxY, width, pointCount } = geom;
+    penBounds.set(pts, { minX, minY, maxX, maxY, width, pointCount });
   }
   youngPenGeometry.set(pts, geom);
   youngPenGeometryFloats += (geom.outline?.length ?? 0) + 32;
@@ -227,6 +231,13 @@ function getPenGeometry(stroke: VectorStroke): PenGeometry {
     youngPenGeometryFloats = 0;
   }
   return geom;
+}
+
+function getPenBounds(stroke: VectorStroke): PxBounds {
+  const b = penBounds.get(stroke.points);
+  return b && b.width === stroke.width && b.pointCount === stroke.points.length
+    ? b
+    : getPenGeometry(stroke);
 }
 
 function fillPenGeometry(ctx: CanvasRenderingContext2D, geom: PenGeometry): void {
@@ -612,7 +623,7 @@ export function renderDryPenLayer(
     // Undo, erase and replay ticks touch a few strokes: repaint only the area those cover
     const changed = changedStrokes(prev, next);
     if (changed) {
-      region = toPxRect(unionBounds(changed, getPenGeometry), scale, pxW, pxH);
+      region = toPxRect(unionBounds(changed, getPenBounds), scale, pxW, pxH);
       partial = true;
     }
   }
@@ -631,9 +642,8 @@ export function renderDryPenLayer(
   for (let i = 0; i < penStrokes.length; i++) {
     const stroke = penStrokes[i];
     if (stroke.points.length === 0) continue;
-    const geom = getPenGeometry(stroke);
     if (partial) {
-      const r = toPxRect(geom, scale, pxW, pxH);
+      const r = toPxRect(getPenBounds(stroke), scale, pxW, pxH);
       if (!r || !rectsOverlap(r, region)) continue;
     }
     if (stroke.color !== color) {
@@ -645,7 +655,7 @@ export function renderDryPenLayer(
       alpha = strokeAlpha;
       ctx.globalAlpha = alpha;
     }
-    fillPenGeometry(ctx, geom);
+    fillPenGeometry(ctx, getPenGeometry(stroke));
   }
   ctx.restore();
 }
