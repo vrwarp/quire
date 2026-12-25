@@ -2289,10 +2289,16 @@ export function NoteEditor({
     setDimCurtain(false);
   };
 
+  /**
+   * Saves note fields that live in the metadata row (title, tags, audio sessions, ...). Omitting
+   * dirtyPageIds means "every page", so name an id no page has: only the metadata is written.
+   */
+  const updateNoteMetadata = (updated: NoteDocument) => onUpdateNote(updated, ['metadata-only']);
+
   const handleRenameAudioSession = (sessionId: string, nextName: string) => {
     const clean = nextName.trim();
     if (!clean) return;
-    onUpdateNote({
+    updateNoteMetadata({
       ...noteRef.current,
       updatedAt: Date.now(),
       audioSessions: noteRef.current.audioSessions.map((s) =>
@@ -2312,7 +2318,7 @@ export function NoteEditor({
       setIsPlaying(false);
     }
     const remaining = noteRef.current.audioSessions.filter((s) => s.id !== sessionId);
-    onUpdateNote({
+    updateNoteMetadata({
       ...noteRef.current,
       updatedAt: Date.now(),
       audioSessions: remaining,
@@ -2435,7 +2441,7 @@ export function NoteEditor({
       setTagInputOpen(false);
       return;
     }
-    onUpdateNote({ ...note, updatedAt: Date.now(), tags: [...note.tags, clean] });
+    updateNoteMetadata({ ...note, updatedAt: Date.now(), tags: [...note.tags, clean] });
     setTagDraft('');
     setTagInputOpen(false);
   };
@@ -2499,7 +2505,7 @@ export function NoteEditor({
             aria-label="Note title"
             value={note.title}
             onInput={(e) =>
-              onUpdateNote({
+              updateNoteMetadata({
                 ...note,
                 updatedAt: Date.now(),
                 title: (e.target as HTMLInputElement).value,
@@ -2511,7 +2517,7 @@ export function NoteEditor({
             class={`btn-icon ${note.isFavorite ? 'active' : ''}`}
             title="Favorite note"
             aria-label="Toggle favorite"
-            onClick={() => onUpdateNote({ ...note, isFavorite: !note.isFavorite })}
+            onClick={() => updateNoteMetadata({ ...note, isFavorite: !note.isFavorite })}
           >
             <Star size={16} fill={note.isFavorite ? 'currentColor' : 'none'} />
           </button>
@@ -2623,7 +2629,7 @@ export function NoteEditor({
             title={`Switch to ${note.scrollDirection === 'vertical' ? 'Horizontal' : 'Vertical'} Scroll`}
             aria-label="Toggle Scroll Direction"
             onClick={() =>
-              onUpdateNote({
+              updateNoteMetadata({
                 ...note,
                 scrollDirection: note.scrollDirection === 'vertical' ? 'horizontal' : 'vertical',
               })
