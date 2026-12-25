@@ -133,7 +133,7 @@ function streamZipFiles(
         : new ZipDeflate(path, { level: isPdf(data) ? 1 : 6 });
       zip.add(stream);
       stream.push(data, true);
-      delete blobs[key]; // lets the source go before the next one is packed
+      delete blobs[key]; // a deflated source can go now; stored ones live on as chunks
     });
 
     zip.end();

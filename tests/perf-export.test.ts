@@ -79,6 +79,32 @@ describe('export performance paths', () => {
     await expect(callWorker('unpackArchive', { bytes: evil })).rejects.toThrow('Unsafe archive');
   });
 
+  it('fetches the Unicode font only when a line needs it', async () => {
+    const note = createNewNote(DEFAULT_SETTINGS, null, 'Text');
+    const box = {
+      id: 't',
+      x: 10,
+      y: 10,
+      width: 200,
+      height: 40,
+      plainText: 'plain ascii',
+      fontSize: 14,
+      fontFamily: 'sans' as const,
+      bold: false,
+      italic: false,
+      color: '#000000',
+      listMode: 'none' as const,
+    };
+    note.textBoxesByPage = { [note.pages[0].pageId]: [box] };
+    const loadUnicodeFont = vi.fn(async () => null);
+    await buildVectorPdfBytes({ note, blobs: {}, includeBackground: true, loadUnicodeFont });
+    expect(loadUnicodeFont).not.toHaveBeenCalled();
+
+    note.textBoxesByPage[note.pages[0].pageId] = [{ ...box, plainText: '漢\n字' }];
+    await buildVectorPdfBytes({ note, blobs: {}, includeBackground: true, loadUnicodeFont });
+    expect(loadUnicodeFont).toHaveBeenCalledTimes(1);
+  });
+
   it('copies shared source PDF resources once and keeps repeated pages independent', async () => {
     const src = await PDFDocument.create();
     const font = await src.embedFont(StandardFonts.Helvetica);
