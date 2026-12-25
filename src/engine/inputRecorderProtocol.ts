@@ -183,7 +183,8 @@ export type InputRecorderFromWorkerMessage =
   | {
       type: 'export-result';
       reqId: number;
-      buffer: ArrayBuffer;
+      /** Consecutive pieces of the file, transferred without joining them */
+      buffers: ArrayBuffer[];
       compressed: boolean;
       recordCount: number;
     };

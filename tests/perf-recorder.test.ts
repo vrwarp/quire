@@ -9,7 +9,16 @@ vi.mock('../src/engine/storage', () => ({
   },
 }));
 
+import { gunzipSync, strFromU8 } from 'fflate';
 import { AudioSyncRecorder } from '../src/engine/audio';
+import {
+  ArbitrationDecision,
+  CHUNK_CAPACITY,
+  RECORD_STRIDE,
+  decodeRecordAt,
+  type InputRecorderFromWorkerMessage,
+  type InputRecorderToWorkerMessage,
+} from '../src/engine/inputRecorderProtocol';
 
 class FakeMediaRecorder {
   static isTypeSupported = () => true;
@@ -125,4 +134,136 @@ describe('AudioSyncRecorder power usage', () => {
     await expect(rec.start(0, 'note')).rejects.toThrow('NotSupportedError');
     expect(track.stop).toHaveBeenCalledTimes(1);
   });
+});
+
+describe('input trace worker', () => {
+  type SyncHandle = {
+    getSize: () => number;
+    truncate: (n: number) => void;
+    write: (v: Uint8Array, o: { at: number }) => number;
+    read: (v: Uint8Array, o: { at: number }) => number;
+    flush: ReturnType<typeof vi.fn>;
+    close: () => void;
+  };
+
+  const makeHandle = (): SyncHandle => {
+    let file = new Uint8Array(0);
+    return {
+      getSize: () => file.length,
+      truncate: (n) => {
+        file = file.slice(0, n);
+      },
+      write: (v, { at }) => {
+        if (at + v.length > file.length) {
+          const grown = new Uint8Array(at + v.length);
+          grown.set(file);
+          file = grown;
+        }
+        file.set(v, at);
+        return v.length;
+      },
+      read: (v, { at }) => {
+        const src = file.subarray(at, at + v.length);
+        v.set(src);
+        return src.length;
+      },
+      flush: vi.fn(),
+      close: () => {},
+    };
+  };
+
+  const bootWorker = async (handle: SyncHandle | null) => {
+    vi.resetModules();
+    const sent: InputRecorderFromWorkerMessage[] = [];
+    vi.stubGlobal('postMessage', (msg: InputRecorderFromWorkerMessage) => sent.push(msg));
+    Object.defineProperty(navigator, 'storage', {
+      configurable: true,
+      value: handle
+        ? {
+            getDirectory: async () => ({
+              getFileHandle: async () => ({ createSyncAccessHandle: async () => handle }),
+            }),
+          }
+        : undefined,
+    });
+    await import('../src/workers/inputRecorder.worker');
+    const onmessage = self.onmessage as unknown as (ev: {
+      data: InputRecorderToWorkerMessage;
+    }) => Promise<void>;
+    return { sent, post: (data: InputRecorderToWorkerMessage) => onmessage({ data }) };
+  };
+
+  const makeChunk = (first: number, count = CHUNK_CAPACITY) => {
+    const arr = new Float64Array(CHUNK_CAPACITY * RECORD_STRIDE);
+    for (let i = 0; i < count; i++) {
+      const n = first + i;
+      arr.set(
+        [n * 4.17, n * 4.16, 2, 7, 1, 100 + n / 3, 200 + n / 7, 0.4, 1, 1, 0.9, 1.2, 1, 2, 3],
+        i * RECORD_STRIDE
+      );
+      if (n % 97 === 0) arr[i * RECORD_STRIDE + 15] = ArbitrationDecision.ACCEPTED_PEN;
+    }
+    return arr;
+  };
+
+  const meta = {
+    exportedAt: 'now',
+    userAgent: 'ua',
+    platform: 'p',
+    dpr: 2,
+    viewportW: 1,
+    viewportH: 1,
+    standalone: false,
+  };
+
+  const exportText = (sent: InputRecorderFromWorkerMessage[], reqId: number) => {
+    const msg = sent.find((m) => m.type === 'export-result' && m.reqId === reqId);
+    if (msg?.type !== 'export-result') throw new Error('no export');
+    const joined = new Uint8Array(msg.buffers.reduce((sum, b) => sum + b.byteLength, 0));
+    let at = 0;
+    for (const b of msg.buffers) {
+      joined.set(new Uint8Array(b), at);
+      at += b.byteLength;
+    }
+    return { text: strFromU8(msg.compressed ? gunzipSync(joined) : joined), msg };
+  };
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    Reflect.deleteProperty(navigator, 'storage');
+    self.onmessage = null;
+  });
+
+  for (const storage of ['opfs', 'memory'] as const) {
+    for (const codec of ['native', 'fflate', 'none'] as const) {
+      it(`exports every record in order (${storage}, ${codec})`, async () => {
+        if (codec === 'fflate') vi.stubGlobal('CompressionStream', undefined);
+        const { sent, post } = await bootWorker(storage === 'opfs' ? makeHandle() : null);
+        const expected: string[] = [];
+        for (let c = 0; c < 10; c++) {
+          const arr = makeChunk(c * CHUNK_CAPACITY);
+          for (let i = 0; i < CHUNK_CAPACITY; i++) {
+            expected.push(JSON.stringify(decodeRecordAt(arr, i)));
+          }
+          await post({ type: 'chunk', buffer: arr.buffer as ArrayBuffer, count: CHUNK_CAPACITY });
+        }
+        const done = post({ type: 'export', reqId: 1, compress: codec !== 'none', meta });
+        // Arrives while the export is in flight: must neither join nor disturb it
+        await post({
+          type: 'chunk',
+          buffer: makeChunk(90_000).buffer as ArrayBuffer,
+          count: codec === 'native' ? CHUNK_CAPACITY : 0,
+        });
+        await done;
+        const { text, msg } = exportText(sent, 1);
+        const lines = text.trimEnd().split('\n');
+        const header = JSON.parse(lines[0]);
+        expect(header.schema).toBe('quire-input-trace-v1');
+        expect(header.stats.retainedRecords).toBe(msg.recordCount);
+        const body = lines.slice(1);
+        expect(body).toHaveLength(msg.recordCount);
+        expect(body.slice(0, expected.length)).toEqual(expected);
+      });
+    }
+  }
 });

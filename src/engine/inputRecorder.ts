@@ -78,7 +78,7 @@ export class InputTraceRecorder {
             const mime = msg.compressed ? 'application/gzip' : 'application/x-ndjson';
             const ext = msg.compressed ? 'jsonl.gz' : 'jsonl';
             const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
-            const blob = new Blob([msg.buffer], { type: mime });
+            const blob = new Blob(msg.buffers, { type: mime });
             cb({
               blob,
               filename: `quire-input-trace-${stamp}.${ext}`,
