@@ -102,7 +102,14 @@ export class AudioSyncRecorder {
     const options: MediaRecorderOptions = { audioBitsPerSecond: 48_000 };
     if (this.mimeType) options.mimeType = this.mimeType;
 
-    this.mediaRecorder = new MediaRecorder(this.stream, options);
+    try {
+      this.mediaRecorder = new MediaRecorder(this.stream, options);
+    } catch (err) {
+      // The caller drops this recorder on failure: an open mic would keep capturing (and draining)
+      this.stream.getTracks().forEach((t) => t.stop());
+      this.stream = null;
+      throw err;
+    }
     this.mediaRecorder.ondataavailable = (ev) => {
       if (ev.data && ev.data.size > 0) {
         const chunk = ev.data;

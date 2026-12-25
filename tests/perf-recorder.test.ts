@@ -118,4 +118,11 @@ describe('AudioSyncRecorder power usage', () => {
     await new Promise((resolve) => setTimeout(resolve, 0));
     expect(late.released).toBe(true);
   });
+
+  it('closes the microphone when MediaRecorder cannot be constructed', async () => {
+    FakeMediaRecorder.failConstruct = true;
+    const rec = new AudioSyncRecorder();
+    await expect(rec.start(0, 'note')).rejects.toThrow('NotSupportedError');
+    expect(track.stop).toHaveBeenCalledTimes(1);
+  });
 });
