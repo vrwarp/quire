@@ -74,6 +74,7 @@ function parseNoteIdFromHash(): string | null {
 
 export function App() {
   const [hydrated, setHydrated] = useState(false);
+  const [launchError, setLaunchError] = useState<string | null>(null);
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
   const [storageHealth, setStorageHealth] = useState<StorageHealth | null>(null);
   const [noteSummaries, setNoteSummaries] = useState<NoteSummary[]>([]);
@@ -272,7 +273,7 @@ export function App() {
         quireStorage.loadSettings(),
         quireStorage.loadNoteSummaries(),
         quireStorage.loadAllFolders(),
-        quireStorage.getStorageHealth(),
+        quireStorage.getStorageHealth().catch(() => null),
       ]);
       if (!mounted) return;
       setSettings(loadedSettings);
@@ -293,7 +294,10 @@ export function App() {
           setSidebarCollapsed(true);
         }
       }
-    })();
+    })().catch((err) => {
+      logDiagnostic('error', 'storage', 'Launch failed', err);
+      if (mounted) setLaunchError(err instanceof Error ? err.message : String(err));
+    });
 
     return () => {
       mounted = false;
@@ -1034,6 +1038,32 @@ export function App() {
       showToast('Automatic updates are unavailable in this browser session.');
     }
   }, [showToast]);
+
+  if (!hydrated && launchError !== null) {
+    return (
+      <div
+        class="app-shell"
+        role="alert"
+        style={{
+          flexDirection: 'column',
+          alignItems: 'center',
+          justifyContent: 'center',
+          gap: '12px',
+          padding: '24px',
+          textAlign: 'center',
+          fontSize: '14px',
+        }}
+      >
+        <strong>Quire could not open its local storage</strong>
+        <span style={{ color: 'var(--text-secondary)' }}>
+          Your notes have not been changed. Close other Quire windows, then try again. ({launchError})
+        </span>
+        <button type="button" class="btn-primary" onClick={() => window.location.reload()}>
+          Try Again
+        </button>
+      </div>
+    );
+  }
 
   if (!hydrated) {
     return (
