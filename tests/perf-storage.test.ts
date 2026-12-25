@@ -87,6 +87,59 @@ describe('storage worker RPC payloads', () => {
     expect(rpc.params!.dirtyPageIds).toEqual(['b']);
   });
 
+  it('full saves only post pages whose content is not on disk yet', async () => {
+    const mod = await freshStorage();
+    const note = await threePageNote(mod);
+    const sentPages = (i: number) =>
+      Object.keys((callsTo('saveNote')[i].params!.note as NoteDocument).strokesByPage);
+
+    await mod.quireStorage.saveNote(note);
+    await mod.quireStorage.saveNote({ ...note, title: 'Renamed' });
+    const edited = { ...note, strokesByPage: { ...note.strokesByPage, c: [] as VectorStroke[] } };
+    await mod.quireStorage.saveNote(edited);
+    expect([sentPages(0), sentPages(1), sentPages(2)]).toEqual([['a', 'b', 'c'], [], ['c']]);
+
+    // Undo returns to the earlier arrays, which are no longer what is on disk
+    await mod.quireStorage.saveNote(note);
+    expect(sentPages(3)).toEqual(['c']);
+    // A copy of the note under another id must claim its pages itself
+    await mod.quireStorage.saveNote({ ...note, id: 'other' });
+    expect(sentPages(4)).toEqual(['a', 'b', 'c']);
+    // Another tab may have written while this one was paused
+    await mod.quireStorage.pauseForLockHandoff();
+    await mod.quireStorage.resumeAfterLockHandoff();
+    await mod.quireStorage.saveNote({ ...note, id: 'other' });
+    expect(sentPages(5)).toEqual(['a', 'b', 'c']);
+  });
+
+  it('resends a page while an overlapping or failed save leaves its state unknown', async () => {
+    const mod = await freshStorage();
+    const note = await threePageNote(mod);
+    const v2 = { ...note, strokesByPage: { ...note.strokesByPage, a: [stroke('s9', 'a')] } };
+    await mod.quireStorage.init();
+    FakeWorker.hold = true;
+    const p1 = mod.quireStorage.saveNote(note, ['a']);
+    const p2 = mod.quireStorage.saveNote(v2, ['a']);
+    await vi.waitFor(() => expect(callsTo('saveNote')).toHaveLength(2));
+    FakeWorker.held.shift()!();
+    await p1; // v1 confirmed, but v2 is already queued behind it
+    const p3 = mod.quireStorage.saveNote(note);
+    await vi.waitFor(() => expect(callsTo('saveNote')).toHaveLength(3));
+    expect((callsTo('saveNote')[2].params!.note as NoteDocument).strokesByPage.a).toHaveLength(1);
+    FakeWorker.respond = () => {
+      throw new Error('quota');
+    };
+    FakeWorker.held.forEach((reply) => reply());
+    await expect(p2).rejects.toThrow();
+    await expect(p3).rejects.toThrow();
+    FakeWorker.hold = false;
+    FakeWorker.respond = () => null;
+    await mod.quireStorage.saveNote(note);
+    expect(
+      Object.keys((callsTo('saveNote')[3].params!.note as NoteDocument).strokesByPage)
+    ).toEqual(['a', 'b', 'c']);
+  });
+
   it('never posts ink with a metadata write', async () => {
     const mod = await freshStorage();
     const note = await threePageNote(mod);

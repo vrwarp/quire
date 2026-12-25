@@ -236,6 +236,13 @@ export function normalizeLoadedSettings(stored: Record<string, unknown> | null |
   };
 }
 
+interface PersistedPage {
+  noteId: string;
+  strokes: WeakRef<object>;
+  textBoxes: WeakRef<object>;
+  images: WeakRef<object>;
+}
+
 class QuireStorage {
   private worker: Worker | null = null;
   private rpcId = 0;
@@ -255,6 +262,12 @@ class QuireStorage {
   // In-memory streaming audio buffer for IndexedDB fallback only
   private fallbackAudioStreams = new Map<string, Uint8Array[]>();
   private fallbackThumbs = new Map<string, Uint8Array>();
+  // Content last confirmed on disk per page (note state is immutable, so identity means unchanged).
+  // Weak, so tracking never keeps a closed note's ink alive.
+  private persistedPages = new Map<string, PersistedPage>();
+  private pageOpSeq = 0;
+  private pageOpFloor = 0;
+  private lastPageSaveSeq = new Map<string, number>();
 
   private openLegacyDB(): Promise<IDBDatabase> {
     if (this.legacyDbPromise) return this.legacyDbPromise;
@@ -460,12 +473,14 @@ class QuireStorage {
 
   async pauseForLockHandoff(): Promise<void> {
     if (this.backend === 'sqlite-opfs' && this.worker) {
+      this.forgetPersistedPages();
       await this.callWorker('pause');
     }
   }
 
   async resumeAfterLockHandoff(): Promise<void> {
     if (this.backend === 'sqlite-opfs' && this.worker) {
+      this.forgetPersistedPages(); // the other tab may have written since
       await this.callWorker('resume');
     }
   }
@@ -617,13 +632,59 @@ class QuireStorage {
     return this.fallbackThumbs.get(pageId) ?? null;
   }
 
+  private isPagePersisted(note: NoteDocument, pageId: string): boolean {
+    const entry = this.persistedPages.get(pageId);
+    return (
+      entry !== undefined &&
+      entry.noteId === note.id &&
+      entry.strokes.deref() === note.strokesByPage[pageId] &&
+      entry.textBoxes.deref() === note.textBoxesByPage[pageId] &&
+      entry.images.deref() === note.imagesByPage[pageId]
+    );
+  }
+
+  /** Records what RPC number `seq` left on disk, unless a later save/delete already superseded it. */
+  private markPagesPersisted(note: NoteDocument, pageIds: Iterable<string>, seq: number): void {
+    if (seq < this.pageOpFloor) return;
+    for (const id of pageIds) {
+      if ((this.lastPageSaveSeq.get(id) ?? 0) > seq) continue;
+      const strokes = note.strokesByPage[id];
+      const textBoxes = note.textBoxesByPage[id];
+      const images = note.imagesByPage[id];
+      if (strokes && textBoxes && images) {
+        this.persistedPages.set(id, {
+          noteId: note.id,
+          strokes: new WeakRef(strokes),
+          textBoxes: new WeakRef(textBoxes),
+          images: new WeakRef(images),
+        });
+      } else {
+        this.persistedPages.delete(id);
+      }
+    }
+  }
+
+  private forgetPersistedPages(): void {
+    this.pageOpFloor = ++this.pageOpSeq;
+    this.persistedPages.clear();
+  }
+
   async saveNote(note: NoteDocument, dirtyPageIds?: string[]): Promise<void> {
     await this.init();
     if (this.backend === 'sqlite-opfs') {
-      await this.callWorker('saveNote', {
-        note: dirtyPageIds && dirtyPageIds.length > 0 ? pickDirtyPages(note, dirtyPageIds) : note,
-        dirtyPageIds,
-      });
+      // A full save (rename, page move, audio…) only sends pages whose content is not on disk yet;
+      // the worker already ignores pages without content.
+      const pageIds =
+        dirtyPageIds && dirtyPageIds.length > 0
+          ? note.pages.map((p) => p.pageId).filter((id) => dirtyPageIds.includes(id))
+          : note.pages.map((p) => p.pageId).filter((id) => !this.isPagePersisted(note, id));
+      const seq = ++this.pageOpSeq;
+      for (const id of pageIds) {
+        this.persistedPages.delete(id); // unknown until the worker confirms
+        this.lastPageSaveSeq.set(id, seq);
+      }
+      await this.callWorker('saveNote', { note: pickDirtyPages(note, pageIds), dirtyPageIds });
+      this.markPagesPersisted(note, pageIds, seq);
       return;
     }
     const db = await this.openLegacyDB();
@@ -651,6 +712,8 @@ class QuireStorage {
   async savePage(noteId: string, payload: PagePayload, compact = false): Promise<void> {
     await this.init();
     if (this.backend === 'sqlite-opfs') {
+      this.persistedPages.delete(payload.pageId);
+      this.lastPageSaveSeq.set(payload.pageId, ++this.pageOpSeq);
       await this.callWorker('savePage', { noteId, payload, compact });
       return;
     }
@@ -705,7 +768,10 @@ class QuireStorage {
   async loadNote(noteId: string): Promise<NoteDocument | null> {
     await this.init();
     if (this.backend === 'sqlite-opfs') {
-      return await this.callWorker<NoteDocument | null>('loadNote', { noteId });
+      const seq = ++this.pageOpSeq;
+      const note = await this.callWorker<NoteDocument | null>('loadNote', { noteId });
+      if (note) this.markPagesPersisted(note, note.pages.map((p) => p.pageId), seq);
+      return note;
     }
     const db = await this.openLegacyDB();
     return await new Promise<NoteDocument | null>((resolve, reject) => {
@@ -740,6 +806,7 @@ class QuireStorage {
   async hardDeleteNote(noteId: string): Promise<void> {
     await this.init();
     if (this.backend === 'sqlite-opfs') {
+      this.forgetPersistedPages();
       await this.callWorker('hardDeleteNote', { noteId });
       return;
     }
