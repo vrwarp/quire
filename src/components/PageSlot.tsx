@@ -60,6 +60,22 @@ function useHeldReplayTime(strokes: VectorStroke[], sessionId: string | null, ti
   return heldRef.current;
 }
 
+/**
+ * Canvas ref that drops the backing store on unmount. WebKit otherwise keeps it until the next GC, and
+ * scrolling a long PDF piles up ~18 MB layers against iPad Safari's total canvas memory limit.
+ */
+function useCanvasRef() {
+  const ref = useRef<HTMLCanvasElement | null>(null);
+  const attach = useCallback((el: HTMLCanvasElement | null) => {
+    if (!el && ref.current) {
+      ref.current.width = 0;
+      ref.current.height = 0;
+    }
+    ref.current = el;
+  }, []);
+  return [ref, attach] as const;
+}
+
 const inkBoundsCache = new WeakMap<VectorStroke, BBox>();
 
 /** Conservative painted extent of a stroke in page points (ribbon miters, caps and spline bulge). */
@@ -280,10 +296,10 @@ const PageSlotBody = memo(function PageSlotBody({
   onDropFile,
 }: PageSlotProps) {
   const slotRef = useRef<HTMLDivElement>(null);
-  const pdfCanvasRef = useRef<HTMLCanvasElement>(null);
-  const pdfSubTileCanvasRef = useRef<HTMLCanvasElement>(null);
-  const hlCanvasRef = useRef<HTMLCanvasElement>(null);
-  const penCanvasRef = useRef<HTMLCanvasElement>(null);
+  const [pdfCanvasRef, attachPdfCanvas] = useCanvasRef();
+  const [pdfSubTileCanvasRef, attachPdfSubTileCanvas] = useCanvasRef();
+  const [hlCanvasRef, attachHlCanvas] = useCanvasRef();
+  const [penCanvasRef, attachPenCanvas] = useCanvasRef();
   const pdfBitmapRef = useRef<ImageBitmap | null>(null);
   // What pdfCanvas currently shows, so an identical full-page composite can be skipped
   const pdfShownRef = useRef<{
@@ -733,9 +749,9 @@ const PageSlotBody = memo(function PageSlotBody({
         <>
           {page.source.kind === 'pdf' && (
             <>
-              <canvas ref={pdfCanvasRef} class="page-layer pdf-canvas-layer" />
+              <canvas ref={attachPdfCanvas} class="page-layer pdf-canvas-layer" />
               <canvas
-                ref={pdfSubTileCanvasRef}
+                ref={attachPdfSubTileCanvas}
                 class="page-layer pdf-canvas-layer"
                 style={{ display: 'none', position: 'absolute', pointerEvents: 'none' }}
               />
@@ -825,7 +841,7 @@ const PageSlotBody = memo(function PageSlotBody({
 
           {/* Single-Layer Non-Darkening Highlighter Canvas (Always BELOW Paper Rules & Pen Ink!) */}
           <canvas
-            ref={hlCanvasRef}
+            ref={attachHlCanvas}
             class="page-layer highlighter-layer"
             style={page.source.kind === 'pdf' && !invertPdf ? { display: 'none' } : undefined}
           />
@@ -902,7 +918,7 @@ const PageSlotBody = memo(function PageSlotBody({
           )}
 
           {/* Crisp Vector Dry Pen Canvas */}
-          <canvas ref={penCanvasRef} class="page-layer" />
+          <canvas ref={attachPenCanvas} class="page-layer" />
 
           {/* Typed Text Boxes (FR-INK-06) */}
           {textBoxes.map((box) => {

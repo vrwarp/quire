@@ -188,4 +188,15 @@ describe('PageSlot dry layer redraw bounds', () => {
     update({ images: [img('b', 1)], isVisible: false });
     expect(URL.revokeObjectURL).toHaveBeenCalledWith('blob:2');
   });
+
+  it('frees canvas backing stores as soon as the page leaves the window', () => {
+    const strokes = [stroke('a', 50, 50)];
+    update({ strokes });
+    const canvases = [...host.querySelectorAll('canvas')];
+    expect(canvases.some((c) => c.width === 1200 || c.width === 600)).toBe(true);
+    update({ strokes, isVisible: false });
+    expect(canvases.map((c) => c.width * c.height)).toEqual(canvases.map(() => 0));
+    update({ strokes });
+    expect(calls.pen).toEqual([['a']]);
+  });
 });
