@@ -271,7 +271,14 @@ export async function checkForPwaUpdate(): Promise<PwaUpdateCheckResult> {
     return 'offline';
   }
 
-  const reg = activeRegistration ?? (await navigator.serviceWorker.getRegistration()) ?? null;
+  const reg =
+    activeRegistration ??
+    (await navigator.serviceWorker.getRegistration().catch((err) => {
+      // Rejects when the browser blocks site data for this origin
+      logDiagnostic('warn', 'pwa', 'Service worker registration is not accessible', err);
+      return undefined;
+    })) ??
+    null;
   if (!reg) {
     return 'unsupported';
   }

@@ -3,7 +3,7 @@ import { h, render } from 'preact';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ErrorBoundary } from '../src/components/ErrorBoundary';
 import { LibrarySidebar } from '../src/components/LibrarySidebar';
-import { registerQuireServiceWorker, type PwaUpdateController } from '../src/engine/pwa';
+import { checkForPwaUpdate, registerQuireServiceWorker, type PwaUpdateController } from '../src/engine/pwa';
 import { DEFAULT_SETTINGS, quireStorage } from '../src/engine/storage';
 import type { Folder } from '../src/types';
 
@@ -122,6 +122,12 @@ describe('service worker updates', () => {
     window.dispatchEvent(new Event('online'));
     await vi.waitFor(() => expect(onUpdate).toHaveBeenCalledTimes(1));
     expect(sw.register).toHaveBeenCalledTimes(2);
+  });
+
+  it('reports updates as unsupported when the browser blocks service workers', async () => {
+    const { sw } = mockServiceWorker('installed');
+    sw.getRegistration.mockRejectedValue(new DOMException('denied', 'SecurityError'));
+    expect(await checkForPwaUpdate()).toBe('unsupported');
   });
 
   it('still warms offline assets when the first install outlasts the idle delay', async () => {
