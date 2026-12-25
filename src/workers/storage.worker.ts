@@ -789,6 +789,7 @@ async function handleRpc(method: string, params: Record<string, unknown> = {}): 
           ? note.pages.filter((p) => dirtyPageIds.includes(p.pageId))
           : note.pages.filter(
               (p) =>
+                indexedPageIds.has(p.pageId) ||
                 (note.strokesByPage[p.pageId]?.length ?? 0) > 0 ||
                 (note.textBoxesByPage[p.pageId]?.length ?? 0) > 0 ||
                 (note.imagesByPage[p.pageId]?.length ?? 0) > 0 ||
