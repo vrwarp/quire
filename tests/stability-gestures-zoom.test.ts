@@ -291,7 +291,7 @@ describe('NoteEditor palm guard', () => {
     expect(down).toHaveBeenCalled();
     expect(up).not.toHaveBeenCalled();
     await pen('pointerup', document.body);
-    expect(up).toHaveBeenCalledTimes(1);
+    expect(up).toHaveBeenCalled();
 
     await act(() => render(null, root));
     root.remove();

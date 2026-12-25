@@ -1246,25 +1246,6 @@ export function NoteEditor({
         );
       }
     };
-    // Safety net for a pointer capture WebKit dropped or refused: a release outside the page never
-    // reaches the slot, leaving the stroke uncommitted and the palm guard latched on "pen down"
-    // (which blocks every touch gesture). The slot's handler runs first, so normally this is idle.
-    const onWindowPointerEnd = (e: PointerEvent) => {
-      const active = activeStrokeRef.current;
-      const drag = lassoDragRef.current;
-      const liveEl =
-        active?.pointerId === e.pointerId
-          ? active.pageEl
-          : drag.active && drag.pointerId === e.pointerId
-          ? drag.pageEl
-          : null;
-      liveEl?.dispatchEvent(
-        new PointerEvent(e.type, { pointerId: e.pointerId, pointerType: e.pointerType })
-      );
-      if (e.pointerType === 'pen' && palmGuardRef.current.isPenActive()) {
-        palmGuardRef.current.notePenUp();
-      }
-    };
     const onPageHide = () => {
       cancelLivePointer();
       onWindowBlurOrHidden();
@@ -1286,8 +1267,6 @@ export function NoteEditor({
     scroller.addEventListener('gesturechange', onGestureChange, { passive: false });
     scroller.addEventListener('gestureend', onGestureEnd, { passive: false });
     scroller.addEventListener('wheel', onPinchWheel, { passive: false });
-    window.addEventListener('pointerup', onWindowPointerEnd);
-    window.addEventListener('pointercancel', onWindowPointerEnd);
     window.addEventListener('blur', onWindowBlurOrHidden);
     // Window capture: must run before App's own hidden/pagehide listeners flush pending saves,
     // so the stroke committed here is part of that flush.
@@ -1327,8 +1306,6 @@ export function NoteEditor({
       scroller.removeEventListener('gesturechange', onGestureChange);
       scroller.removeEventListener('gestureend', onGestureEnd);
       scroller.removeEventListener('wheel', onPinchWheel);
-      window.removeEventListener('pointerup', onWindowPointerEnd);
-      window.removeEventListener('pointercancel', onWindowPointerEnd);
       window.removeEventListener('blur', onWindowBlurOrHidden);
       window.removeEventListener('visibilitychange', onVisibilityChange, true);
       window.removeEventListener('pagehide', onPageHide, true);
@@ -1632,12 +1609,14 @@ export function NoteEditor({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [performUndo, performRedo]);
 
+  // Undo step of the current eraser sweep, null until its first dab removes something. Also lets a
+  // pinch take back what its first finger rubbed out on landing.
+  const eraserSweepRef = useRef<{ command: UndoCommand } | null>(null);
   // Newest pushed edit; lets one eraser sweep collapse into a single undo step (see below)
   const lastEditRef = useRef<{
     cmd: UndoCommand;
     pageId: string;
     after: VectorStroke[];
-    at: number;
   } | null>(null);
 
   const mutatePageStrokes = useCallback(
@@ -1708,13 +1687,13 @@ export function NoteEditor({
       // A sweep of the eraser edits the page on nearly every pointermove. As one command each,
       // a single long sweep would push all earlier history (and its own first erasures) off
       // the capped stack, leaving that ink unrecoverable: extend the sweep's command instead.
-      const sweep = activeStrokeRef.current?.color === 'eraser' ? activeStrokeRef.current : null;
+      const sweep = activeStrokeRef.current?.color === 'eraser';
       const last = lastEditRef.current;
       if (
         sweep &&
         last &&
         last.pageId === pageId &&
-        last.at >= sweep.startPerf &&
+        eraserSweepRef.current?.command === last.cmd &&
         undoStackRef.current[undoStackRef.current.length - 1] === last.cmd
       ) {
         last.after = after;
@@ -1728,7 +1707,7 @@ export function NoteEditor({
         undo: () => apply(rebaseStrokeEdit(current(), edit.after, before)),
         redo: () => apply(rebaseStrokeEdit(current(), before, edit.after)),
       };
-      const edit = { cmd, pageId, after, at: performance.now() };
+      const edit = { cmd, pageId, after };
       lastEditRef.current = edit;
       pushCommand(cmd);
     },
@@ -1886,9 +1865,6 @@ export function NoteEditor({
 
   /** Finishes a gesture whose pointerup did not reach the page slot it started on. */
   const finishStrayGesture = (e: PointerEvent) => {
-    if (e.pointerType === 'pen' && palmGuardRef.current.isPenActive()) {
-      palmGuardRef.current.notePenUp();
-    }
     const cancelled = e.type === 'pointercancel';
     const active = activeStrokeRef.current;
     if (active) {
@@ -2624,10 +2600,6 @@ export function NoteEditor({
 
     commitInkStroke(active);
   };
-
-  // The undo step of the current eraser sweep (mutatePageStrokes folds a whole sweep into one), so
-  // that a pinch can take back what its first finger rubbed out on landing.
-  const eraserSweepRef = useRef<{ command: UndoCommand } | null>(null);
 
   const eraseStrokes = (
     pageId: string,
