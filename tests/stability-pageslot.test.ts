@@ -166,6 +166,14 @@ describe('PageSlot PDF tile lifetime', () => {
   });
 });
 
+describe('PageSlot huge PDF pages', () => {
+  it('caps the tile of a 200-inch sheet instead of rasterizing it at 1x', async () => {
+    await show({ page: { ...pdfPage, widthPt: 14400, heightPt: 14400 }, zoom: 0.5 });
+    const scale = pdfEngine.renderPageTile.mock.calls[0][2] as number;
+    expect(14400 * scale).toBeLessThanOrEqual(2400);
+  });
+});
+
 describe('PageSlot high-zoom sub-tile', () => {
   const zoom = 3;
   let subTiles: FakeBitmap[] = [];

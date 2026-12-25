@@ -247,7 +247,9 @@ export function PageSlot({
       2400 / Math.max(1, page.widthPt),
       2400 / Math.max(1, page.heightPt)
     );
-    const renderScale = Math.max(1, Math.min(zoom * dpr, maxScaleForPage));
+    // The page cap wins over the 1x floor: posters and CAD sheets can be 14400pt per side, and
+    // rasterizing those at 1x needs over 800 MB.
+    const renderScale = Math.min(Math.max(1, zoom * dpr), maxScaleForPage);
     const { blobKey, pdfPageNumber, rotation } = page.source;
 
     void pdfEngine.renderPageTile(blobKey, pdfPageNumber, renderScale, rotation).then((bitmap) => {
