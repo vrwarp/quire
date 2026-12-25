@@ -1,6 +1,10 @@
-import { describe, expect, it } from 'vitest';
+import { h, render } from 'preact';
+import { act } from 'preact/test-utils';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import type { PageDescriptor, UndoCommand, VectorStroke } from '../src/types';
 import { attachMultiFingerUndoRedo } from '../src/engine/inputRouter';
+import { DEFAULT_SETTINGS, createNewNote } from '../src/engine/storage';
+import { NoteEditor } from '../src/components/NoteEditor';
 import { popApplicableCommand, rebaseStrokeEdit } from '../src/engine/strokeHistory';
 
 const stroke = (id: string, color = '#000'): VectorStroke => ({
@@ -121,5 +125,107 @@ describe('multi-finger tap recognizer', () => {
 
     detach();
     scroller.remove();
+  });
+});
+
+describe('NoteEditor undo', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+  });
+
+  it('restores everything one long eraser sweep removed, but not behind a dialog', async () => {
+    vi.stubGlobal(
+      'ResizeObserver',
+      class {
+        observe() {}
+        disconnect() {}
+      }
+    );
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(null);
+    let note = createNewNote(DEFAULT_SETTINGS);
+    const pageId = note.pages[0].pageId;
+    const xAt = (i: number) => 10 + i * 4;
+    const strokes = Array.from({ length: 130 }, (_, i) => ({
+      ...stroke(`s${i}`),
+      pageId,
+      points: [10, 13, 16, 19].map((y) => ({
+        x: xAt(i),
+        y,
+        pressure: 0.5,
+        altitude: 1,
+        azimuth: 0,
+        dtMs: y,
+      })),
+      bbox: { minX: xAt(i) - 1, maxX: xAt(i) + 1, minY: 9, maxY: 20 },
+    }));
+    note = { ...note, strokesByPage: { ...note.strokesByPage, [pageId]: strokes } };
+    const root = document.createElement('div');
+    document.body.appendChild(root);
+    const noop = () => {};
+    const draw = () =>
+      render(
+        h(NoteEditor, {
+          note,
+          settings: { ...DEFAULT_SETTINGS, eraserMode: 'stroke', eraserSize: 'small' },
+          resolvedTheme: 'light',
+          sidebarCollapsed: false,
+          recordingState: 'idle',
+          recordingNoteId: null,
+          recordingSessionId: null,
+          recordingElapsedMs: 0,
+          getRecordingElapsedMs: () => 0,
+          onToggleRecording: async () => null,
+          onStopRecording: async () => {},
+          onToggleSidebar: noop,
+          onBackToLibrary: noop,
+          onUpdateNote: (next) => {
+            note = next;
+            draw();
+          },
+          onUpdateSettings: noop,
+          onOpenPageManager: noop,
+          onOpenExport: noop,
+          onToast: noop,
+          jumpToPageRequest: null,
+          onClearJumpRequest: noop,
+        }),
+        root
+      );
+    await act(draw);
+    await act(() => root.querySelector<HTMLElement>('#tool-eraser')!.click());
+    const slot = root.querySelector('.page-slot')!;
+    const zoom = parseFloat(/--page-zoom:\s*([\d.]+)/.exec(slot.getAttribute('style')!)![1]);
+    const erase = (type: string, i: number) =>
+      act(() => {
+        const ev = new MouseEvent(type, { bubbles: true, clientX: xAt(i) * zoom, clientY: 14 * zoom });
+        Object.defineProperties(ev, {
+          pointerId: { value: 1 },
+          pointerType: { value: 'pen' },
+          timeStamp: { value: performance.now() },
+        });
+        slot.dispatchEvent(ev);
+      });
+    await erase('pointerdown', 0);
+    for (let i = 1; i < strokes.length; i++) await erase('pointermove', i);
+    await erase('pointerup', strokes.length - 1);
+    expect(note.strokesByPage[pageId]).toHaveLength(0);
+
+    const undoKey = () =>
+      act(() => {
+        window.dispatchEvent(new KeyboardEvent('keydown', { key: 'z', metaKey: true }));
+      });
+    const dialog = document.createElement('div');
+    dialog.setAttribute('aria-modal', 'true');
+    document.body.appendChild(dialog);
+    await undoKey();
+    expect(note.strokesByPage[pageId]).toHaveLength(0);
+    dialog.remove();
+
+    await undoKey();
+    expect(note.strokesByPage[pageId]).toHaveLength(strokes.length);
+
+    await act(() => render(null, root));
+    root.remove();
   });
 });
