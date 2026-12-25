@@ -1253,6 +1253,12 @@ export function NoteEditor({
     const step = () => {
       if (stopped) return;
       const el = audioElRef.current;
+      if (el?.paused) {
+        // Paused from outside (phone call, Siri, app switch, lock screen) or never started
+        // (play() refused): without this the loop and the 120 Hz governor would run forever.
+        setIsPlaying(false);
+        return;
+      }
       if (el) {
         const ms = el.currentTime * 1000;
         setPlaybackTimeMs(ms);
