@@ -133,7 +133,8 @@ function openMemDoc(
 ): { docPtr: number; dataPtr: number } {
   const dataPtr = mod.pdfium.wasmExports.malloc(bytes.byteLength);
   if (!dataPtr) {
-    throw new Error('PDFium WASM out of memory while allocating PDF buffer');
+    // RuntimeError: onmessage then discards this instance, whose heap is full or fragmented
+    throw new WebAssembly.RuntimeError('PDFium WASM out of memory while allocating PDF buffer');
   }
   getHeapU8(mod).set(bytes, dataPtr);
   const docPtr = mod.FPDF_LoadMemDocument(dataPtr, bytes.byteLength, password);
@@ -313,7 +314,7 @@ async function handleRequest(
       const bufSize = stride * outH;
       const bufPtr = mod.pdfium.wasmExports.malloc(bufSize);
       if (!bufPtr) {
-        throw new Error('PDFium WASM out of memory allocating bitmap');
+        throw new WebAssembly.RuntimeError('PDFium WASM out of memory allocating bitmap');
       }
 
       try {

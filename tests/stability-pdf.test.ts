@@ -14,7 +14,7 @@ vi.mock('../src/engine/storage', () => ({
 }));
 vi.mock('@embedpdf/pdfium/pdfium.wasm?url', () => ({ default: 'pdfium.wasm' }));
 
-const native = vi.hoisted(() => ({ events: [] as string[], trapNextRender: false, inits: 0 }));
+const native = vi.hoisted(() => ({ events: [] as string[], trapNextRender: false, heapFull: false, inits: 0 }));
 vi.mock('@embedpdf/pdfium', async (importOriginal) => {
   const orig = await importOriginal<typeof import('@embedpdf/pdfium')>();
   return {
@@ -22,6 +22,11 @@ vi.mock('@embedpdf/pdfium', async (importOriginal) => {
     init: async (opts: Parameters<typeof orig.init>[0]) => {
       const mod = await orig.init(opts);
       native.inits++;
+      if (native.heapFull) {
+        native.heapFull = false;
+        const exports = { ...mod.pdfium.wasmExports, malloc: () => 0 };
+        Object.defineProperty(mod.pdfium, 'wasmExports', { value: exports });
+      }
       const { FPDF_ClosePage, FPDF_CloseDocument, FPDF_RenderPageBitmap } = mod;
       mod.FPDF_ClosePage = (p) => (native.events.push('closePage'), FPDF_ClosePage(p));
       mod.FPDF_CloseDocument = (d) => (native.events.push('closeDocument'), FPDF_CloseDocument(d));
@@ -181,6 +186,15 @@ describe('pdf.worker (real PDFium)', () => {
     fetchMock.mockRejectedValue(new TypeError('offline'));
     expect(await call('renderTile', { blobKey: 'small', bytes, pageNumber: 1, scale: 1 })).toMatchObject({ ok: true });
     expect(native.inits).toBe(before + 1);
+  });
+
+  it('starts over with an empty heap once PDFium runs out of memory', async () => {
+    const doc = await PDFDocument.create();
+    doc.addPage([50, 50]);
+    const bytes = await doc.save();
+    native.heapFull = true;
+    expect((await call('inspectAndUnlock', { bytes })).error).toMatch(/out of memory/);
+    expect((await call('inspectAndUnlock', { bytes })).ok).toBe(true);
   });
 
   it('replaces the PDFium instance after a trap', async () => {
