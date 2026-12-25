@@ -418,6 +418,10 @@ export function attachMultiFingerUndoRedo(
   };
 
   const onTouchStart = (e: TouchEvent) => {
+    // Every finger on the glass has just landed, so this is a new sequence. Leftover state means
+    // the last lift never reached `target`: a touch keeps firing on the element it began on, and
+    // a page's canvas is removed once that page has scrolled far enough away under the finger.
+    if (e.touches.length === e.changedTouches.length) resetState();
     const scoped = getScopedFingerTouches(e.touches, target);
     if (
       handlers.shouldSuppress?.() ||

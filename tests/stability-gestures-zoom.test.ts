@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { PageDescriptor, UndoCommand, VectorStroke } from '../src/types';
+import { attachMultiFingerUndoRedo } from '../src/engine/inputRouter';
 import { popApplicableCommand, rebaseStrokeEdit } from '../src/engine/strokeHistory';
 
 const stroke = (id: string, color = '#000'): VectorStroke => ({
@@ -52,5 +53,43 @@ describe('undo/redo stroke history', () => {
     const stack = [cmd('kept'), cmd('gone'), cmd('gone')];
     expect(popApplicableCommand(stack, pages)?.pageId).toBe('kept');
     expect(popApplicableCommand([cmd('gone')], pages)).toBeUndefined();
+  });
+});
+
+describe('multi-finger tap recognizer', () => {
+  const fire = (type: string, on: Element, touches: unknown[], changed: unknown[]) => {
+    const ev = new Event(type, { bubbles: true });
+    Object.defineProperty(ev, 'touches', { value: touches });
+    Object.defineProperty(ev, 'changedTouches', { value: changed });
+    on.dispatchEvent(ev);
+  };
+
+  it('recognizes the first two-finger tap after a touchend was lost with its removed target', () => {
+    const scroller = document.createElement('div');
+    const canvas = document.createElement('canvas');
+    const page = document.createElement('div');
+    scroller.append(canvas, page);
+    document.body.appendChild(scroller);
+    let undos = 0;
+    const detach = attachMultiFingerUndoRedo(scroller, {
+      onUndo: () => {
+        undos += 1;
+      },
+      onRedo: () => {},
+    });
+    const drag = { identifier: 1, target: canvas, clientX: 100, clientY: 700 };
+    fire('touchstart', canvas, [drag], [drag]);
+    fire('touchmove', canvas, [{ ...drag, clientY: 100 }], [{ ...drag, clientY: 100 }]);
+    canvas.remove(); // the page scrolled out of the rendered window under the finger
+    fire('touchend', canvas, [], [{ ...drag, clientY: 100 }]);
+
+    const f1 = { identifier: 2, target: page, clientX: 200, clientY: 200 };
+    const f2 = { identifier: 3, target: page, clientX: 260, clientY: 200 };
+    fire('touchstart', page, [f1, f2], [f1, f2]);
+    fire('touchend', page, [], [f1, f2]);
+    expect(undos).toBe(1);
+
+    detach();
+    scroller.remove();
   });
 });
