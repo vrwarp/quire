@@ -327,6 +327,13 @@ describe('storage worker: blob GC and permanent deletion', () => {
     expect(await strokeIds('n1', 'p1')).toEqual(['a']);
   });
 
+  it('deletes a note even when the search index is broken', async () => {
+    await rpc('saveNote', { note: note('n1', [page('p1', 'a')]) });
+    pool.db.exec('DROP TABLE notes_fts');
+    await rpc('hardDeleteNote', { noteId: 'n1' });
+    expect(await rpc('loadNoteSummaries')).toEqual([]);
+  });
+
   it('removes the thumbnails and WAL files of blank pages', async () => {
     await rpc('saveNote', { note: note('n1', [page('p1')]), dirtyPageIds: ['p1'] });
     await rpc('saveThumbnail', { pageId: 'p1', data: new Uint8Array([1]) });

@@ -860,8 +860,8 @@ async function handleRpc(method: string, params: Record<string, unknown> = {}): 
         await deleteOpfsFile(thumbsDir!, `${pid}.webp`);
       }
       db.exec({ sql: 'DELETE FROM page_index WHERE note_id = ?', bind: [noteId] });
-      db.exec({ sql: 'DELETE FROM notes_fts WHERE note_id = ?', bind: [noteId] });
       db.exec({ sql: 'DELETE FROM notes WHERE id = ?', bind: [noteId] });
+      rebuildNoteFts(noteId); // only removes the entry now; a broken index must not keep the note
       if (!skipGc) {
         await runBlobGc();
       }
