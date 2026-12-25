@@ -107,6 +107,8 @@ const DOUBLE_TAP_PEN_QUIET_MS = 1000;
 const ZOOM_SETTLE_MS = 200;
 /** How often playback refreshes the timeline UI; the ink replay itself runs every tick. */
 const PLAYBACK_UI_INTERVAL_MS = 100;
+/** Minimum time between updates of the live ink latency badge. */
+const TELEMETRY_BADGE_INTERVAL_MS = 250;
 
 // Last measured pen thickness factor (see `estimatePenWidthFactor`), kept across notes so a
 // blank note previews with the writer's usual pressure instead of the generic default.
@@ -465,6 +467,7 @@ export function NoteEditor({
           type: 'module',
           name: 'quire-ink-worker',
         });
+        let badgeAt = -Infinity;
         worker.onmessage = (ev) => {
           if (ev.data?.type === 'ready') {
             setTelemetry((prev) => ({
@@ -474,6 +477,11 @@ export function NoteEditor({
             }));
           } else if (ev.data?.type === 'telemetry') {
             // Update latency badge via direct DOM ref so active 120 Hz strokes cause ZERO Preact VDOM re-renders!
+            // Paced: a changed badge re-lays out the header, and a steady stroke can report
+            // on every frame.
+            const now = performance.now();
+            if (!hzPillRef.current || now - badgeAt < TELEMETRY_BADGE_INTERVAL_MS) return;
+            badgeAt = now;
             if (hzLatencySpanRef.current) {
               hzLatencySpanRef.current.textContent =
                 ev.data.renderMs > 0 ? ` · ${ev.data.renderMs}ms` : '';
