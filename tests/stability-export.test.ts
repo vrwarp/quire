@@ -403,3 +403,28 @@ describe('writeBytesToDirectoryHandle', () => {
     expect(writable.abort).toHaveBeenCalled();
   });
 });
+
+describe('.quire import and attachments', () => {
+  it('writes archive attachments after the catalog load that can garbage-collect them', async () => {
+    // The real loadNoteSummaries purges expired trash and then deletes unreferenced blobs
+    const summaries = quireStorage.loadNoteSummaries;
+    const spy = vi.spyOn(quireStorage, 'loadNoteSummaries').mockImplementation(async () => {
+      fake.blobs.clear();
+      return summaries();
+    });
+    const note = createNewNote(DEFAULT_SETTINGS);
+    await importQuireArchive(
+      archive({ kind: 'quire-note', note }, { 'audio-gc': new Uint8Array([1, 2, 3]) })
+    );
+    spy.mockRestore();
+    expect(fake.blobs.get('audio-gc')).toEqual(new Uint8Array([1, 2, 3]));
+  });
+
+  it('overwrites a local attachment that can no longer be read', async () => {
+    fake.unreadableBlobs.add('audio-bad');
+    await importQuireArchive(
+      archive({ kind: 'quire-note', note: createNewNote(DEFAULT_SETTINGS) }, { 'audio-bad': new Uint8Array([7]) })
+    );
+    expect(fake.blobs.get('audio-bad')).toEqual(new Uint8Array([7]));
+  });
+});

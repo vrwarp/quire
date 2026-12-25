@@ -669,11 +669,19 @@ export async function importQuireArchive(
     throw new Error('Invalid .quire archive: contains no notes');
   }
 
+  // Read the catalog before writing blobs: loading it purges expired trash, and the blob GC that
+  // follows would delete archive attachments no note references yet
+  const pageOwner = new Map<string, string>();
+  for (const summary of await quireStorage.loadNoteSummaries()) {
+    for (const p of summary.pages) pageOwner.set(p.pageId, summary.id);
+  }
+
   for (const [key, data] of Object.entries(blobs)) {
     if (!key) continue;
     // Blob keys are unique and blobs only ever grow (audio), so a local copy at least this
     // large is the same or newer: overwriting could cut a recording short (or fail while it runs)
-    const local = await quireStorage.loadBlob(key);
+    // An unreadable local copy is overwritten: that is the repair a restore is meant to do
+    const local = await quireStorage.loadBlob(key).catch(() => null);
     if (local && local.byteLength > 0 && local.byteLength >= data.byteLength) continue;
     await quireStorage.saveBlob(key, data);
   }
@@ -692,11 +700,6 @@ export async function importQuireArchive(
 
   const importedNotes: NoteDocument[] = [];
   const conflictCopies: NoteDocument[] = [];
-  const pageOwner = new Map<string, string>();
-  for (const summary of await quireStorage.loadNoteSummaries()) {
-    for (const p of summary.pages) pageOwner.set(p.pageId, summary.id);
-  }
-
   for (const archived of incomingNotes) {
     const incoming = withFreshPageIds(
       archived,
