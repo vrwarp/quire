@@ -268,6 +268,8 @@ export async function exportPageToPng(
     ctx.drawImage(hlCanvas, 0, 0);
     ctx.restore();
   }
+  // Safari caps total canvas memory and collects canvases late: free each backing store when done.
+  hlCanvas.width = hlCanvas.height = 0;
 
   if (desc.source.kind === 'template' && includeBackground) {
     drawPaperTemplateCanvas(ctx, desc.source.template, paperTheme, desc.widthPt, desc.heightPt, scale, {
@@ -281,6 +283,7 @@ export async function exportPageToPng(
   if (penCanvas.width > 1) {
     ctx.drawImage(penCanvas, 0, 0);
   }
+  penCanvas.width = penCanvas.height = 0;
 
   const textBoxes = note.textBoxesByPage[desc.pageId] ?? [];
   if (textBoxes.length > 0) {
@@ -313,7 +316,11 @@ export async function exportPageToPng(
   }
 
   return await new Promise<Blob>((resolve, reject) => {
-    canvas.toBlob((blob) => (blob ? resolve(blob) : reject(new Error('PNG export failed'))), 'image/png');
+    canvas.toBlob((blob) => {
+      canvas.width = canvas.height = 0;
+      if (blob) resolve(blob);
+      else reject(new Error('PNG export failed'));
+    }, 'image/png');
   });
 }
 
