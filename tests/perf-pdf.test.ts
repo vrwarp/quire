@@ -222,3 +222,43 @@ describe('pdfEngine worker lifecycle', () => {
     expect(FakeWorker.all.length).toBe(3);
   });
 });
+
+const heap = { live: new Set<number>(), peak: 0, next: 1 };
+vi.mock('@embedpdf/pdfium', () => ({
+  init: async () => ({
+    PDFiumExt_Init: () => {},
+    pdfium: {
+      HEAPU8: new Uint8Array(4096),
+      wasmExports: {
+        malloc: () => {
+          heap.live.add(heap.next);
+          heap.peak = Math.max(heap.peak, heap.live.size);
+          return heap.next++;
+        },
+        free: (ptr: number) => heap.live.delete(ptr),
+      },
+    },
+    FPDF_LoadMemDocument: () => 1,
+    FPDF_CloseDocument: () => {},
+    FPDF_LoadPage: () => 0,
+  }),
+}));
+
+describe('pdf.worker open documents', () => {
+  it('closes the oldest document before allocating the next one', async () => {
+    const replies: Array<{ ok: boolean }> = [];
+    vi.spyOn(self, 'postMessage').mockImplementation((msg: { ok: boolean }) => {
+      replies.push(msg);
+    });
+    await import('../src/workers/pdf.worker');
+    const onmessage = self.onmessage as unknown as (ev: { data: PdfWorkerRequest }) => Promise<void>;
+    for (let i = 0; i < 5; i++) {
+      const params = { blobKey: `doc${i}`, pageNumber: 1, bytes: new Uint8Array(8) };
+      await onmessage({ data: { id: i, method: 'getPageLinks', params } });
+    }
+    self.onmessage = null;
+    expect(replies.every((r) => r.ok)).toBe(true);
+    expect(heap.live.size).toBe(2);
+    expect(heap.peak).toBe(2);
+  });
+});

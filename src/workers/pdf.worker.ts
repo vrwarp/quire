@@ -84,12 +84,12 @@ function closeDocEntry(mod: WrappedPdfiumModule, entry: OpenDocEntry): void {
   }
 }
 
-function evictDocsIfNeeded(mod: WrappedPdfiumModule, keepKey?: string): void {
-  while (openDocs.size > MAX_OPEN_DOCS) {
+/** Closes the least recently used documents until one more fits. */
+function makeRoomForDoc(mod: WrappedPdfiumModule): void {
+  while (openDocs.size >= MAX_OPEN_DOCS) {
     let oldestKey: string | null = null;
     let oldestTime = Infinity;
     for (const [k, v] of openDocs.entries()) {
-      if (k === keepKey) continue;
       if (v.lastUsed < oldestTime) {
         oldestTime = v.lastUsed;
         oldestKey = k;
@@ -145,10 +145,11 @@ function ensureOpenDoc(
     return existing;
   }
   if (!bytes) return null;
+  // Close first: otherwise the heap peaks at one file more than is kept, and it never shrinks
+  makeRoomForDoc(mod);
   const opened = openMemDoc(mod, bytes, '');
   const entry: OpenDocEntry = { ...opened, lastUsed: Date.now() };
   openDocs.set(blobKey, entry);
-  evictDocsIfNeeded(mod, blobKey);
   return entry;
 }
 
@@ -268,6 +269,7 @@ async function handleRequest(
     const bytes = params.bytes as Uint8Array;
     const password = typeof params.password === 'string' ? params.password : '';
     const keepOpenAs = typeof params.keepOpenAs === 'string' ? params.keepOpenAs : '';
+    makeRoomForDoc(mod);
     const { docPtr, dataPtr } = openMemDoc(mod, bytes, password);
     let keptOpen = false;
     try {
@@ -305,7 +307,6 @@ async function handleRequest(
         // The importer renders this document next: skip re-reading and re-parsing the whole file
         openDocs.set(keepOpenAs, { docPtr, dataPtr, lastUsed: Date.now() });
         keptOpen = true;
-        evictDocsIfNeeded(mod, keepOpenAs);
       }
       return {
         result: { pageCount, dims, unlockedBytes, keptOpen },
