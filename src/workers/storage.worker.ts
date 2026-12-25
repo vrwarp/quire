@@ -89,8 +89,10 @@ async function writeOpfsSync(
   })) as FileHandleWithSync;
   const sah = await fh.createSyncAccessHandle();
   try {
-    sah.truncate(0);
-    sah.write(bytes, { at: 0 });
+    // Overwrite in place and trim afterwards: truncating first would destroy the previous content
+    // when the write then fails (disk full) or the app is killed.
+    writeFully(sah, bytes, 0);
+    sah.truncate(bytes.byteLength);
     sah.flush();
   } finally {
     sah.close();
@@ -350,23 +352,18 @@ async function savePagePayload(
     payload.strokes.length === 0 &&
     payload.textBoxes.length === 0 &&
     payload.images.length === 0;
+  // Always log the new content first. Replacing or deleting the snapshot is not atomic, and the WAL
+  // outranks the snapshot on load: a kill before the final WAL delete must replay this payload,
+  // never a torn snapshot or an older frame.
+  const qbin = encodePageQbin(payload);
+  const walSize = await appendOpfsSync(walDir!, `${payload.pageId}.wal`, encodeWalFrame(qbin));
   if (isEmpty && compact) {
     // Empty page has no ink/text/images: remove any stale files instead of writing empty .qbin
     await deleteOpfsFile(pagesDir!, `${payload.pageId}.qbin`);
     await deleteOpfsFile(walDir!, `${payload.pageId}.wal`);
-  } else {
-    const qbin = encodePageQbin(payload);
-    if (compact) {
-      await writeOpfsSync(pagesDir!, `${payload.pageId}.qbin`, qbin);
-      await deleteOpfsFile(walDir!, `${payload.pageId}.wal`);
-    } else {
-      const frame = encodeWalFrame(qbin);
-      const newSize = await appendOpfsSync(walDir!, `${payload.pageId}.wal`, frame);
-      if (newSize > 32 * 1024) {
-        await writeOpfsSync(pagesDir!, `${payload.pageId}.qbin`, qbin);
-        await deleteOpfsFile(walDir!, `${payload.pageId}.wal`);
-      }
-    }
+  } else if (compact || walSize > 32 * 1024) {
+    await writeOpfsSync(pagesDir!, `${payload.pageId}.qbin`, qbin);
+    await deleteOpfsFile(walDir!, `${payload.pageId}.wal`);
   }
 
   const plainText = payload.textBoxes.map((b) => b.plainText).filter(Boolean).join('\n');

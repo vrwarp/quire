@@ -223,4 +223,22 @@ describe('storage worker: page WAL and snapshots', () => {
     await rpc('savePage', { noteId: 'n1', payload: page('p1', 'a', 'c') });
     expect(await strokeIds('n1', 'p1')).toEqual(['a', 'c']);
   });
+
+  it('survives a kill or a full disk while a full save replaces a page snapshot', async () => {
+    await rpc('saveNote', { note: note('n1', [page('p1', 'a')]) });
+    fault.onWrite = (name) => (name.endsWith('.qbin') ? 20 : undefined);
+    await expect(rpc('saveNote', { note: note('n1', [page('p1', 'a', 'b')]) })).rejects.toThrow();
+    fault.onWrite = null;
+    expect(await strokeIds('n1', 'p1')).toEqual(['a', 'b']);
+  });
+
+  it('does not let an old WAL frame shadow a newer snapshot when the WAL delete is lost', async () => {
+    await rpc('saveNote', { note: note('n1', [page('p1', 'old')]), dirtyPageIds: ['p1'] });
+    fault.onRemove = () => {
+      throw named('NoModificationAllowedError');
+    };
+    await rpc('saveNote', { note: note('n1', [page('p1', 'new')]) });
+    fault.onRemove = null;
+    expect(await strokeIds('n1', 'p1')).toEqual(['new']);
+  });
 });
