@@ -140,6 +140,39 @@ describe('.quire import never destroys local ink', () => {
   });
 });
 
+describe('.quire import of damaged archives', () => {
+  it('writes nothing when the manifest holds no usable note', async () => {
+    const blobs = { a: new Uint8Array([1]) };
+    const folder = { id: 'f', name: 'F' };
+    for (const manifest of [null, [], { kind: 'quire-note', note: { id: 5 }, folders: [folder] }]) {
+      await expect(importQuireArchive(archive(manifest, blobs))).rejects.toThrow(/Invalid .quire archive/);
+    }
+    expect(fake.blobs.size + fake.folders.size + fake.notes.size).toBe(0);
+  });
+
+  it('imports good notes past a broken one and repairs missing or mistyped fields', async () => {
+    const good = createNewNote(DEFAULT_SETTINGS, null, 'Good');
+    const sparse = {
+      id: 'note_sparse',
+      tags: null,
+      pages: [{ pageId: 'pg_s', source: { kind: 'template', theme: 'neon' } }],
+      strokesByPage: { pg_s: [{ id: 's1', points: [{ x: 1, y: 2 }] }, null, { id: 's2' }] },
+      audioSessions: 'nope',
+    };
+    const res = await importQuireArchive(
+      archive({ kind: 'quire-library-backup', notes: [{ id: 'broken' }, sparse, good], folders: [{ id: 'f' }] })
+    );
+    expect(res.importedNotes.map((n) => n.id)).toEqual(['note_sparse', good.id]);
+    const saved = (await quireStorage.loadNote('note_sparse'))!;
+    expect(saved.tags).toEqual([]);
+    expect(saved.audioSessions).toEqual([]);
+    expect(saved.pages[0].source).toEqual({ kind: 'template', template: 'blank', theme: 'light' });
+    expect(saved.strokesByPage.pg_s.map((s) => s.id)).toEqual(['s1']);
+    expect(saved.strokesByPage.pg_s[0].bbox.minX).toBe(-3);
+    expect(res.importedFolders[0].parentId).toBeNull();
+  });
+});
+
 describe('ExportWorker archive round-trip', () => {
   it('restores a blob whose bytes contain ZIP signatures', async () => {
     const { streamZipFiles, unzipArchive } = await import('../src/workers/export.worker');

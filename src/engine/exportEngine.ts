@@ -1,11 +1,22 @@
 import { zipSync, unzipSync, strToU8, strFromU8 } from 'fflate';
-import type { AppSettings, Folder, NoteDocument, PaperTheme } from '../types';
+import type {
+  AppSettings,
+  AudioSession,
+  Folder,
+  ImageItem,
+  NoteDocument,
+  PageDescriptor,
+  PaperTheme,
+  TextBoxItem,
+  VectorStroke,
+} from '../types';
 import { renderDryHighlighterLayer, renderDryPenLayer, resolveStrokeColor } from './canvasRenderer';
 import { drawPaperTemplateCanvas } from './paperTemplate';
 import { buildVectorPdfBytes } from './pdfVectorBuilder';
 import { createId, quireStorage } from './storage';
 import { pdfEngine } from './pdfEngine';
 import { mergeNoteVersions } from './syncEngine';
+import { computeBBox } from './inkMath';
 import { logDiagnostic } from './diagnostics';
 import type { ExportWorkerRequest, ExportWorkerResponse } from '../workers/export.worker';
 
@@ -400,6 +411,142 @@ function withFreshPageIds(note: NoteDocument, mustRename: (pageId: string) => bo
   return { ...note, pages, strokesByPage, textBoxesByPage, imagesByPage };
 }
 
+type Loose = Record<string, unknown>;
+const isObj = (v: unknown): v is Loose => typeof v === 'object' && v !== null && !Array.isArray(v);
+const objs = (v: unknown): Loose[] => (Array.isArray(v) ? v.filter(isObj) : []);
+const isId = (v: unknown): v is string => typeof v === 'string' && v.length > 0;
+const num = (v: unknown, fallback: number): number =>
+  typeof v === 'number' && Number.isFinite(v) ? v : fallback;
+const str = (v: unknown, fallback: string): string => (typeof v === 'string' ? v : fallback);
+const oneOf = <T>(v: unknown, allowed: readonly T[], fallback: T): T =>
+  allowed.includes(v as T) ? (v as T) : fallback;
+
+/**
+ * Archives come from other devices, older versions and damaged files. A malformed note that
+ * reaches the database breaks the library on every launch, so fill in or drop bad parts here.
+ * Returns null when the entry is not recognizable as a note.
+ */
+function sanitizeImportedNote(raw: unknown): NoteDocument | null {
+  if (!isObj(raw) || !isId(raw.id)) return null;
+  const now = Date.now();
+  const seenPages = new Set<string>();
+  const pages: PageDescriptor[] = [];
+  for (const p of objs(raw.pages)) {
+    if (!isId(p.pageId) || seenPages.has(p.pageId)) continue;
+    seenPages.add(p.pageId);
+    const src: Loose = isObj(p.source) ? p.source : {};
+    pages.push({
+      ...(p as unknown as PageDescriptor),
+      orderKey: str(p.orderKey, String(1000 + pages.length)),
+      widthPt: num(p.widthPt, 0) > 0 ? (p.widthPt as number) : 612,
+      heightPt: num(p.heightPt, 0) > 0 ? (p.heightPt as number) : 792,
+      source:
+        src.kind === 'pdf' && isId(src.blobKey)
+          ? {
+              kind: 'pdf',
+              blobKey: src.blobKey,
+              pdfPageNumber: Math.max(1, Math.round(num(src.pdfPageNumber, 1))),
+              rotation: oneOf(src.rotation, [0, 90, 180, 270] as const, 0),
+              fileName: str(src.fileName, 'Document.pdf'),
+            }
+          : {
+              kind: 'template',
+              template: oneOf(src.template, ['blank', 'lined', 'grid', 'dotted'] as const, 'blank'),
+              theme: oneOf(src.theme, ['light', 'cream', 'dark'] as const, 'light'),
+            },
+    });
+  }
+  if (pages.length === 0) return null;
+
+  const strokesByPage: NoteDocument['strokesByPage'] = {};
+  const textBoxesByPage: NoteDocument['textBoxesByPage'] = {};
+  const imagesByPage: NoteDocument['imagesByPage'] = {};
+  const rawStrokes: Loose = isObj(raw.strokesByPage) ? raw.strokesByPage : {};
+  const rawBoxes: Loose = isObj(raw.textBoxesByPage) ? raw.textBoxesByPage : {};
+  const rawImages: Loose = isObj(raw.imagesByPage) ? raw.imagesByPage : {};
+  for (const { pageId } of pages) {
+    strokesByPage[pageId] = objs(rawStrokes[pageId]).flatMap((s) => {
+      const points = (objs(s.points) as unknown as VectorStroke['points']).filter(
+        (pt) => Number.isFinite(pt.x) && Number.isFinite(pt.y)
+      );
+      if (!isId(s.id) || points.length === 0) return [];
+      const b = s.bbox as Partial<VectorStroke['bbox']> | undefined;
+      const bboxOk = [b?.minX, b?.minY, b?.maxX, b?.maxY].every((n) => Number.isFinite(n));
+      return [
+        {
+          ...(s as unknown as VectorStroke),
+          pageId,
+          tool: oneOf(s.tool, ['pen', 'highlighter'] as const, 'pen'),
+          color: str(s.color, '#1a1a1a'),
+          width: num(s.width, 0) > 0 ? (s.width as number) : 2,
+          points,
+          bbox: bboxOk ? (b as VectorStroke['bbox']) : computeBBox(points),
+        },
+      ];
+    });
+    textBoxesByPage[pageId] = objs(rawBoxes[pageId])
+      .filter((b) => isId(b.id) && typeof b.plainText === 'string')
+      .map((b) => ({
+        ...(b as unknown as TextBoxItem),
+        pageId,
+        x: num(b.x, 0),
+        y: num(b.y, 0),
+        width: num(b.width, 240),
+        height: num(b.height, 40),
+        fontSize: num(b.fontSize, 0) > 0 ? (b.fontSize as number) : 16,
+        color: str(b.color, '#1a1a1a'),
+      }));
+    imagesByPage[pageId] = objs(rawImages[pageId])
+      .filter((i) => isId(i.id) && isId(i.blobKey))
+      .map((i) => {
+        const crop: Loose = isObj(i.crop) ? i.crop : {};
+        return {
+          ...(i as unknown as ImageItem),
+          pageId,
+          x: num(i.x, 0),
+          y: num(i.y, 0),
+          width: num(i.width, 0) > 0 ? (i.width as number) : 200,
+          height: num(i.height, 0) > 0 ? (i.height as number) : 200,
+          rotation: num(i.rotation, 0),
+          crop: { x: num(crop.x, 0), y: num(crop.y, 0), w: num(crop.w, 1), h: num(crop.h, 1) },
+        };
+      });
+  }
+
+  const hlc: Loose = isObj(raw.hlc) ? raw.hlc : {};
+  const updatedAt = num(raw.updatedAt, now);
+  return {
+    ...(raw as unknown as NoteDocument),
+    title: str(raw.title, 'Untitled'),
+    folderId: isId(raw.folderId) ? raw.folderId : null,
+    tags: Array.isArray(raw.tags) ? raw.tags.filter((t): t is string => typeof t === 'string') : [],
+    isFavorite: Boolean(raw.isFavorite),
+    scrollDirection: oneOf(raw.scrollDirection, ['vertical', 'horizontal'] as const, 'vertical'),
+    createdAt: num(raw.createdAt, updatedAt),
+    updatedAt,
+    deletedAt: num(raw.deletedAt, 0) || null,
+    pages,
+    strokesByPage,
+    textBoxesByPage,
+    imagesByPage,
+    audioSessions: objs(raw.audioSessions)
+      .filter((a) => isId(a.id) && isId(a.blobKey))
+      .map((a) => ({
+        ...(a as unknown as AudioSession),
+        name: str(a.name, 'Recording'),
+        createdAt: num(a.createdAt, updatedAt),
+        durationMs: num(a.durationMs, 0),
+        mimeType: str(a.mimeType, 'audio/mp4'),
+        segments: objs(a.segments) as unknown as AudioSession['segments'],
+      })),
+    hlc: {
+      ts: num(hlc.ts, updatedAt),
+      counter: num(hlc.counter, 0),
+      deviceId: str(hlc.deviceId, 'unknown'),
+    },
+  };
+}
+
 /**
  * Restores either a single-note `.quire` or Full-Library `.quire` archive with HLC
  * conflict-safe merging (never silently overwriting divergent local ink).
@@ -438,31 +585,49 @@ export async function importQuireArchive(
     }
   }
 
+  // Validate everything before the first write so a bad archive never half-imports
+  if (!isObj(manifest)) throw new Error('Invalid .quire archive: unreadable manifest.json');
+  const isLibrary = manifest.kind === 'quire-library-backup';
+  const rawNotes: unknown[] =
+    isLibrary && Array.isArray(manifest.notes) ? manifest.notes : manifest.note ? [manifest.note] : [];
+  const incomingNotes = rawNotes
+    .map(sanitizeImportedNote)
+    .filter((n): n is NoteDocument => n !== null);
+  if (incomingNotes.length < rawNotes.length) {
+    logDiagnostic(
+      'error',
+      'import',
+      `Skipped ${rawNotes.length - incomingNotes.length} unreadable note(s) in .quire archive`
+    );
+  }
+  const incomingFolders: Folder[] = objs(manifest.folders)
+    .filter((f) => isId(f.id))
+    .map((f) => ({
+      id: f.id as string,
+      name: str(f.name, 'Folder'),
+      parentId: isId(f.parentId) ? f.parentId : null,
+      color: str(f.color, '#c85a32'),
+      createdAt: num(f.createdAt, Date.now()),
+      deletedAt: num(f.deletedAt, 0) || null,
+    }));
+  if (incomingNotes.length === 0 && !(isLibrary && rawNotes.length === 0 && incomingFolders.length > 0)) {
+    throw new Error('Invalid .quire archive: contains no notes');
+  }
+
   for (const [key, data] of Object.entries(blobs)) {
     await quireStorage.saveBlob(key, data);
   }
 
   const importedFolders: Folder[] = [];
-  if (Array.isArray(manifest.folders)) {
+  if (incomingFolders.length > 0) {
     const existingFolders = await quireStorage.loadAllFolders();
     const existingIds = new Set(existingFolders.map((f) => f.id));
-    for (const f of manifest.folders) {
+    for (const f of incomingFolders) {
       if (!existingIds.has(f.id)) {
         await quireStorage.saveFolder(f);
         importedFolders.push(f);
       }
     }
-  }
-
-  const incomingNotes: NoteDocument[] =
-    manifest.kind === 'quire-library-backup' && Array.isArray(manifest.notes)
-      ? manifest.notes
-      : manifest.note
-      ? [manifest.note]
-      : [];
-
-  if (incomingNotes.length === 0) {
-    throw new Error('Invalid .quire archive: contains no notes');
   }
 
   const importedNotes: NoteDocument[] = [];
@@ -495,7 +660,7 @@ export async function importQuireArchive(
   }
 
   return {
-    kind: manifest.kind === 'quire-library-backup' ? 'full-library' : 'single-note',
+    kind: isLibrary ? 'full-library' : 'single-note',
     importedNotes,
     conflictCopies,
     importedFolders,
