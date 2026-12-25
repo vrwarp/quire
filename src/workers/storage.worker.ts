@@ -65,6 +65,10 @@ let thumbsDir: FileSystemDirectoryHandle | null = null;
 // Open SyncAccessHandles for active streaming audio appends (closed cleanly on pause/finalize)
 const openAudioHandles = new Map<string, { handle: SyncHandle; offset: number }>();
 
+// Blobs written or read since launch. A blob is stored before the note that references it is saved,
+// and undo can bring back an image that no saved note references: GC must leave these alone.
+const sessionBlobKeys = new Set<string>();
+
 async function ensureOpfsDirs(): Promise<void> {
   if (quireRootDir && pagesDir && walDir && blobsDir && thumbsDir) return;
   const root = await navigator.storage.getDirectory();
@@ -418,6 +422,25 @@ async function savePagePayload(
   }
 }
 
+/** Lets the next GC reclaim the blobs of a note that is about to be deleted for good. */
+async function releaseSessionBlobs(noteId: string): Promise<void> {
+  if (sessionBlobKeys.size === 0) return;
+  const row = db.selectObject('SELECT pages_json, audio_sessions_json FROM notes WHERE id = ?', [
+    noteId,
+  ]);
+  if (!row) return;
+  try {
+    const pages = JSON.parse(String(row.pages_json || '[]')) as PageDescriptor[];
+    const audioSessions = JSON.parse(String(row.audio_sessions_json || '[]')) as AudioSession[];
+    for (const k of collectBlobKeysFromNote(pages, audioSessions)) sessionBlobKeys.delete(k);
+    for (const p of pages) {
+      for (const img of (await loadPagePayload(p.pageId)).images) sessionBlobKeys.delete(img.blobKey);
+    }
+  } catch {
+    // Unreadable note: its blobs stay until a later launch
+  }
+}
+
 async function runBlobGc(): Promise<number> {
   await ensureOpfsDirs();
   const allNoteRows: Array<Record<string, unknown>> = db.selectObjects(
@@ -441,7 +464,11 @@ async function runBlobGc(): Promise<number> {
   const tracked: Array<{ blob_key: string }> = db.selectObjects('SELECT blob_key FROM blob_refs');
   let purged = 0;
   for (const row of tracked) {
-    if (!liveKeys.has(row.blob_key)) {
+    if (
+      !liveKeys.has(row.blob_key) &&
+      !sessionBlobKeys.has(row.blob_key) &&
+      !openAudioHandles.has(row.blob_key)
+    ) {
       await deleteOpfsFile(blobsDir!, row.blob_key);
       db.exec({ sql: 'DELETE FROM blob_refs WHERE blob_key = ?', bind: [row.blob_key] });
       purged++;
@@ -735,6 +762,7 @@ async function handleRpc(method: string, params: Record<string, unknown> = {}): 
     case 'hardDeleteNote': {
       const noteId = String(params.noteId);
       const skipGc = Boolean(params.skipGc);
+      await releaseSessionBlobs(noteId);
       const pageRows: Array<{ page_id: string }> = db.selectObjects(
         'SELECT page_id FROM page_index WHERE note_id = ?',
         [noteId]
@@ -786,6 +814,7 @@ async function handleRpc(method: string, params: Record<string, unknown> = {}): 
       await ensureOpfsDirs();
       const key = String(params.key);
       const data = params.data as Uint8Array;
+      sessionBlobKeys.add(key);
       await writeOpfsSync(blobsDir!, key, data);
       db.exec({
         sql: `INSERT INTO blob_refs(blob_key, ref_count, byte_size)
@@ -800,6 +829,7 @@ async function handleRpc(method: string, params: Record<string, unknown> = {}): 
       await ensureOpfsDirs();
       const key = String(params.key);
       const chunk = params.data as Uint8Array;
+      sessionBlobKeys.add(key);
       let entry = openAudioHandles.get(key);
       if (!entry) {
         const fh = (await blobsDir!.getFileHandle(sanitizeFileKey(key), {
@@ -835,6 +865,7 @@ async function handleRpc(method: string, params: Record<string, unknown> = {}): 
     case 'loadBlob': {
       await ensureOpfsDirs();
       const key = String(params.key);
+      sessionBlobKeys.add(key);
       // If currently open for streaming, flush and read from its handle
       const open = openAudioHandles.get(key);
       if (open) {

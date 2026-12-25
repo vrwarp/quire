@@ -283,3 +283,21 @@ describe('storage worker: saveNote', () => {
     expect(await strokeIds('n1', 'p2')).toEqual(['b']);
   });
 });
+
+describe('storage worker: blob GC and permanent deletion', () => {
+  const withImage = (pageId: string, blobKey: string): PagePayload => ({
+    ...page(pageId, 'a'),
+    images: [
+      { id: 'i', pageId, blobKey, x: 0, y: 0, width: 1, height: 1, rotation: 0, crop: { x: 0, y: 0, w: 1, h: 1 } },
+    ],
+  });
+
+  it('keeps a blob whose note has not been saved yet while another note is deleted', async () => {
+    await rpc('saveBlob', { key: 'img_trash', data: new Uint8Array([9]) });
+    await rpc('saveNote', { note: note('trash', [withImage('t1', 'img_trash')]) });
+    await rpc('saveBlob', { key: 'img_new', data: new Uint8Array([1, 2, 3]) });
+    await rpc('hardDeleteNote', { noteId: 'trash' });
+    expect(await rpc('loadBlob', { key: 'img_new' })).toEqual(new Uint8Array([1, 2, 3]));
+    expect(quireDir('blobs').files.has('img_trash')).toBe(false);
+  });
+});
