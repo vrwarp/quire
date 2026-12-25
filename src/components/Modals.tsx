@@ -706,6 +706,7 @@ export function SettingsModal({
   const [restoreError, setRestoreError] = useState<string | null>(null);
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   const [traceBusy, setTraceBusy] = useState(false);
+  const [traceError, setTraceError] = useState<string | null>(null);
   const [traceStats, setTraceStats] = useState<InputRecorderStats | null>(null);
   const [showDiag, setShowDiag] = useState(false);
   const diagEntries = showDiag ? getDiagnostics() : [];
@@ -762,12 +763,16 @@ export function SettingsModal({
 
   const handleDownloadInputTrace = async () => {
     setTraceBusy(true);
+    setTraceError(null);
     try {
       const res = await inputTraceRecorder.exportTrace(
         { fingerDrawMode: settings.fingerDrawMode },
         true
       );
-      if (!res) return;
+      if (!res) {
+        setTraceError('The trace could not be read. Please try again.');
+        return;
+      }
       const url = URL.createObjectURL(res.blob);
       const a = document.createElement('a');
       a.href = url;
@@ -778,6 +783,8 @@ export function SettingsModal({
       window.setTimeout(() => URL.revokeObjectURL(url), DOWNLOAD_URL_TTL_MS);
       const nextStats = await inputTraceRecorder.getStats();
       if (nextStats) setTraceStats(nextStats);
+    } catch (err) {
+      setTraceError(`The trace could not be exported: ${(err as Error).message}`);
     } finally {
       setTraceBusy(false);
     }
@@ -1219,6 +1226,11 @@ export function SettingsModal({
                   Clear Trace
                 </button>
               </div>
+              {traceError && (
+                <p role="alert" style={{ margin: 0, fontSize: '12px', color: 'var(--danger)' }}>
+                  {traceError}
+                </p>
+              )}
             </div>
 
             <div style={{ display: 'flex', gap: '6px', alignItems: 'center' }}>
