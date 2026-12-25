@@ -131,7 +131,7 @@ export function createNewNote(
   };
 }
 
-export function noteToSummary(note: NoteDocument): NoteSummary {
+export function noteToSummary(note: NoteSummary): NoteSummary {
   return {
     id: note.id,
     title: note.title,
@@ -146,6 +146,22 @@ export function noteToSummary(note: NoteDocument): NoteSummary {
     audioSessions: note.audioSessions,
     hlc: note.hlc,
   };
+}
+
+/**
+ * Copy of a note holding only the given pages' content: postMessage deep-clones every stroke
+ * point on the main thread, and the worker reads nothing else when dirtyPageIds is set.
+ */
+export function pickDirtyPages(note: NoteDocument, pageIds: Iterable<string>): NoteDocument {
+  const strokesByPage: NoteDocument['strokesByPage'] = {};
+  const textBoxesByPage: NoteDocument['textBoxesByPage'] = {};
+  const imagesByPage: NoteDocument['imagesByPage'] = {};
+  for (const id of pageIds) {
+    if (note.strokesByPage[id]) strokesByPage[id] = note.strokesByPage[id];
+    if (note.textBoxesByPage[id]) textBoxesByPage[id] = note.textBoxesByPage[id];
+    if (note.imagesByPage[id]) imagesByPage[id] = note.imagesByPage[id];
+  }
+  return { ...noteToSummary(note), strokesByPage, textBoxesByPage, imagesByPage };
 }
 
 export function normalizeLoadedSettings(stored: Record<string, unknown> | null | undefined): AppSettings {
@@ -604,7 +620,10 @@ class QuireStorage {
   async saveNote(note: NoteDocument, dirtyPageIds?: string[]): Promise<void> {
     await this.init();
     if (this.backend === 'sqlite-opfs') {
-      await this.callWorker('saveNote', { note, dirtyPageIds });
+      await this.callWorker('saveNote', {
+        note: dirtyPageIds && dirtyPageIds.length > 0 ? pickDirtyPages(note, dirtyPageIds) : note,
+        dirtyPageIds,
+      });
       return;
     }
     const db = await this.openLegacyDB();
@@ -619,7 +638,8 @@ class QuireStorage {
   async saveNoteMetadata(summary: NoteSummary): Promise<void> {
     await this.init();
     if (this.backend === 'sqlite-opfs') {
-      await this.callWorker('saveNoteMetadata', { summary });
+      // Callers may hand over a full NoteDocument: never clone its ink for a metadata write
+      await this.callWorker('saveNoteMetadata', { summary: noteToSummary(summary) });
       return;
     }
     const existing = await this.loadNote(summary.id);
