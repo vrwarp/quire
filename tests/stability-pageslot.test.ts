@@ -360,11 +360,17 @@ describe('PageSlot PDF links', () => {
       { rectPt, url: 'https://example.org/' },
       { rectPt, url: 'javascript:alert(1)' },
       { rectPt, destPageNumber: 2 },
+      { rectPt, url: 'facetime:someone@example.com' },
     ]);
     await show({});
     await act(async () => {});
     const hrefs = [...host.querySelectorAll('a')].map((a) => a.getAttribute('href'));
-    expect(hrefs).toEqual(['https://www.example.com/a', 'https://example.org/', '#']);
+    expect(hrefs).toEqual([
+      'https://www.example.com/a',
+      'https://example.org/',
+      '#',
+      'facetime:someone@example.com',
+    ]);
   });
 });
 

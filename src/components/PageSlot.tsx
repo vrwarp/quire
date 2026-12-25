@@ -41,7 +41,7 @@ function sameStrokeRefs(a: VectorStroke[], b: VectorStroke[]): boolean {
 function pdfLinkHref(url: string | undefined): string | undefined {
   const raw = url?.trim();
   if (!raw) return undefined;
-  if (/^(https?|mailto|tel):/i.test(raw)) return raw;
+  if (/^(https?|mailto|tel|sms|facetime|facetime-audio|ftps?|webcal|maps):/i.test(raw)) return raw;
   if (/^[a-z][a-z0-9+-]*:/i.test(raw)) return undefined;
   return `https://${raw.replace(/^\/+/, '')}`;
 }
