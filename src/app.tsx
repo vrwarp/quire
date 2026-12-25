@@ -176,8 +176,17 @@ export function App() {
     [saveQueue]
   );
 
+  // Bumped by every navigation, so a note that finishes loading late cannot replace a newer choice
+  const navigationSeqRef = useRef(0);
+  const shownNoteIdRef = useRef<string | null>(null);
+  if (shownNoteIdRef.current !== activeNoteId) {
+    shownNoteIdRef.current = activeNoteId;
+    navigationSeqRef.current++;
+  }
+
   const openNoteById = useCallback(
     async (noteId: string | null, pushHistory = true) => {
+      const seq = ++navigationSeqRef.current;
       flushPendingSaves();
       if (!noteId) {
         setActiveNoteId(null);
@@ -195,6 +204,7 @@ export function App() {
       }
 
       const loaded = await loadLatestNote(noteId);
+      if (seq !== navigationSeqRef.current) return;
       if (!loaded || loaded.deletedAt) {
         setActiveNoteId(null);
         setActiveNote(null);
@@ -268,8 +278,9 @@ export function App() {
       const hashNoteId = parseNoteIdFromHash();
       const targetId = hashNoteId ?? (loadedSettings.hasCompletedOnboarding ? loadedSettings.lastOpenedNoteId : null);
       if (targetId && loadedSummaries.some((n) => n.id === targetId && !n.deletedAt)) {
+        const seq = ++navigationSeqRef.current;
         const doc = await quireStorage.loadNote(targetId);
-        if (mounted && doc && !doc.deletedAt) {
+        if (mounted && seq === navigationSeqRef.current && doc && !doc.deletedAt) {
           setActiveNoteId(doc.id);
           setActiveNote(doc);
           setSidebarCollapsed(true);
