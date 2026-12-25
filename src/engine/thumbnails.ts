@@ -12,6 +12,12 @@ import { quireStorage } from './storage';
 const memoryThumbUrls = new Map<string, string>();
 const inFlightThumbs = new Map<string, Promise<string | null>>();
 
+/** Frees the backing store now: WebKit keeps detached canvases against its memory cap until GC. */
+function releaseCanvas(canvas: HTMLCanvasElement): void {
+  canvas.width = 0;
+  canvas.height = 0;
+}
+
 export function getCachedThumbUrl(pageId: string): string | null {
   return memoryThumbUrls.get(pageId) ?? null;
 }
@@ -85,12 +91,14 @@ export async function generateAndCacheThumbnail(
       ctx.drawImage(hlCanvas, 0, 0, w, h);
       ctx.restore();
     }
+    releaseCanvas(hlCanvas);
 
     const penCanvas = document.createElement('canvas');
     renderDryPenLayer(penCanvas, strokes, page.widthPt, page.heightPt, scale, paperTheme);
     if (penCanvas.width > 1) {
       ctx.drawImage(penCanvas, 0, 0, w, h);
     }
+    releaseCanvas(penCanvas);
   }
 
   if (textBoxes.length > 0) {
@@ -109,6 +117,7 @@ export async function generateAndCacheThumbnail(
   const blob = await new Promise<Blob | null>((resolve) => {
     canvas.toBlob((b) => resolve(b), 'image/webp', 0.78);
   });
+  releaseCanvas(canvas);
   if (!blob) return null;
 
   const bytes = new Uint8Array(await blob.arrayBuffer());
