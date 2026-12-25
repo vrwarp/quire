@@ -666,6 +666,15 @@ export function App() {
     }
   };
 
+  // Protected PDFs waiting for a password, oldest first; the head is the one being asked about
+  const passwordQueueRef = useRef<Array<{ file: File; bytes: Uint8Array }>>([]);
+  const unlockingFileRef = useRef<File | null>(null);
+  const closePasswordPrompt = () => {
+    passwordQueueRef.current.shift();
+    const next = passwordQueueRef.current[0];
+    setPasswordPrompt(next ? { ...next, errorMessage: null } : null);
+  };
+
   const handleImportFile = useCallback(
     async (file: File) => {
       const bytes = new Uint8Array(await file.arrayBuffer());
@@ -732,7 +741,10 @@ export function App() {
       } catch (err) {
         const msg = (err as Error).message ?? '';
         if (msg.toLowerCase().includes('password')) {
-          setPasswordPrompt({ file, bytes, errorMessage: null });
+          passwordQueueRef.current.push({ file, bytes });
+          if (passwordQueueRef.current.length === 1) {
+            setPasswordPrompt({ file, bytes, errorMessage: null });
+          }
         } else {
           logDiagnostic('error', 'import', `Failed to open PDF ${file.name}`, err);
           showToast(`Could not open PDF: ${msg}`);
@@ -1595,17 +1607,36 @@ export function App() {
 
       {passwordPrompt && (
         <PasswordModal
+          key={`${passwordPrompt.file.name}:${passwordPrompt.file.lastModified}`}
           fileName={passwordPrompt.file.name}
           errorMessage={passwordPrompt.errorMessage}
-          onCancel={() => setPasswordPrompt(null)}
+          onCancel={closePasswordPrompt}
           onSubmit={async (pw) => {
+            const { file, bytes } = passwordPrompt;
+            if (unlockingFileRef.current === file) return; // double tap would import it twice
+            unlockingFileRef.current = file;
+            const closeIfCurrent = () => {
+              if (passwordQueueRef.current[0]?.file === file) closePasswordPrompt();
+            };
             try {
-              await trackImport(finalizePdfImport(passwordPrompt.bytes, passwordPrompt.file.name, pw));
-              setPasswordPrompt(null);
-            } catch {
-              setPasswordPrompt((prev) =>
-                prev ? { ...prev, errorMessage: 'Incorrect PDF password. Please try again.' } : null
-              );
+              await trackImport(finalizePdfImport(bytes, file.name, pw));
+              closeIfCurrent();
+            } catch (err) {
+              const msg = (err as Error).message ?? '';
+              if (msg.toLowerCase().includes('password')) {
+                setPasswordPrompt((prev) =>
+                  prev?.file === file
+                    ? { ...prev, errorMessage: 'Incorrect PDF password. Please try again.' }
+                    : prev
+                );
+              } else {
+                // Not a password problem (storage full, worker failure): retrying cannot help
+                logDiagnostic('error', 'import', `Failed to import unlocked PDF ${file.name}`, err);
+                closeIfCurrent();
+                showToast(`Could not import PDF: ${msg}`);
+              }
+            } finally {
+              if (unlockingFileRef.current === file) unlockingFileRef.current = null;
             }
           }}
         />

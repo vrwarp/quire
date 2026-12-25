@@ -98,9 +98,10 @@ beforeEach(() => {
   });
 });
 
-afterEach(() => {
+afterEach(async () => {
   render(null, root);
   root.remove();
+  await settle(60); // let Preact run effect cleanups before jsdom goes away
 });
 
 describe('App library stability', () => {
@@ -235,5 +236,56 @@ describe('App library stability', () => {
     (root.querySelector('#btn-confirm-action') as HTMLButtonElement).click();
     await settle();
     expect(db.get(note.id)!.pages.map((p) => p.pageId)).toEqual([p1.pageId, p3.pageId]);
+  });
+
+  const submitPassword = () =>
+    root.querySelector('form')!.dispatchEvent(new Event('submit', { bubbles: true, cancelable: true }));
+  const needsPassword = () => Promise.reject(new Error('PDF is password-protected'));
+  const importedPdf = (blobKey: string) => ({
+    blobKey,
+    pages: [createBlankPage('blank', 'light')],
+    pageCount: 1,
+    wasEncryptedUnlocked: true,
+  });
+
+  it('asks for the password of every protected PDF that was opened together', async () => {
+    await mount();
+    pdf.importPdfBytes.mockImplementation(needsPassword);
+    pick(fileOf('one.pdf'));
+    pick(fileOf('two.pdf'));
+    await settle(40);
+    expect(root.querySelector('strong')!.textContent).toBe('one.pdf');
+    button('Cancel').click();
+    await settle();
+    expect(root.querySelector('strong')!.textContent).toBe('two.pdf');
+    button('Cancel').click();
+    await settle();
+    expect(root.querySelector('#input-pdf-password')).toBeNull();
+  });
+
+  it('imports an unlocked PDF once and does not blame the password for other failures', async () => {
+    await mount();
+    pdf.importPdfBytes.mockImplementation(needsPassword);
+    pick(fileOf('one.pdf'));
+    await settle(40);
+    pdf.importPdfBytes.mockClear();
+    pdf.importPdfBytes.mockImplementation(async () => {
+      await settle(10);
+      return importedPdf('b1');
+    });
+    submitPassword();
+    submitPassword();
+    await settle(60);
+    expect(db.size).toBe(1);
+
+    pdf.importPdfBytes.mockImplementation(needsPassword);
+    void editor.props!.onBackToLibrary();
+    pick(fileOf('two.pdf'));
+    await settle(40);
+    pdf.importPdfBytes.mockImplementation(() => Promise.reject(new Error('QuotaExceededError')));
+    submitPassword();
+    await settle(40);
+    expect(root.querySelector('#input-pdf-password')).toBeNull();
+    expect(root.querySelector('.toast-banner')!.textContent).toContain('QuotaExceededError');
   });
 });
