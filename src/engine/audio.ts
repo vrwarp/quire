@@ -357,10 +357,14 @@ export class AudioSyncRecorder {
     this.stream = null;
     await this.releaseWakeLock();
 
-    await this.pendingFlushChain;
-    if (this.blobKey) {
+    const key = this.blobKey;
+    if (key) {
+      // Drain on the chain: a chunk arriving late (stop event timed out) starts its own drain, and
+      // two drains side by side would append one chunk twice and drop the next
+      const drained = this.pendingFlushChain.then(() => this.drainPendingChunks(key));
+      this.pendingFlushChain = drained.catch(() => {});
       try {
-        await this.drainPendingChunks(this.blobKey);
+        await drained;
       } catch (err) {
         // Keep the unsaved chunks and stay stoppable, so that tapping Stop again retries them
         this.isStopping = false;
@@ -370,7 +374,7 @@ export class AudioSyncRecorder {
         throw err;
       }
       try {
-        await quireStorage.finalizeBlobStream(this.blobKey);
+        await quireStorage.finalizeBlobStream(key);
       } catch (err) {
         // Every chunk was already flushed when it was appended; only closing the handle failed
         logDiagnostic('error', 'audio', 'Failed to close the audio stream', err);
