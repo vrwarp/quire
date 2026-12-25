@@ -834,7 +834,12 @@ class QuireStorage {
     const cutoff = Date.now() - 30 * 24 * 60 * 60 * 1000;
     const expired = all.filter((n) => n.deletedAt && n.deletedAt < cutoff);
     for (const n of expired) {
-      await this.hardDeleteNote(n.id);
+      try {
+        await this.hardDeleteNote(n.id);
+      } catch (err) {
+        // Purging needs free disk space too; it must not stop the library from loading
+        logDiagnostic('warn', 'storage', 'Could not purge expired note; will retry next load', err);
+      }
     }
     return all.filter((n) => !n.deletedAt || n.deletedAt >= cutoff);
   }

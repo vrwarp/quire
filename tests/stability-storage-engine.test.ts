@@ -312,4 +312,13 @@ describe('IndexedDB fallback', () => {
     ]);
     expect((idb.stores.notes.get('n1') as NoteDocument).title).toBe('new');
   }, 1500);
+
+  it('still loads the library when purging an expired note fails', async () => {
+    const idb = useFallback();
+    const { quireStorage } = await freshStorage();
+    idb.stores.notes.set('gone', { ...makeNote('gone'), deletedAt: 1 });
+    idb.stores.notes.set('kept', makeNote('kept'));
+    idb.abortNextWrite = true;
+    expect((await quireStorage.loadNoteSummaries()).map((n) => n.id)).toEqual(['kept']);
+  }, 1500);
 });
