@@ -2315,6 +2315,11 @@ export function NoteEditor({
       audioElRef.current.pause();
       audioElRef.current.src = '';
       delete audioElRef.current.dataset.sessionId;
+      // Otherwise the deleted recording's bytes stay in memory until the editor closes.
+      if (audioObjectUrlRef.current) {
+        URL.revokeObjectURL(audioObjectUrlRef.current);
+        audioObjectUrlRef.current = null;
+      }
       setIsPlaying(false);
     }
     const remaining = noteRef.current.audioSessions.filter((s) => s.id !== sessionId);
@@ -2358,7 +2363,8 @@ export function NoteEditor({
       if (audioObjectUrlRef.current) {
         URL.revokeObjectURL(audioObjectUrlRef.current);
       }
-      const url = URL.createObjectURL(new Blob([new Uint8Array(bytes)], { type: session.mimeType }));
+      // No intermediate copy: an hour-long recording is tens of MB.
+      const url = URL.createObjectURL(new Blob([bytes as BlobPart], { type: session.mimeType }));
       audioObjectUrlRef.current = url;
       el.src = url;
       el.dataset.sessionId = sessionId;
