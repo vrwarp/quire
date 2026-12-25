@@ -11,6 +11,7 @@ import {
   Star,
   Trash2,
 } from 'lucide-preact';
+import { memo } from 'preact/compat';
 import type {
   AppSettings,
   Folder,
@@ -831,8 +832,18 @@ export function App() {
     });
   }, [hydrated, handleImportFile]);
 
+  // Latest-value refs so the callbacks handed to memoised children can stay referentially stable
+  const folderListRef = useRef(folders);
+  folderListRef.current = folders;
+  const libraryFilterRef = useRef(filter);
+  libraryFilterRef.current = filter;
+  const createNoteRef = useRef(handleCreateNote);
+  createNoteRef.current = handleCreateNote;
+
+  const handleNewNote = useCallback(() => createNoteRef.current(), []);
+
   // Folder CRUD (FR-ORG-02) with recursive subfolder deletion
-  const handleCreateFolder = (name: string, parentId: string | null, color: string) => {
+  const handleCreateFolder = useCallback((name: string, parentId: string | null, color: string) => {
     const folder: Folder = {
       id: createId('fld'),
       name,
@@ -844,22 +855,25 @@ export function App() {
     setFolders((prev) => [...prev, folder]);
     void quireStorage.saveFolder(folder);
     showToast(`Created folder "${name}"`);
-  };
+  }, [showToast]);
 
-  const handleRenameFolder = (folderId: string, newName: string) => {
-    const target = folders.find((f) => f.id === folderId);
+  const handleRenameFolder = useCallback((folderId: string, newName: string) => {
+    const target = folderListRef.current.find((f) => f.id === folderId);
     if (!target) return;
     const updated = { ...target, name: newName };
     setFolders((prev) => prev.map((f) => (f.id === folderId ? updated : f)));
     void quireStorage.saveFolder(updated);
     showToast(`Renamed folder to "${newName}"`);
-  };
+  }, [showToast]);
 
-  const handleDeleteFolder = (folderId: string) => {
-    const target = folders.find((f) => f.id === folderId);
+  const handleDeleteFolder = useCallback((folderId: string) => {
+    const folderList = folderListRef.current;
+    const target = folderList.find((f) => f.id === folderId);
     if (!target) return;
-    const allIds = new Set(getDescendantFolderIds(folderId, folders));
-    const affectedNotes = activeNotes.filter((n) => n.folderId && allIds.has(n.folderId));
+    const allIds = new Set(getDescendantFolderIds(folderId, folderList));
+    const affectedNotes = noteSummariesRef.current.filter(
+      (n) => !n.deletedAt && n.folderId && allIds.has(n.folderId)
+    );
     const subCount = allIds.size - 1;
 
     setConfirmDialog({
@@ -870,10 +884,21 @@ export function App() {
       confirmLabel: 'Delete Folder',
       onConfirm: () => {
         const now = Date.now();
-        affectedNotes.forEach((n) => persistSummaryOnly({ ...n, deletedAt: now }));
+        // One state pass for the whole folder: persistSummaryOnly per note is O(all notes) each time
+        const trashed = new Map<string, NoteSummary>();
+        for (const n of affectedNotes) {
+          trashed.set(n.id, { ...n, deletedAt: now, hlc: tickHLC(n.hlc) });
+        }
+        if (trashed.size > 0) {
+          setNoteSummaries((prev) => prev.map((n) => trashed.get(n.id) ?? n));
+          const openNoteUpdate = trashed.get(activeNoteRef.current?.id ?? '');
+          if (openNoteUpdate) setActiveNote((prev) => (prev ? { ...prev, ...openNoteUpdate } : prev));
+          trashed.forEach((n) => void quireStorage.saveNoteMetadata(n));
+        }
         setFolders((prev) => prev.filter((f) => !allIds.has(f.id)));
         allIds.forEach((fid) => void quireStorage.deleteFolder(fid));
-        if (filter.kind === 'folder' && allIds.has(filter.folderId)) {
+        const currentFilter = libraryFilterRef.current;
+        if (currentFilter.kind === 'folder' && allIds.has(currentFilter.folderId)) {
           setFilter({ kind: 'all' });
         }
         setConfirmDialog(null);
@@ -882,14 +907,24 @@ export function App() {
         );
       },
     });
-  };
+  }, [showToast]);
+
+  // Page order and templates live in the note's metadata row, which every save writes. Naming one page
+  // as dirty avoids re-encoding and rewriting the .qbin of every inked page in the note. If an earlier
+  // edit is still waiting to be saved, fall back to a full save so that it cannot be dropped.
+  const pagesOnlyDirtyIds = useCallback(
+    (noteId: string, pageId: string | undefined) =>
+      pageId && !pendingSavesRef.current.has(noteId) ? [pageId] : undefined,
+    []
+  );
 
   // Page Manager actions (FR-PDF-04, FR-INK-07)
-  const handleInsertPageAfter = (
+  const handleInsertPageAfter = useCallback((
     index: number,
     template: PaperTemplate,
     theme: PaperTheme
   ) => {
+    const activeNote = activeNoteRef.current;
     if (!activeNote) return;
     const prevKey = activeNote.pages[index]?.orderKey ?? null;
     const nextKey = activeNote.pages[index + 1]?.orderKey ?? null;
@@ -909,9 +944,10 @@ export function App() {
       true
     );
     showToast(`Inserted ${template} page after Page ${index + 1}`);
-  };
+  }, [persistNote, showToast]);
 
-  const handleDuplicatePage = (index: number) => {
+  const handleDuplicatePage = useCallback((index: number) => {
+    const activeNote = activeNoteRef.current;
     if (!activeNote) return;
     const src = activeNote.pages[index];
     if (!src) return;
@@ -956,17 +992,23 @@ export function App() {
       [copyId],
       true
     );
-  };
+  }, [persistNote]);
 
-  const handleMovePage = (fromIndex: number, toIndex: number) => {
+  const handleMovePage = useCallback((fromIndex: number, toIndex: number) => {
+    const activeNote = activeNoteRef.current;
     if (!activeNote || toIndex < 0 || toIndex >= activeNote.pages.length) return;
     const nextPages = [...activeNote.pages];
     const [moved] = nextPages.splice(fromIndex, 1);
     nextPages.splice(toIndex, 0, moved);
-    persistNote({ ...activeNote, updatedAt: Date.now(), pages: nextPages }, undefined, true);
-  };
+    persistNote(
+      { ...activeNote, updatedAt: Date.now(), pages: nextPages },
+      pagesOnlyDirtyIds(activeNote.id, moved?.pageId),
+      true
+    );
+  }, [persistNote, pagesOnlyDirtyIds]);
 
-  const handleDeletePage = (index: number) => {
+  const handleDeletePage = useCallback((index: number) => {
+    const activeNote = activeNoteRef.current;
     if (!activeNote || activeNote.pages.length <= 1) return;
     setConfirmDialog({
       title: `Delete Page ${index + 1}?`,
@@ -976,18 +1018,23 @@ export function App() {
         const cur = activeNoteRef.current;
         if (!cur || cur.pages.length <= 1) return;
         const nextPages = cur.pages.filter((_, i) => i !== index);
-        persistNote({ ...cur, updatedAt: Date.now(), pages: nextPages }, undefined, true);
+        persistNote(
+          { ...cur, updatedAt: Date.now(), pages: nextPages },
+          pagesOnlyDirtyIds(cur.id, nextPages[Math.min(index, nextPages.length - 1)]?.pageId),
+          true
+        );
         setConfirmDialog(null);
       },
     });
-  };
+  }, [persistNote, pagesOnlyDirtyIds]);
 
-  const handleChangePageTemplate = (
+  const handleChangePageTemplate = useCallback((
     index: number,
     template: PaperTemplate,
     theme: PaperTheme,
     applyToAll: boolean
   ) => {
+    const activeNote = activeNoteRef.current;
     if (!activeNote) return;
     const nextPages = activeNote.pages.map((p, i) => {
       if (!applyToAll && i !== index) return p;
@@ -997,13 +1044,17 @@ export function App() {
         source: { kind: 'template' as const, template, theme },
       };
     });
-    persistNote({ ...activeNote, updatedAt: Date.now(), pages: nextPages }, undefined, true);
+    persistNote(
+      { ...activeNote, updatedAt: Date.now(), pages: nextPages },
+      pagesOnlyDirtyIds(activeNote.id, nextPages[index]?.pageId),
+      true
+    );
     showToast(
       applyToAll
         ? `Applied ${template} template to all template pages`
         : `Switched Page ${index + 1} to ${template} paper`
     );
-  };
+  }, [persistNote, pagesOnlyDirtyIds, showToast]);
 
   // Full-Library Backup / Restore & Chromium local-folder auto-backup
   const handleExportFullBackup = async (preferShare: boolean) => {
@@ -1076,7 +1127,11 @@ export function App() {
     return Date.now() - last > days * 24 * 60 * 60 * 1000;
   }, [settings.backup.reminderIntervalDays, settings.backup.lastBackupAt, activeNotes.length]);
 
-  const visibleLibraryNotes = useMemo(() => {
+  // While a note is open the grid is unmounted, but every stroke commit still replaces noteSummaries.
+  const libraryVisible = !activeNote;
+  // Sorted ahead of the search so that typing only filters: title sort is costly for thousands of notes
+  const sortedLibraryNotes = useMemo(() => {
+    if (!libraryVisible) return NO_NOTES;
     let base: NoteSummary[];
     if (filter.kind === 'trash') {
       base = noteSummaries.filter((n) => !!n.deletedAt);
@@ -1091,17 +1146,24 @@ export function App() {
       }
     }
 
-    const searched =
-      searchQuery.trim() && ftsMatchedIds
-        ? base.filter((n) => ftsMatchedIds.has(n.id))
-        : searchNotes(base, folders, searchQuery);
-
-    const sorted = [...searched].sort((a, b) => {
+    return [...base].sort((a, b) => {
       if (sortKey === 'title') return a.title.localeCompare(b.title);
       return b[sortKey] - a[sortKey];
     });
-    return filter.kind === 'recents' ? sorted.slice(0, 12) : sorted;
-  }, [noteSummaries, activeNotes, folders, filter, searchQuery, ftsMatchedIds, sortKey]);
+  }, [libraryVisible, noteSummaries, activeNotes, filter, sortKey]);
+
+  const visibleLibraryNotes = useMemo(() => {
+    const searched =
+      searchQuery.trim() && ftsMatchedIds
+        ? sortedLibraryNotes.filter((n) => ftsMatchedIds.has(n.id))
+        : searchNotes(sortedLibraryNotes, folders, searchQuery);
+    return filter.kind === 'recents' ? searched.slice(0, 12) : searched;
+  }, [sortedLibraryNotes, folders, filter, searchQuery, ftsMatchedIds]);
+
+  const sidebarNotesRef = useRef(noteSummaries);
+  if (!sameSidebarNotes(sidebarNotesRef.current, noteSummaries)) {
+    sidebarNotesRef.current = noteSummaries;
+  }
 
   const filterTitle = useMemo(() => {
     switch (filter.kind) {
@@ -1121,7 +1183,10 @@ export function App() {
   }, [filter, folders]);
 
   const recordingNoteTitle = useMemo(
-    () => noteSummaries.find((n) => n.id === recordingNoteId)?.title ?? 'Note',
+    () =>
+      recordingNoteId
+        ? noteSummaries.find((n) => n.id === recordingNoteId)?.title ?? 'Note'
+        : 'Note',
     [noteSummaries, recordingNoteId]
   );
 
@@ -1148,6 +1213,95 @@ export function App() {
     }
   }, [showToast]);
 
+  const handleCycleTheme = useCallback(() => {
+    const next = nextThemeMode(settingsRef.current.themeMode);
+    updateSettings({ ...settingsRef.current, themeMode: next });
+    showToast(`Appearance: ${next === 'system' ? 'System' : next === 'light' ? 'Light' : 'Dark'}`);
+  }, [updateSettings, showToast]);
+
+  const handleSelectFilter = useCallback(
+    (f: LibraryFilter) => {
+      setFilter(f);
+      void openNoteById(null);
+    },
+    [openNoteById]
+  );
+
+  const handleTriggerImport = useCallback(() => pdfInputRef.current?.click(), []);
+
+  const handleMoveNoteToFolder = useCallback(
+    (noteId: string, folderId: string | null) => {
+      const target = noteSummariesRef.current.find((n) => n.id === noteId);
+      if (target) {
+        persistSummaryOnly({ ...target, folderId, updatedAt: Date.now() });
+        showToast(folderId ? 'Moved note to folder' : 'Moved note to All Notes');
+      }
+    },
+    [persistSummaryOnly, showToast]
+  );
+
+  const handleOpenSettings = useCallback(() => {
+    void refreshStorageHealth();
+    setSettingsOpen(true);
+  }, [refreshStorageHealth]);
+
+  const noteCardActions = useMemo<NoteCardActions>(
+    () => ({
+      open: (n) => void openNoteById(n.id),
+      restore: (n) => {
+        persistSummaryOnly({ ...n, deletedAt: null, updatedAt: Date.now() });
+        showToast(`Restored "${n.title}"`);
+      },
+      deleteForever: (n) =>
+        setConfirmDialog({
+          title: `Permanently delete "${n.title}"?`,
+          message:
+            'This note and any unreferenced PDF, image, or audio attachments will be permanently removed from local storage.',
+          confirmLabel: 'Delete Forever',
+          onConfirm: () => {
+            cancelPendingSave(n.id);
+            setNoteSummaries((prev) => prev.filter((item) => item.id !== n.id));
+            void quireStorage.hardDeleteNote(n.id).then(() => {
+              void refreshStorageHealth();
+            });
+            setConfirmDialog(null);
+            showToast(`Permanently deleted "${n.title}"`);
+          },
+        }),
+      toggleMoveMenu: (n) => setMoveMenuNoteId((prev) => (prev === n.id ? null : n.id)),
+      moveToFolder: (n, folderId) => {
+        persistSummaryOnly({ ...n, folderId, updatedAt: Date.now() });
+        setMoveMenuNoteId(null);
+        showToast(folderId ? 'Moved note to folder' : 'Moved note to All Notes');
+      },
+      toggleFavorite: (n) => persistSummaryOnly({ ...n, isFavorite: !n.isFavorite }),
+      trash: (n) => {
+        persistSummaryOnly({ ...n, deletedAt: Date.now() });
+        showToast(`Moved "${n.title}" to Recently Deleted`);
+      },
+    }),
+    [openNoteById, persistSummaryOnly, cancelPendingSave, refreshStorageHealth, showToast]
+  );
+
+  // The editor only prints m:ss for its own recording; the raw 200 ms ticks would re-render it 5x a second.
+  const editorRecordingElapsedMs =
+    recordingNoteId && recordingNoteId === activeNote?.id
+      ? Math.floor(recordingElapsedMs / 1000) * 1000
+      : 0;
+  const getRecorderElapsedMs = useCallback(() => audioRecorderRef.current?.getElapsedMs() ?? 0, []);
+  const handleToggleSidebar = useCallback(() => setSidebarCollapsed((c) => !c), []);
+  const handleBackToLibrary = useCallback(() => void openNoteById(null), [openNoteById]);
+  const handleUpdateNote = useCallback(
+    (updated: NoteDocument, dirtyPageIds?: string[]) => persistNote(updated, dirtyPageIds),
+    [persistNote]
+  );
+  const handleOpenPageManager = useCallback((idx: number) => setPageManagerPageIdx(idx), []);
+  const handleOpenExport = useCallback((idx: number) => setExportPageIdx(idx), []);
+  const handleClosePageManager = useCallback(() => setPageManagerPageIdx(null), []);
+  const handleJumpToPage = useCallback((idx: number) => setJumpToPageRequest(idx), []);
+  const handleCloseExport = useCallback(() => setExportPageIdx(null), []);
+  const handleClearJumpRequest = useCallback(() => setJumpToPageRequest(null), []);
+
   if (!hydrated) {
     return (
       <div class="app-shell" style={{ alignItems: 'center', justifyContent: 'center' }}>
@@ -1173,39 +1327,21 @@ export function App() {
 
       <LibrarySidebar
         collapsed={sidebarCollapsed}
-        notes={noteSummaries}
+        notes={sidebarNotesRef.current}
         folders={folders}
         filter={filter}
         searchQuery={searchQuery}
         themeMode={settings.themeMode}
-        onCycleTheme={() => {
-          const next = nextThemeMode(settings.themeMode);
-          updateSettings({ ...settings, themeMode: next });
-          showToast(
-            `Appearance: ${next === 'system' ? 'System' : next === 'light' ? 'Light' : 'Dark'}`
-          );
-        }}
+        onCycleTheme={handleCycleTheme}
         onSearchChange={setSearchQuery}
-        onSelectFilter={(f) => {
-          setFilter(f);
-          void openNoteById(null);
-        }}
-        onNewNote={handleCreateNote}
-        onTriggerPdfImport={() => pdfInputRef.current?.click()}
+        onSelectFilter={handleSelectFilter}
+        onNewNote={handleNewNote}
+        onTriggerPdfImport={handleTriggerImport}
         onCreateFolder={handleCreateFolder}
         onRenameFolder={handleRenameFolder}
         onDeleteFolder={handleDeleteFolder}
-        onMoveNoteToFolder={(noteId, folderId) => {
-          const target = noteSummariesRef.current.find((n) => n.id === noteId);
-          if (target) {
-            persistSummaryOnly({ ...target, folderId, updatedAt: Date.now() });
-            showToast(folderId ? 'Moved note to folder' : 'Moved note to All Notes');
-          }
-        }}
-        onOpenSettings={() => {
-          void refreshStorageHealth();
-          setSettingsOpen(true);
-        }}
+        onMoveNoteToFolder={handleMoveNoteToFolder}
+        onOpenSettings={handleOpenSettings}
       />
 
       <main class="main-column">
@@ -1256,7 +1392,7 @@ export function App() {
         )}
 
         {activeNote ? (
-          <NoteEditor
+          <MemoNoteEditor
             key={activeNote.id}
             note={activeNote}
             settings={settings}
@@ -1265,19 +1401,19 @@ export function App() {
             recordingState={recordingState}
             recordingNoteId={recordingNoteId}
             recordingSessionId={recordingSessionId}
-            recordingElapsedMs={recordingElapsedMs}
-            getRecordingElapsedMs={() => audioRecorderRef.current?.getElapsedMs() ?? 0}
+            recordingElapsedMs={editorRecordingElapsedMs}
+            getRecordingElapsedMs={getRecorderElapsedMs}
             onToggleRecording={handleToggleRecording}
             onStopRecording={handleStopRecording}
-            onToggleSidebar={() => setSidebarCollapsed((c) => !c)}
-            onBackToLibrary={() => void openNoteById(null)}
-            onUpdateNote={(updated, dirtyPageIds) => persistNote(updated, dirtyPageIds)}
+            onToggleSidebar={handleToggleSidebar}
+            onBackToLibrary={handleBackToLibrary}
+            onUpdateNote={handleUpdateNote}
             onUpdateSettings={updateSettings}
-            onOpenPageManager={(idx) => setPageManagerPageIdx(idx)}
-            onOpenExport={(idx) => setExportPageIdx(idx)}
+            onOpenPageManager={handleOpenPageManager}
+            onOpenExport={handleOpenExport}
             onToast={showToast}
             jumpToPageRequest={jumpToPageRequest}
-            onClearJumpRequest={() => setJumpToPageRequest(null)}
+            onClearJumpRequest={handleClearJumpRequest}
           />
         ) : (
           <div class="library-view">
@@ -1349,201 +1485,16 @@ export function App() {
                   )}
                 </div>
               ) : (
-                <div class={viewMode === 'grid' ? 'notes-grid' : 'notes-list'}>
-                  {visibleLibraryNotes.map((n) => {
-                    const firstPage = n.pages[0];
-                    const thumbUrl = firstPage ? thumbUrls[firstPage.pageId] : undefined;
-                    const effectiveThumbTheme = firstPage
-                      ? resolveEffectivePaperTheme(
-                          firstPage.source,
-                          resolvedTheme,
-                          settings.nightCanvasMode
-                        )
-                      : 'light';
-                    const thumbCls =
-                      firstPage?.source.kind === 'template'
-                        ? `paper-theme-${effectiveThumbTheme} paper-tpl-${firstPage.source.template}`
-                        : `paper-theme-${effectiveThumbTheme}`;
-                    const thumbBg =
-                      !thumbUrl && firstPage?.source.kind === 'template' && firstPage.source.template !== 'blank'
-                        ? getPaperTemplateSvgDataUri(
-                            firstPage.source.template,
-                            effectiveThumbTheme,
-                            firstPage.widthPt,
-                            firstPage.heightPt
-                          )
-                        : undefined;
-                    const isTrash = !!n.deletedAt;
-
-                    return (
-                      <article
-                        key={n.id}
-                        class={`note-card ${viewMode === 'list' ? 'list-row' : ''}`}
-                        draggable={!isTrash}
-                        onDragStart={(e) => {
-                          e.dataTransfer?.setData('text/quire-note-id', n.id);
-                        }}
-                        onClick={() => {
-                          if (!isTrash) {
-                            void openNoteById(n.id);
-                          }
-                        }}
-                      >
-                        {viewMode === 'grid' && (
-                          <div
-                            class={`note-thumb ${thumbCls}`}
-                            style={{
-                              ...(thumbBg ? { backgroundImage: thumbBg } : {}),
-                              position: 'relative',
-                              overflow: 'hidden',
-                            }}
-                          >
-                            {thumbUrl && (
-                              <img
-                                src={thumbUrl}
-                                alt=""
-                                style={{
-                                  position: 'absolute',
-                                  inset: 0,
-                                  width: '100%',
-                                  height: '100%',
-                                  objectFit: 'cover',
-                                }}
-                              />
-                            )}
-                            <span class="note-thumb-badge" style={{ position: 'relative', zIndex: 1 }}>
-                              {firstPage?.source.kind === 'pdf' ? 'PDF · ' : ''}
-                              {n.pages.length} {n.pages.length === 1 ? 'page' : 'pages'}
-                              {n.audioSessions.length > 0 ? ' · Audio' : ''}
-                            </span>
-                          </div>
-                        )}
-
-                        <div style={{ minWidth: 0, flex: 1 }}>
-                          <div class="note-meta-title">{n.title}</div>
-                          <div class="note-meta-sub">
-                            <span>{new Date(n.updatedAt).toLocaleDateString()}</span>
-                            {n.audioSessions.length > 0 && <Mic size={12} />}
-                            {firstPage?.source.kind === 'pdf' && <FileText size={12} />}
-                            {n.tags.slice(0, 2).map((t) => (
-                              <span key={t}>#{t}</span>
-                            ))}
-                          </div>
-                        </div>
-
-                        <div class="note-card-actions" onClick={(e) => e.stopPropagation()}>
-                          {isTrash ? (
-                            <>
-                              <button
-                                type="button"
-                                class="btn-secondary"
-                                style={{ padding: '4px 8px', fontSize: '12px' }}
-                                onClick={() => {
-                                  persistSummaryOnly({ ...n, deletedAt: null, updatedAt: Date.now() });
-                                  showToast(`Restored "${n.title}"`);
-                                }}
-                              >
-                                <RotateCcw size={13} /> Restore
-                              </button>
-                              <button
-                                type="button"
-                                class="btn-icon"
-                                style={{ color: 'var(--danger)' }}
-                                aria-label={`Permanently delete ${n.title}`}
-                                onClick={() => {
-                                  setConfirmDialog({
-                                    title: `Permanently delete "${n.title}"?`,
-                                    message:
-                                      'This note and any unreferenced PDF, image, or audio attachments will be permanently removed from local storage.',
-                                    confirmLabel: 'Delete Forever',
-                                    onConfirm: () => {
-                                      cancelPendingSave(n.id);
-                                      setNoteSummaries((prev) => prev.filter((item) => item.id !== n.id));
-                                      void quireStorage.hardDeleteNote(n.id).then(() => {
-                                        void refreshStorageHealth();
-                                      });
-                                      setConfirmDialog(null);
-                                      showToast(`Permanently deleted "${n.title}"`);
-                                    },
-                                  });
-                                }}
-                              >
-                                <Trash2 size={15} />
-                              </button>
-                            </>
-                          ) : (
-                            <>
-                              {folders.length > 0 && (
-                                <button
-                                  type="button"
-                                  class="btn-icon"
-                                  title="Move to Folder"
-                                  aria-label={`Move ${n.title} to folder`}
-                                  onClick={() =>
-                                    setMoveMenuNoteId((prev) => (prev === n.id ? null : n.id))
-                                  }
-                                >
-                                  <FolderInput size={15} />
-                                </button>
-                              )}
-                              {moveMenuNoteId === n.id && (
-                                <select
-                                  aria-label={`Choose folder for ${n.title}`}
-                                  value={n.folderId ?? ''}
-                                  onChange={(e) => {
-                                    const fid = (e.target as HTMLSelectElement).value || null;
-                                    persistSummaryOnly({
-                                      ...n,
-                                      folderId: fid,
-                                      updatedAt: Date.now(),
-                                    });
-                                    setMoveMenuNoteId(null);
-                                    showToast(fid ? 'Moved note to folder' : 'Moved note to All Notes');
-                                  }}
-                                  style={{
-                                    padding: '3px 6px',
-                                    borderRadius: '6px',
-                                    border: '1px solid var(--border-strong)',
-                                    background: 'var(--surface-1)',
-                                    fontSize: '11.5px',
-                                  }}
-                                >
-                                  <option value="">All Notes (Root)</option>
-                                  {folders
-                                    .filter((f) => !f.deletedAt)
-                                    .map((f) => (
-                                      <option key={f.id} value={f.id}>
-                                        {f.name}
-                                      </option>
-                                    ))}
-                                </select>
-                              )}
-                              <button
-                                type="button"
-                                class={`btn-icon ${n.isFavorite ? 'active' : ''}`}
-                                aria-label={`Favorite ${n.title}`}
-                                onClick={() => persistSummaryOnly({ ...n, isFavorite: !n.isFavorite })}
-                              >
-                                <Star size={15} fill={n.isFavorite ? 'currentColor' : 'none'} />
-                              </button>
-                              <button
-                                type="button"
-                                class="btn-icon"
-                                aria-label={`Move ${n.title} to Trash`}
-                                onClick={() => {
-                                  persistSummaryOnly({ ...n, deletedAt: Date.now() });
-                                  showToast(`Moved "${n.title}" to Recently Deleted`);
-                                }}
-                              >
-                                <Trash2 size={15} />
-                              </button>
-                            </>
-                          )}
-                        </div>
-                      </article>
-                    );
-                  })}
-                </div>
+                <NoteCardList
+                  notes={visibleLibraryNotes}
+                  viewMode={viewMode}
+                  thumbUrls={thumbUrls}
+                  resolvedTheme={resolvedTheme}
+                  nightCanvasMode={settings.nightCanvasMode}
+                  moveMenuNoteId={moveMenuNoteId}
+                  folders={folders}
+                  actions={noteCardActions}
+                />
               )}
             </div>
           </div>
@@ -1609,11 +1560,11 @@ export function App() {
       )}
 
       {activeNote && pageManagerPageIdx !== null && (
-        <PageManagerModal
+        <MemoPageManagerModal
           note={activeNote}
           activePageIndex={pageManagerPageIdx}
-          onClose={() => setPageManagerPageIdx(null)}
-          onJumpToPage={(idx) => setJumpToPageRequest(idx)}
+          onClose={handleClosePageManager}
+          onJumpToPage={handleJumpToPage}
           onInsertPageAfter={handleInsertPageAfter}
           onDuplicatePage={handleDuplicatePage}
           onMovePage={handleMovePage}
@@ -1623,10 +1574,10 @@ export function App() {
       )}
 
       {activeNote && exportPageIdx !== null && (
-        <ExportModal
+        <MemoExportModal
           note={activeNote}
           activePageIndex={exportPageIdx}
-          onClose={() => setExportPageIdx(null)}
+          onClose={handleCloseExport}
           onToast={showToast}
         />
       )}
@@ -1682,3 +1633,280 @@ export function App() {
     </div>
   );
 }
+
+const NO_NOTES: NoteSummary[] = [];
+
+// App re-renders on every toast, recording tick and modal toggle; none of those concern the open editor.
+const MemoNoteEditor = memo(NoteEditor);
+// One tile per page (300+ for a textbook PDF), so the same applies while these sheets are open.
+const MemoPageManagerModal = memo(PageManagerModal);
+const MemoExportModal = memo(ExportModal);
+
+/**
+ * True when both lists look the same to the sidebar, which only derives counts and tags. Lets a
+ * stroke commit (new updatedAt/hlc on one summary) keep the previous array, so its memo() holds.
+ */
+export function sameSidebarNotes(prev: NoteSummary[], next: NoteSummary[]): boolean {
+  if (prev === next) return true;
+  if (prev.length !== next.length) return false;
+  return next.every((n, i) => {
+    const p = prev[i];
+    return (
+      p === n ||
+      (p.id === n.id &&
+        !p.deletedAt === !n.deletedAt &&
+        p.isFavorite === n.isFavorite &&
+        p.folderId === n.folderId &&
+        (p.tags === n.tags ||
+          (p.tags.length === n.tags.length && p.tags.every((t, j) => t === n.tags[j]))))
+    );
+  });
+}
+
+interface NoteCardActions {
+  open: (n: NoteSummary) => void;
+  restore: (n: NoteSummary) => void;
+  deleteForever: (n: NoteSummary) => void;
+  toggleMoveMenu: (n: NoteSummary) => void;
+  moveToFolder: (n: NoteSummary, folderId: string | null) => void;
+  toggleFavorite: (n: NoteSummary) => void;
+  trash: (n: NoteSummary) => void;
+}
+
+interface NoteCardAppearance {
+  viewMode: 'grid' | 'list';
+  resolvedTheme: ReturnType<typeof resolveThemeMode>;
+  nightCanvasMode: AppSettings['nightCanvasMode'];
+  actions: NoteCardActions;
+}
+
+const FIRST_CARDS = 48;
+const CARDS_PER_STEP = 96;
+
+/** Memoised apart from App so toasts, recording ticks and dialogs never diff the note cards. */
+export const NoteCardList = memo(function NoteCardList({
+  notes,
+  thumbUrls,
+  moveMenuNoteId,
+  folders,
+  ...appearance
+}: NoteCardAppearance & {
+  notes: NoteSummary[];
+  thumbUrls: Record<string, string>;
+  moveMenuNoteId: string | null;
+  folders: Folder[];
+}) {
+  const hasFolders = folders.length > 0;
+
+  // Mounting thousands of cards in one go blocks the return to the library, so mount a screenful
+  // first and append the rest between frames. The end state is the full list.
+  const limitRef = useRef(FIRST_CARDS);
+  limitRef.current = Math.max(FIRST_CARDS, Math.min(limitRef.current, notes.length + CARDS_PER_STEP));
+  const limit = limitRef.current;
+  const [, setStep] = useState(0);
+  useEffect(() => {
+    if (limit >= notes.length) return;
+    const id = window.setTimeout(() => {
+      limitRef.current = limit + CARDS_PER_STEP;
+      setStep((c) => c + 1);
+    }, 16);
+    return () => window.clearTimeout(id);
+  }, [limit, notes]);
+
+  return (
+    <div class={appearance.viewMode === 'grid' ? 'notes-grid' : 'notes-list'}>
+      {(limit < notes.length ? notes.slice(0, limit) : notes).map((n) => (
+        <NoteCard
+          key={n.id}
+          note={n}
+          thumbUrl={n.pages[0] ? thumbUrls[n.pages[0].pageId] : undefined}
+          hasFolders={hasFolders}
+          moveMenuFolders={moveMenuNoteId === n.id ? folders : null}
+          {...appearance}
+        />
+      ))}
+    </div>
+  );
+});
+
+// Skips layout and paint of off-screen cards. The heights are a card's content box, used only until
+// the browser has measured the real one.
+const OFFSCREEN_SKIP_STYLE = {
+  grid: { contentVisibility: 'auto', containIntrinsicHeight: 'auto 210px' },
+  list: { contentVisibility: 'auto', containIntrinsicHeight: 'auto 34px' },
+} as const;
+
+const NoteCard = memo(function NoteCard({
+  note: n,
+  viewMode,
+  thumbUrl,
+  resolvedTheme,
+  nightCanvasMode,
+  hasFolders,
+  moveMenuFolders,
+  actions,
+}: NoteCardAppearance & {
+  note: NoteSummary;
+  thumbUrl: string | undefined;
+  hasFolders: boolean;
+  /** Set only while this card's move menu is open. */
+  moveMenuFolders: Folder[] | null;
+}) {
+  const firstPage = n.pages[0];
+  const effectiveThumbTheme = firstPage
+    ? resolveEffectivePaperTheme(firstPage.source, resolvedTheme, nightCanvasMode)
+    : 'light';
+  const thumbCls =
+    firstPage?.source.kind === 'template'
+      ? `paper-theme-${effectiveThumbTheme} paper-tpl-${firstPage.source.template}`
+      : `paper-theme-${effectiveThumbTheme}`;
+  const thumbBg =
+    !thumbUrl && firstPage?.source.kind === 'template' && firstPage.source.template !== 'blank'
+      ? getPaperTemplateSvgDataUri(
+          firstPage.source.template,
+          effectiveThumbTheme,
+          firstPage.widthPt,
+          firstPage.heightPt
+        )
+      : undefined;
+  const isTrash = !!n.deletedAt;
+
+  return (
+    <article
+      class={`note-card ${viewMode === 'list' ? 'list-row' : ''}`}
+      // The open move menu can be wider than its card, which paint containment would clip
+      style={moveMenuFolders ? undefined : OFFSCREEN_SKIP_STYLE[viewMode]}
+      draggable={!isTrash}
+      onDragStart={(e) => {
+        e.dataTransfer?.setData('text/quire-note-id', n.id);
+      }}
+      onClick={() => {
+        if (!isTrash) actions.open(n);
+      }}
+    >
+      {viewMode === 'grid' && (
+        <div
+          class={`note-thumb ${thumbCls}`}
+          style={{
+            ...(thumbBg ? { backgroundImage: thumbBg } : {}),
+            position: 'relative',
+            overflow: 'hidden',
+          }}
+        >
+          {thumbUrl && (
+            <img
+              // Must precede src: attributes are applied in order and src starts the load
+              loading="lazy"
+              decoding="async"
+              src={thumbUrl}
+              alt=""
+              style={{
+                position: 'absolute',
+                inset: 0,
+                width: '100%',
+                height: '100%',
+                objectFit: 'cover',
+              }}
+            />
+          )}
+          <span class="note-thumb-badge" style={{ position: 'relative', zIndex: 1 }}>
+            {firstPage?.source.kind === 'pdf' ? 'PDF · ' : ''}
+            {n.pages.length} {n.pages.length === 1 ? 'page' : 'pages'}
+            {n.audioSessions.length > 0 ? ' · Audio' : ''}
+          </span>
+        </div>
+      )}
+
+      <div style={{ minWidth: 0, flex: 1 }}>
+        <div class="note-meta-title">{n.title}</div>
+        <div class="note-meta-sub">
+          <span>{new Date(n.updatedAt).toLocaleDateString()}</span>
+          {n.audioSessions.length > 0 && <Mic size={12} />}
+          {firstPage?.source.kind === 'pdf' && <FileText size={12} />}
+          {n.tags.slice(0, 2).map((t) => (
+            <span key={t}>#{t}</span>
+          ))}
+        </div>
+      </div>
+
+      <div class="note-card-actions" onClick={(e) => e.stopPropagation()}>
+        {isTrash ? (
+          <>
+            <button
+              type="button"
+              class="btn-secondary"
+              style={{ padding: '4px 8px', fontSize: '12px' }}
+              onClick={() => actions.restore(n)}
+            >
+              <RotateCcw size={13} /> Restore
+            </button>
+            <button
+              type="button"
+              class="btn-icon"
+              style={{ color: 'var(--danger)' }}
+              aria-label={`Permanently delete ${n.title}`}
+              onClick={() => actions.deleteForever(n)}
+            >
+              <Trash2 size={15} />
+            </button>
+          </>
+        ) : (
+          <>
+            {hasFolders && (
+              <button
+                type="button"
+                class="btn-icon"
+                title="Move to Folder"
+                aria-label={`Move ${n.title} to folder`}
+                onClick={() => actions.toggleMoveMenu(n)}
+              >
+                <FolderInput size={15} />
+              </button>
+            )}
+            {moveMenuFolders && (
+              <select
+                aria-label={`Choose folder for ${n.title}`}
+                value={n.folderId ?? ''}
+                onChange={(e) =>
+                  actions.moveToFolder(n, (e.target as HTMLSelectElement).value || null)
+                }
+                style={{
+                  padding: '3px 6px',
+                  borderRadius: '6px',
+                  border: '1px solid var(--border-strong)',
+                  background: 'var(--surface-1)',
+                  fontSize: '11.5px',
+                }}
+              >
+                <option value="">All Notes (Root)</option>
+                {moveMenuFolders
+                  .filter((f) => !f.deletedAt)
+                  .map((f) => (
+                    <option key={f.id} value={f.id}>
+                      {f.name}
+                    </option>
+                  ))}
+              </select>
+            )}
+            <button
+              type="button"
+              class={`btn-icon ${n.isFavorite ? 'active' : ''}`}
+              aria-label={`Favorite ${n.title}`}
+              onClick={() => actions.toggleFavorite(n)}
+            >
+              <Star size={15} fill={n.isFavorite ? 'currentColor' : 'none'} />
+            </button>
+            <button
+              type="button"
+              class="btn-icon"
+              aria-label={`Move ${n.title} to Trash`}
+              onClick={() => actions.trash(n)}
+            >
+              <Trash2 size={15} />
+            </button>
+          </>
+        )}
+      </div>
+    </article>
+  );
+});
