@@ -654,28 +654,27 @@ async function handleRpc(method: string, params: Record<string, unknown> = {}): 
     case 'saveFolder': {
       const f = params.folder as Folder;
       const previous = db.selectObject('SELECT name FROM folders WHERE id = ?', [f.id]);
-      db.exec({
-        sql: `INSERT INTO folders(id, name, parent_id, color, created_at, deleted_at)
-              VALUES (?, ?, ?, ?, ?, ?)
-              ON CONFLICT(id) DO UPDATE SET
-                name = excluded.name,
-                parent_id = excluded.parent_id,
-                color = excluded.color,
-                deleted_at = excluded.deleted_at`,
-        bind: [f.id, f.name, f.parentId, f.color, f.createdAt, f.deletedAt ?? null],
-      });
-      // Only the name is indexed: recolouring, moving or trashing a folder needs no re-index
-      if (previous && previous.name === f.name) return true;
-      // Re-index notes in this folder so FTS5 reflects folder renames
-      const affected: Array<{ id: string }> = db.selectObjects(
-        'SELECT id FROM notes WHERE folder_id = ?',
-        [f.id]
-      );
-      if (affected.length > 0) {
-        inTransaction(() => {
-          for (const n of affected) rebuildNoteFts(n.id);
+      // One transaction: a new name stored without its re-index would never be repaired,
+      // because later saves of the same name skip it
+      inTransaction(() => {
+        db.exec({
+          sql: `INSERT INTO folders(id, name, parent_id, color, created_at, deleted_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                  name = excluded.name,
+                  parent_id = excluded.parent_id,
+                  color = excluded.color,
+                  deleted_at = excluded.deleted_at`,
+          bind: [f.id, f.name, f.parentId, f.color, f.createdAt, f.deletedAt ?? null],
         });
-      }
+        // Only the name is indexed: recolouring, moving or trashing a folder needs no re-index
+        if (previous && previous.name === f.name) return;
+        const affected: Array<{ id: string }> = db.selectObjects(
+          'SELECT id FROM notes WHERE folder_id = ?',
+          [f.id]
+        );
+        for (const n of affected) rebuildNoteFts(n.id);
+      });
       return true;
     }
 

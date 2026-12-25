@@ -376,6 +376,27 @@ describe('storage worker deletes and folders', () => {
   });
 });
 
+describe('storage worker folder rename failure', () => {
+  it('keeps the old name when re-indexing fails, so a retry re-indexes', async () => {
+    const folder = { id: 'f2', name: 'Latin', parentId: null, color: '#fff', createdAt: 2 };
+    await rpc('saveFolder', { folder });
+    await rpc('saveNote', { note: makeNote('r', 1, { folderId: 'f2' }) });
+    const db = sqlite as unknown as { exec: (...a: unknown[]) => unknown };
+    const exec = db.exec;
+    db.exec = function (...a: unknown[]) {
+      const q = a[0] as { sql?: string };
+      if (q.sql?.startsWith('INSERT INTO notes_fts')) throw new Error('quota');
+      return exec.apply(this, a);
+    };
+    const renamed = { ...folder, name: 'Greek' };
+    await expect(rpc('saveFolder', { folder: renamed })).rejects.toThrow('quota');
+    db.exec = exec;
+    expect(await rpc('searchNoteIds', { query: 'latin' })).toEqual(['r']);
+    await rpc('saveFolder', { folder: renamed });
+    expect(await rpc('searchNoteIds', { query: 'greek' })).toEqual(['r']);
+  });
+});
+
 describe('storage worker thumbnail bursts', () => {
   const save = (pageId: string, byte: number) =>
     rpc('saveThumbnail', { pageId, data: new Uint8Array([byte]) });
