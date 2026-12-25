@@ -119,6 +119,8 @@ export function PageSlot({
 
   const [pdfLinks, setPdfLinks] = useState<PdfLinkAnnotation[]>([]);
   const [imageUrls, setImageUrls] = useState<Record<string, string>>({});
+  // Bumped to re-request the PDF tile when the one we hold can no longer be drawn
+  const [pdfTileEpoch, setPdfTileEpoch] = useState(0);
 
   const paperTheme: PaperTheme = effectivePaperTheme;
   const paperClass =
@@ -164,6 +166,14 @@ export function PageSlot({
     const pdfCanvas = pdfCanvasRef.current;
     const bitmap = pdfBitmapRef.current;
     if (!pdfCanvas || !bitmap) return;
+    if (bitmap.width === 0 || bitmap.height === 0) {
+      // The tile belongs to pdfEngine's LRU, which closes it on eviction and whenever the app is
+      // backgrounded. Drawing a closed bitmap throws (and sizing to it blanks the page), so keep
+      // the current pixels and fetch a fresh tile instead.
+      pdfBitmapRef.current = null;
+      setPdfTileEpoch((n) => n + 1);
+      return;
+    }
     if (pdfCanvas.width !== bitmap.width || pdfCanvas.height !== bitmap.height) {
       pdfCanvas.width = bitmap.width;
       pdfCanvas.height = bitmap.height;
@@ -266,7 +276,16 @@ export function PageSlot({
     return () => {
       cancelled = true;
     };
-  }, [isVisible, page.source, page.widthPt, page.heightPt, zoom, invertPdf, compositePdfWithHighlighters]);
+  }, [
+    isVisible,
+    page.source,
+    page.widthPt,
+    page.heightPt,
+    zoom,
+    invertPdf,
+    pdfTileEpoch,
+    compositePdfWithHighlighters,
+  ]);
 
   // Synchronously commit Dry Highlighter + Dry Pen updates BEFORE the next browser paint frame
   // (avoids Preact useEffect's rAF + setTimeout 2-frame blink and skips untouched layers in O(1))
