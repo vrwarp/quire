@@ -2387,6 +2387,9 @@ export function NoteEditor({
     recordingBusyRef.current = true;
     try {
       await onStopRecording();
+    } catch (err) {
+      // The recorder keeps its state, so Stop can be tapped again
+      onToast(`Could not finish the recording: ${(err as Error)?.message || 'storage error'}. Tap Stop again.`);
     } finally {
       recordingBusyRef.current = false;
       setDimCurtain(false);

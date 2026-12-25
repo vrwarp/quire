@@ -392,3 +392,19 @@ describe('lasso selection', () => {
     expect(host.querySelector('.lasso-actions')).toBeNull();
   });
 });
+
+describe('a failing stop', () => {
+  it('is reported and can be retried', async () => {
+    const onStopRecording = vi.fn(async () => {
+      throw new Error('flush failed');
+    });
+    props = { ...props, onStopRecording, recordingState: 'recording', recordingNoteId: note.id };
+    await mount();
+    const stop = host.querySelector<HTMLButtonElement>('#btn-stop-recording')!;
+    stop.click();
+    await tick();
+    expect(toasts[0]).toContain('flush failed');
+    stop.click();
+    expect(onStopRecording).toHaveBeenCalledTimes(2);
+  });
+});
