@@ -459,15 +459,20 @@ export function App() {
           });
           const session = await rec.start(target.audioSessions.length, noteId);
           audioRecorderRef.current = rec;
+          // Mic start-up and its permission prompt take seconds: append to the note as it is now
+          const latest =
+            activeNoteRef.current?.id === noteId
+              ? activeNoteRef.current
+              : ((await loadLatestNote(noteId)) ?? target);
           setRecordingState('recording');
           setRecordingNoteId(noteId);
           setRecordingSessionId(session.id);
           setRecordingElapsedMs(0);
           persistNote(
             {
-              ...target,
+              ...latest,
               updatedAt: Date.now(),
-              audioSessions: [...target.audioSessions, session],
+              audioSessions: [...latest.audioSessions, session],
             },
             undefined,
             true
