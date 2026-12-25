@@ -211,6 +211,8 @@ export interface DiagnosticEntry {
 
 export interface UndoCommand {
   description: string;
+  /** Page the command edits; commands for a deleted page are skipped. */
+  pageId?: string;
   undo: () => void;
   redo: () => void;
 }

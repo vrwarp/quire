@@ -36,6 +36,7 @@ import type {
 } from '../types';
 import { ProMotionGovernor } from '../engine/promotion';
 import { createScrollBus } from '../engine/scrollBus';
+import { popApplicableCommand, rebaseStrokeEdit } from '../engine/strokeHistory';
 import {
   OneEuroFilter,
   StylusKinematicPredictor,
@@ -1292,7 +1293,7 @@ export function NoteEditor({
 
   const performUndo = useCallback(
     (fromGesture = false) => {
-      const cmd = undoStackRef.current.pop();
+      const cmd = popApplicableCommand(undoStackRef.current, noteRef.current.pages);
       if (!cmd) return;
       cmd.undo();
       redoStackRef.current.push(cmd);
@@ -1303,7 +1304,7 @@ export function NoteEditor({
 
   const performRedo = useCallback(
     (fromGesture = false) => {
-      const cmd = redoStackRef.current.pop();
+      const cmd = popApplicableCommand(redoStackRef.current, noteRef.current.pages);
       if (!cmd) return;
       cmd.redo();
       undoStackRef.current.push(cmd);
@@ -1388,8 +1389,9 @@ export function NoteEditor({
       apply(after);
       pushCommand({
         description: label,
-        undo: () => apply(before),
-        redo: () => apply(after),
+        pageId,
+        undo: () => apply(rebaseStrokeEdit(noteRef.current.strokesByPage[pageId] ?? [], after, before)),
+        redo: () => apply(rebaseStrokeEdit(noteRef.current.strokesByPage[pageId] ?? [], before, after)),
       });
     },
     [onUpdateNote, pushCommand, settings.defaultTemplate, settings.defaultPaperTheme]
