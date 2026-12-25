@@ -417,8 +417,8 @@ class QuireStorage {
           req.onerror = () => reject(req.error);
         });
 
-      const [legacyNotes, legacyFolders, legacyBlobKeys, legacySettings] = await Promise.all([
-        readAll<NoteDocument>(STORE_NOTES),
+      const [legacyNoteKeys, legacyFolders, legacyBlobKeys, legacySettings] = await Promise.all([
+        fromStore<IDBValidKey[]>(STORE_NOTES, (store) => store.getAllKeys()),
         readAll<Folder>(STORE_FOLDERS),
         fromStore<IDBValidKey[]>(STORE_BLOBS, (store) => store.getAllKeys()),
         new Promise<Record<string, unknown> | undefined>((resolve, reject) => {
@@ -450,7 +450,7 @@ class QuireStorage {
         // No legacy OPFS blobs directory
       }
 
-      if (legacyNotes.length > 0 || legacyFolders.length > 0 || legacySettings) {
+      if (legacyNoteKeys.length > 0 || legacyFolders.length > 0 || legacySettings) {
         // One at a time: all PDFs and recordings together can exceed an iPad tab's memory limit
         for (const key of legacyBlobKeys) {
           const data = await fromStore<unknown>(STORE_BLOBS, (store) => store.get(key));
@@ -461,8 +461,10 @@ class QuireStorage {
         for (const folder of legacyFolders) {
           await this.callWorker('saveFolder', { folder });
         }
-        for (const note of legacyNotes) {
-          await this.callWorker('saveNote', { note });
+        // Also one at a time: a whole library's ink at once is just as heavy
+        for (const key of legacyNoteKeys) {
+          const note = await fromStore<NoteDocument | undefined>(STORE_NOTES, (store) => store.get(key));
+          if (note) await this.callWorker('saveNote', { note });
         }
         if (legacySettings) {
           await this.callWorker('saveSettings', {
@@ -473,7 +475,7 @@ class QuireStorage {
         logDiagnostic(
           'info',
           'storage.migration',
-          `Migrated ${legacyNotes.length} notes and ${legacyFolders.length} folders from quire-local-v1 to SQLite OPFS`
+          `Migrated ${legacyNoteKeys.length} notes and ${legacyFolders.length} folders from quire-local-v1 to SQLite OPFS`
         );
       }
 

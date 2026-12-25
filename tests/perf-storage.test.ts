@@ -347,7 +347,7 @@ describe('IndexedDB fallback', () => {
     expect(await mod.quireStorage.searchNoteIds('beta')).toEqual([note.id]);
   });
 
-  it('migrates v1 blobs and notes to the worker without loading all blobs together', async () => {
+  it('migrates v1 blobs and notes to the worker without loading all blobs or notes together', async () => {
     const old = await freshStorage();
     const note = await threePageNote(old);
     await old.quireStorage.saveNote(note);
@@ -375,5 +375,6 @@ describe('IndexedDB fallback', () => {
     expect(callsTo('saveNote').map((c) => c.params!.note)).toEqual([note]);
     expect(callsTo('setMeta')[0].params).toEqual({ key: 'migrated_v1', value: true });
     expect(idb.reads).not.toContain('blobs');
+    expect(idb.reads).not.toContain('notes');
   });
 });
