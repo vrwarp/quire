@@ -456,7 +456,17 @@ async function releaseSessionBlobs(noteId: string): Promise<void> {
   }
 }
 
+/** Housekeeping: a failure purges nothing more and must not fail the delete or launch that ran it. */
 async function runBlobGc(): Promise<number> {
+  try {
+    return await purgeUnreferencedBlobs();
+  } catch (err) {
+    console.warn('Blob GC skipped: could not read every note', err);
+    return 0;
+  }
+}
+
+async function purgeUnreferencedBlobs(): Promise<number> {
   await ensureOpfsDirs();
   const allNoteRows: Array<Record<string, unknown>> = db.selectObjects(
     'SELECT id, pages_json, audio_sessions_json FROM notes'
@@ -628,7 +638,12 @@ async function handleRpc(method: string, params: Record<string, unknown> = {}): 
         [cutoff]
       );
       for (const ex of expired) {
-        await handleRpc('hardDeleteNote', { noteId: ex.id, skipGc: true });
+        try {
+          await handleRpc('hardDeleteNote', { noteId: ex.id, skipGc: true });
+        } catch (err) {
+          // Retried on the next launch: the library itself must still load
+          console.warn(`Could not purge expired note ${ex.id}`, err);
+        }
       }
       if (expired.length > 0) {
         await runBlobGc();

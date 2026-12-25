@@ -326,4 +326,13 @@ describe('storage worker: damaged data', () => {
     expect(await strokeIds('n1', 'p1')).toEqual([]);
     expect(quireDir('pages').files.get('p1.corrupt')!.bytes.length).toBe(20);
   });
+
+  it('still loads the library when the expired-note purge meets an unreadable page', async () => {
+    await rpc('saveNote', { note: note('n1', [page('p1', 'a')]) });
+    await rpc('saveNote', { note: { ...note('old', [page('p2', 'b')]), deletedAt: 1 } });
+    const file = quireDir('pages').files.get('p1.qbin')!;
+    file.bytes = file.bytes.slice(0, 20);
+    const summaries = await rpc<Array<{ id: string }>>('loadNoteSummaries');
+    expect(summaries.map((s) => s.id)).toEqual(['n1']);
+  });
 });
