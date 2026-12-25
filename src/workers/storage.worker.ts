@@ -121,14 +121,21 @@ async function appendOpfsSync(
 
 async function readOpfsSync(
   dir: FileSystemDirectoryHandle,
-  fileName: string
+  fileName: string,
+  /** Given the first 12 bytes and the file size, how many bytes to read (default: all). */
+  readLength?: (prefix: Uint8Array, size: number) => number
 ): Promise<Uint8Array | null> {
   try {
     const fh = (await dir.getFileHandle(sanitizeFileKey(fileName))) as FileHandleWithSync;
     const sah = await fh.createSyncAccessHandle();
     try {
-      const size = sah.getSize();
+      let size = sah.getSize();
       if (size === 0) return new Uint8Array(0);
+      if (readLength) {
+        const prefix = new Uint8Array(12);
+        sah.read(prefix, { at: 0 });
+        size = readLength(prefix, size);
+      }
       const buf = new Uint8Array(size);
       sah.read(buf, { at: 0 });
       return buf;
@@ -376,8 +383,7 @@ function upsertNoteRow(summary: NoteSummary): void {
 
 function collectBlobKeysFromNote(
   pages: PageDescriptor[],
-  audioSessions: AudioSession[],
-  imagesByPage?: Record<string, Array<{ blobKey: string }>>
+  audioSessions: AudioSession[]
 ): Set<string> {
   const keys = new Set<string>();
   for (const p of pages) {
@@ -385,11 +391,6 @@ function collectBlobKeysFromNote(
   }
   for (const a of audioSessions) {
     keys.add(a.blobKey);
-  }
-  if (imagesByPage) {
-    for (const imgs of Object.values(imagesByPage)) {
-      for (const img of imgs) keys.add(img.blobKey);
-    }
   }
   return keys;
 }
@@ -483,36 +484,55 @@ function indexPages(noteId: string, payloads: PagePayload[]): void {
   rebuildNoteFts(noteId);
 }
 
+/**
+ * The `images` of a page without reading or decoding its point streams: a `.qbin` prefix that
+ * ends where the points start decodes to the same page with empty strokes.
+ */
+async function loadPageImages(pageId: string): Promise<PagePayload['images']> {
+  const walBytes = await readOpfsSync(walDir!, `${pageId}.wal`);
+  if (walBytes && walBytes.byteLength > 0) {
+    const walDecoded = decodeLatestWalFrame(walBytes);
+    if (walDecoded) return walDecoded.images;
+  }
+  const head = await readOpfsSync(pagesDir!, `${pageId}.qbin`, (prefix, size) => {
+    if (size < 12) return size;
+    const metaLen = new DataView(prefix.buffer).getUint32(8, true);
+    return Math.min(size, Math.ceil((12 + metaLen) / 4) * 4);
+  });
+  return head && head.byteLength > 0 ? decodePageQbin(head).images : [];
+}
+
 async function runBlobGc(): Promise<number> {
   await ensureOpfsDirs();
+  const tracked: Array<{ blob_key: string }> = db.selectObjects('SELECT blob_key FROM blob_refs');
+  const orphans = new Set(tracked.map((row) => row.blob_key));
+  const pageIds = new Set<string>();
   const allNoteRows: Array<Record<string, unknown>> = db.selectObjects(
     'SELECT id, pages_json, audio_sessions_json FROM notes'
   );
-  const liveKeys = new Set<string>();
   for (const row of allNoteRows) {
     const pages = JSON.parse(String(row.pages_json || '[]')) as PageDescriptor[];
     const audioSessions = JSON.parse(String(row.audio_sessions_json || '[]')) as AudioSession[];
-    for (const k of collectBlobKeysFromNote(pages, audioSessions)) {
-      liveKeys.add(k);
-    }
-    for (const p of pages) {
-      const payload = await loadPagePayload(p.pageId);
-      for (const img of payload.images) {
-        liveKeys.add(img.blobKey);
-      }
-    }
+    for (const k of collectBlobKeysFromNote(pages, audioSessions)) orphans.delete(k);
+    for (const p of pages) pageIds.add(p.pageId);
   }
 
-  const tracked: Array<{ blob_key: string }> = db.selectObjects('SELECT blob_key FROM blob_refs');
-  let purged = 0;
-  for (const row of tracked) {
-    if (!liveKeys.has(row.blob_key)) {
-      await deleteOpfsFile(blobsDir!, row.blob_key);
-      db.exec({ sql: 'DELETE FROM blob_refs WHERE blob_key = ?', bind: [row.blob_key] });
-      purged++;
-    }
+  // Only a page image can still reference what is left, so stop reading once nothing is
+  await forEachConcurrent([...pageIds], async (pageId) => {
+    if (orphans.size === 0) return;
+    for (const img of await loadPageImages(pageId)) orphans.delete(img.blobKey);
+  });
+
+  // Files first: a crash in between leaves rows that the next GC retries
+  await forEachConcurrent([...orphans], (key) => deleteOpfsFile(blobsDir!, key));
+  if (orphans.size > 0) {
+    db.transaction(() => {
+      for (const key of orphans) {
+        db.exec({ sql: 'DELETE FROM blob_refs WHERE blob_key = ?', bind: [key] });
+      }
+    });
   }
-  return purged;
+  return orphans.size;
 }
 
 async function handleRpc(method: string, params: Record<string, unknown> = {}): Promise<unknown> {

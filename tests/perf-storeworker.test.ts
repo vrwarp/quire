@@ -299,3 +299,44 @@ describe('storage worker note loads', () => {
     expect(opfs.open).toBe(0);
   });
 });
+
+describe('storage worker blob GC', () => {
+  const saveBlob = (key: string) => rpc('saveBlob', { key, data: new Uint8Array([1, 2, 3]) });
+  const blobKeys = () =>
+    sqlite.selectObjects('SELECT blob_key FROM blob_refs ORDER BY blob_key').map((r) => r.blob_key);
+
+  it('opens no page when every blob is referenced by note metadata', async () => {
+    const note = makeNote('gcpdf', 10);
+    note.pages[0].source = { kind: 'pdf', blobKey: 'doc.pdf', pageIndex: 0 } as never;
+    await rpc('saveNote', { note });
+    await saveBlob('doc.pdf');
+    opfs.handlesOpened = 0;
+    expect(await rpc('runBlobGc')).toBe(0);
+    expect(opfs.handlesOpened).toBe(0);
+    expect(blobKeys()).toEqual(['doc.pdf']);
+  });
+
+  it('keeps images referenced from snapshots and WALs, purges the rest, skips point data', async () => {
+    const note = makeNote('gcimg', 3);
+    const [snap, wal, plain] = note.pages.map((p) => p.pageId);
+    note.imagesByPage[snap] = [{ id: 'i1', pageId: snap, blobKey: 'snap.png' }] as never;
+    note.strokesByPage[plain] = [stroke('long', plain, 20_000)];
+    await rpc('saveNote', { note });
+    note.imagesByPage[wal] = [{ id: 'i2', pageId: wal, blobKey: 'wal.png' }] as never;
+    await rpc('saveNote', { note, dirtyPageIds: [wal] });
+    for (const k of ['snap.png', 'wal.png', 'orphan-a.png', 'orphan-b.png']) await saveBlob(k);
+    opfs.bytesRead = 0;
+    expect(await rpc('runBlobGc')).toBe(2);
+    expect(opfs.bytesRead).toBeLessThan(20_000);
+    expect(blobKeys()).toEqual(['snap.png', 'wal.png']);
+    expect([...dir('blobs').entries.keys()].sort()).toEqual(['snap.png', 'wal.png']);
+  });
+
+  it('purges nothing when a page cannot be parsed', async () => {
+    await rpc('saveNote', { note: makeNote('gcbad', 2) });
+    await saveBlob('maybe.png');
+    (dir('pages').entries.get('gcbad_p0.qbin') as FakeFile).data[0] ^= 0xff;
+    await expect(rpc('runBlobGc')).rejects.toThrow('invalid magic');
+    expect(blobKeys()).toContain('maybe.png');
+  });
+});
