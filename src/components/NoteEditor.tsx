@@ -2167,6 +2167,7 @@ export function NoteEditor({
         const { dx, dy, scale, anchorX, anchorY } = lassoDragRef.current;
         lassoDragRef.current.active = false;
         lassoDragRef.current.pointerId = null;
+        lassoLiftedRef.current = null;
         const idSet = new Set(lassoStrokeIds);
         let updatedLifted: VectorStroke[] = (noteRef.current.strokesByPage[page.pageId] ?? []).filter(
           (s) => idSet.has(s.id)
