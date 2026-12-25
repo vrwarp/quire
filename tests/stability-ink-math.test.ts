@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { computeBBox } from '../src/engine/inkMath';
+import { computeBBox, partialEraseStroke } from '../src/engine/inkMath';
 import { PageSpatialIndex } from '../src/engine/spatialIndex';
 import type { StrokePoint, VectorStroke } from '../src/types';
 
@@ -37,5 +37,35 @@ describe('PageSpatialIndex stability', () => {
     expect(index.queryPoint(30, 20, 8)).toEqual([]);
     expect(index.queryPoint(430, 520, 8)).toEqual([movedA]);
     expect(index.queryPoint(30, 600, 8)).toEqual([c]);
+  });
+});
+
+describe('partialEraseStroke stability', () => {
+  it('reports no change when a resting eraser hits the same spot again', () => {
+    let seq = 0;
+    for (let k = 0; k < 200; k++) {
+      const pts: StrokePoint[] = [];
+      let x = 100 + k * 1.37;
+      let y = 200 + k * 0.73;
+      for (let i = 0; i < 40; i++) {
+        pts.push(makePt(x, y, i * 4));
+        const angle = k * 0.31 + Math.sin(i * 0.4 + k) * 0.9;
+        x += Math.cos(angle) * 3;
+        y += Math.sin(angle) * 3;
+      }
+      const cx = pts[20].x + 0.3;
+      const cy = pts[20].y - 0.2;
+      const cut = partialEraseStroke(makeStroke('s', pts), cx, cy, 8, () => `c_${++seq}`);
+      expect(cut).not.toBeNull();
+      expect(cut!.length).toBeGreaterThan(0);
+      for (const child of cut!) {
+        expect(partialEraseStroke(child, cx, cy, 8, () => `c_${++seq}`)).toBeNull();
+      }
+    }
+  });
+
+  it('still erases segments shorter than the sliver tolerance that lie inside the eraser', () => {
+    const pts = Array.from({ length: 5 }, (_, i) => makePt(100 + i * 5e-4, 100, i));
+    expect(partialEraseStroke(makeStroke('tiny', pts), 100, 100, 8, () => 'x')).toEqual([]);
   });
 });
