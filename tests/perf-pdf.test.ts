@@ -34,7 +34,11 @@ class FakeWorker {
     }, 0);
   }
 
-  terminate(): void {}
+  terminated = false;
+
+  terminate(): void {
+    this.terminated = true;
+  }
 
   private run(method: string, params: Record<string, unknown>): unknown {
     if (method === 'evictAll') {
@@ -205,5 +209,16 @@ describe('pdfEngine worker lifecycle', () => {
     expect(await first).toBeNull();
     expect(await engine.renderPageTile('a', 2, 1)).not.toBeNull();
     expect(FakeWorker.all.length).toBe(2);
+  });
+
+  it('terminates the idle second worker in the background and brings it back on demand', async () => {
+    const engine = await freshEngine();
+    const open = () =>
+      Promise.all(Array.from({ length: 4 }, (_, i) => engine.renderPageTile('a', i + 1, 1)));
+    await open();
+    engine.trimMemoryForBackground();
+    expect(FakeWorker.all.map((w) => w.terminated)).toEqual([false, true]);
+    expect((await open()).every(Boolean)).toBe(true);
+    expect(FakeWorker.all.length).toBe(3);
   });
 });

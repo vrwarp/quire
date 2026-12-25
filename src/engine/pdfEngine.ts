@@ -481,9 +481,11 @@ class PdfEngine {
 
   trimMemoryForBackground(): void {
     this.clearAllTiles();
-    for (const slot of this.pool) {
+    for (const slot of this.pool.slice()) {
       slot.knownBlobs.clear();
-      void this.callSlot(slot, 'evictAll').catch(() => {});
+      // A WASM heap never shrinks: only terminating the extra worker gives its memory back
+      if (slot !== this.pool[0] && !slot.busy && slot.pending.size === 0) this.removeSlot(slot);
+      else void this.callSlot(slot, 'evictAll').catch(() => {});
     }
   }
 
