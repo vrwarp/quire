@@ -32,6 +32,13 @@ const STORE_FOLDERS = 'folders';
 const STORE_BLOBS = 'blobs';
 const STORE_META = 'meta';
 
+// Backoff while another window (or the page we just reloaded from) still holds the OPFS handles
+const LOCK_RETRY_DELAYS_MS = [250, 750, 1500];
+
+function delay(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
 export const DEFAULT_SETTINGS: AppSettings = {
   hasCompletedOnboarding: false,
   defaultTemplate: 'lined',
@@ -233,6 +240,9 @@ class QuireStorage {
   private migratedFromV1 = false;
   private persistGranted = false;
   private persistRequested = false;
+  // Non-null while another window owns the OPFS lock; `promise` settles once we resume
+  private resumeGate: { promise: Promise<void>; open: () => void } | null = null;
+  private handoffEpoch = 0;
 
   // Fallback IndexedDB handle (used in Private Browsing or Vitest/jsdom, and for v1 migration reads)
   private legacyDbPromise: Promise<IDBDatabase> | null = null;
@@ -443,15 +453,57 @@ class QuireStorage {
   }
 
   async pauseForLockHandoff(): Promise<void> {
-    if (this.backend === 'sqlite-opfs' && this.worker) {
+    this.handoffEpoch++;
+    if (!this.initPromise) return;
+    // Same await depth as every save method: saves issued just before the handoff post first,
+    // and an init still acquiring OPFS handles finishes so there is something to release.
+    await this.init();
+    if (this.backend !== 'sqlite-opfs' || !this.worker) return;
+    if (!this.resumeGate) {
+      let open = () => {};
+      const promise = new Promise<void>((resolve) => {
+        open = resolve;
+      });
+      this.resumeGate = { promise, open };
+    }
+    try {
       await this.callWorker('pause');
+    } catch (err) {
+      this.openResumeGate();
+      throw err;
     }
   }
 
   async resumeAfterLockHandoff(): Promise<void> {
-    if (this.backend === 'sqlite-opfs' && this.worker) {
-      await this.callWorker('resume');
+    const epoch = this.handoffEpoch;
+    if (!this.initPromise) return;
+    await this.init();
+    if (this.backend !== 'sqlite-opfs' || !this.worker) return;
+    // The other window may still be flushing (its handles stay locked past the 350ms claim wait)
+    for (let attempt = 0; ; attempt++) {
+      try {
+        await this.callWorker('resume');
+        break;
+      } catch (err) {
+        if (attempt >= LOCK_RETRY_DELAYS_MS.length) throw err;
+        await delay(LOCK_RETRY_DELAYS_MS[attempt]);
+        if (epoch !== this.handoffEpoch) throw err;
+      }
     }
+    if (epoch === this.handoffEpoch) this.openResumeGate();
+  }
+
+  private openResumeGate(): void {
+    this.resumeGate?.open();
+    this.resumeGate = null;
+  }
+
+  /**
+   * Holds writes that belong to this window only (uniquely keyed blobs, live audio chunks) until
+   * it owns the OPFS lock again, instead of letting the paused worker reject and lose them.
+   */
+  private async waitWhilePaused(): Promise<void> {
+    while (this.resumeGate) await this.resumeGate.promise;
   }
 
   async ensurePersistentStorage(): Promise<boolean> {
@@ -513,6 +565,7 @@ class QuireStorage {
     await this.init();
     const bytes = data instanceof Blob ? new Uint8Array(await data.arrayBuffer()) : new Uint8Array(data);
     if (this.backend === 'sqlite-opfs') {
+      if (this.resumeGate) await this.waitWhilePaused();
       await this.callWorker('saveBlob', { key, data: bytes }, [bytes.buffer]);
       return;
     }
@@ -529,6 +582,7 @@ class QuireStorage {
     await this.init();
     const bytes = chunk instanceof Blob ? new Uint8Array(await chunk.arrayBuffer()) : new Uint8Array(chunk);
     if (this.backend === 'sqlite-opfs') {
+      if (this.resumeGate) await this.waitWhilePaused();
       return await this.callWorker<number>('appendBlobChunk', { key, data: bytes }, [bytes.buffer]);
     }
     const existing = this.fallbackAudioStreams.get(key) ?? [];
@@ -548,6 +602,7 @@ class QuireStorage {
   async finalizeBlobStream(key: string): Promise<void> {
     await this.init();
     if (this.backend === 'sqlite-opfs') {
+      if (this.resumeGate) await this.waitWhilePaused();
       await this.callWorker('finalizeBlobStream', { key });
       return;
     }
@@ -653,6 +708,7 @@ class QuireStorage {
   ): Promise<void> {
     await this.init();
     if (this.backend === 'sqlite-opfs') {
+      if (this.resumeGate) await this.waitWhilePaused();
       await this.callWorker('updateAudioSessionCheckpoint', {
         noteId,
         sessionId,
