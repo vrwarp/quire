@@ -4,6 +4,7 @@ import { renderDryHighlighterLayer, renderDryPenLayer, resolveStrokeColor } from
 import { pdfEngine } from './pdfEngine';
 import { quireStorage } from './storage';
 import { logDiagnostic } from './diagnostics';
+import { resolveEffectivePaperTheme } from './theme';
 
 /**
  * Background Page Thumbnail Generator & OPFS Cache (320px wide).
@@ -64,7 +65,7 @@ export async function generateAndCacheThumbnail(
   const ctx = canvas.getContext('2d');
   if (!ctx) return null;
 
-  const paperTheme: PaperTheme = page.source.kind === 'template' ? page.source.theme : 'light';
+  const paperTheme: PaperTheme = resolveEffectivePaperTheme(page.source, 'light', 'off');
   if (page.source.kind === 'pdf') {
     ctx.fillStyle = '#ffffff';
     ctx.fillRect(0, 0, w, h);

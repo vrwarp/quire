@@ -6,7 +6,8 @@ import {
   getCachedThumbUrl,
   loadThumbUrl,
 } from '../src/engine/thumbnails';
-import type { PageDescriptor } from '../src/types';
+import { resolveEffectivePaperTheme } from '../src/engine/theme';
+import type { PageDescriptor, PaperTheme } from '../src/types';
 
 class FakeTrack {
   readyState: 'live' | 'ended' = 'live';
@@ -360,5 +361,13 @@ describe('thumbnails', () => {
     finish(new Uint8Array([1]));
     expect(await loading).toBe(fresh);
     expect(getCachedThumbUrl('t3')).toBe(fresh);
+  });
+});
+
+describe('resolveEffectivePaperTheme', () => {
+  it('falls back to light for a theme this version does not know', () => {
+    const source = { kind: 'template', template: 'lined', theme: 'sepia' as PaperTheme } as const;
+    expect(resolveEffectivePaperTheme(source, 'light', 'off')).toBe('light');
+    expect(resolveEffectivePaperTheme({ ...source, theme: 'cream' }, 'light', 'off')).toBe('cream');
   });
 });
