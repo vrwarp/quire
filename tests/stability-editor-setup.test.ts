@@ -197,4 +197,16 @@ describe('editor suspend / resume', () => {
     expect(firstPageStrokes()).toHaveLength(1);
     expect(track().style.transform).toBe('');
   });
+
+  it('lets the pencil write while two resting fingers merely arm a pinch', () => {
+    draw();
+    const resting = [finger(1, 300, 500), finger(2, 360, 520)];
+    touch('touchstart', resting);
+    pointer('pointerdown', 100, 100);
+    pointer('pointermove', 140, 130);
+    pointer('pointerup', 140, 130);
+    expect(firstPageStrokes()).toHaveLength(1);
+    touch('touchend', [], resting);
+    expect(track().style.transform).toBe('');
+  });
 });

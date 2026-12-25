@@ -883,6 +883,15 @@ export function NoteEditor({
       window.addEventListener('touchcancel', onPinchTouchEnd, { passive: true });
     };
 
+    // Two resting fingers or knuckles arm a pinch without moving. The pencil landing next to them
+    // must win: a pinch still active when handlePointerDown runs would reject the whole stroke.
+    const onPenDownCapture = (e: PointerEvent) => {
+      if (e.pointerType === 'pen' && pinch.active && !pinch.engaged) {
+        detachTempTouchPinch();
+        endPinchState();
+      }
+    };
+
     // Passive Single-Finger Double-Tap Zoom (toggles Fit Width <-> ~2x anchored on tap point)
     let tapStartX = 0;
     let tapStartY = 0;
@@ -1084,6 +1093,7 @@ export function NoteEditor({
     window.addEventListener('touchstart', onTouchContactChange, contactOpts);
     window.addEventListener('touchend', onTouchContactChange, contactOpts);
     window.addEventListener('touchcancel', onTouchContactChange, contactOpts);
+    scroller.addEventListener('pointerdown', onPenDownCapture, contactOpts);
     scroller.addEventListener('touchstart', onPinchTouchStart, { passive: true });
     scroller.addEventListener('touchstart', onDoubleTapTouchStart, { passive: true });
     scroller.addEventListener('touchend', onDoubleTapTouchEnd, { passive: true });
@@ -1122,6 +1132,7 @@ export function NoteEditor({
       window.removeEventListener('touchstart', onTouchContactChange, true);
       window.removeEventListener('touchend', onTouchContactChange, true);
       window.removeEventListener('touchcancel', onTouchContactChange, true);
+      scroller.removeEventListener('pointerdown', onPenDownCapture, true);
       scroller.removeEventListener('touchstart', onPinchTouchStart);
       scroller.removeEventListener('touchstart', onDoubleTapTouchStart);
       scroller.removeEventListener('touchend', onDoubleTapTouchEnd);
