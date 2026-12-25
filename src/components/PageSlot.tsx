@@ -283,6 +283,13 @@ const PageSlotBody = memo(function PageSlotBody({
   const hlCanvasRef = useRef<HTMLCanvasElement>(null);
   const penCanvasRef = useRef<HTMLCanvasElement>(null);
   const pdfBitmapRef = useRef<ImageBitmap | null>(null);
+  // What pdfCanvas currently shows, so an identical full-page composite can be skipped
+  const pdfShownRef = useRef<{
+    canvas: HTMLCanvasElement;
+    bitmap: ImageBitmap;
+    withHighlighters: boolean;
+  } | null>(null);
+  const [tileEpoch, setTileEpoch] = useState(0);
 
   const prevHlStateRef = useRef<{
     strokes: VectorStroke[];
@@ -350,6 +357,27 @@ const PageSlotBody = memo(function PageSlotBody({
     const pdfCanvas = pdfCanvasRef.current;
     const bitmap = pdfBitmapRef.current;
     if (!pdfCanvas || !bitmap) return;
+    if (bitmap.width === 0) {
+      // The tile LRU closed this bitmap (eviction or background trim): keep the canvas, fetch it again
+      pdfBitmapRef.current = null;
+      setTileEpoch((n) => n + 1);
+      return;
+    }
+    // In Night Canvas PDF mode, keep highlighters on the separate un-inverted hlCanvasRef layer
+    // so CSS invert() on pdfCanvasRef does not invert highlighter hues.
+    const hlCanvas = hlCanvasRef.current;
+    const withHighlighters =
+      !shouldInvert && hasHighlighters && hlCanvas !== null && hlCanvas.width > 1;
+    const shown = pdfShownRef.current;
+    if (
+      !withHighlighters &&
+      shown &&
+      !shown.withHighlighters &&
+      shown.canvas === pdfCanvas &&
+      shown.bitmap === bitmap
+    ) {
+      return;
+    }
     if (pdfCanvas.width !== bitmap.width || pdfCanvas.height !== bitmap.height) {
       pdfCanvas.width = bitmap.width;
       pdfCanvas.height = bitmap.height;
@@ -358,42 +386,69 @@ const PageSlotBody = memo(function PageSlotBody({
     if (!ctx) return;
     ctx.globalCompositeOperation = 'source-over';
     ctx.drawImage(bitmap, 0, 0);
-    // In Night Canvas PDF mode, keep highlighters on the separate un-inverted hlCanvasRef layer
-    // so CSS invert() on pdfCanvasRef does not invert highlighter hues.
-    if (!shouldInvert && hasHighlighters && hlCanvasRef.current && hlCanvasRef.current.width > 1) {
+    if (withHighlighters) {
       ctx.save();
       ctx.globalCompositeOperation = 'multiply';
-      ctx.drawImage(hlCanvasRef.current, 0, 0, pdfCanvas.width, pdfCanvas.height);
+      ctx.drawImage(hlCanvas, 0, 0, pdfCanvas.width, pdfCanvas.height);
       ctx.restore();
     }
+    pdfShownRef.current = { canvas: pdfCanvas, bitmap, withHighlighters };
   }, []);
+
+  // Quantized like pdfEngine's tile cache key, so small zoom steps and pages already at the 2400px cap
+  // keep the tile they have
+  let pdfTileScale = 0;
+  if (isVisible && page.source.kind === 'pdf') {
+    const dpr = Math.min(2, window.devicePixelRatio || 1);
+    const maxScaleForPage = Math.min(
+      2400 / Math.max(1, page.widthPt),
+      2400 / Math.max(1, page.heightPt)
+    );
+    pdfTileScale = Math.round(Math.max(1, Math.min(zoom * dpr, maxScaleForPage)) * 4) / 4;
+  }
 
   // Render lazy PDF tile only when page is inside the visible ±2 virtualization window
   useEffect(() => {
     if (!isVisible || page.source.kind !== 'pdf') {
       pdfBitmapRef.current = null;
+      pdfShownRef.current = null;
       return;
     }
+    let cancelled = false;
+    const { blobKey, pdfPageNumber, rotation } = page.source;
+    void pdfEngine.renderPageTile(blobKey, pdfPageNumber, pdfTileScale, rotation).then((bitmap) => {
+      if (cancelled || !bitmap || !pdfCanvasRef.current) return;
+      pdfBitmapRef.current = bitmap;
+      const hl = prevHlStateRef.current;
+      compositePdfWithHighlighters((hl?.strokes.length ?? 0) > 0, hl?.invertPdf ?? false);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [isVisible, page.source, pdfTileScale, tileEpoch, compositePdfWithHighlighters]);
+
+  // Link rects are in page points, so zoom and theme changes never need another worker round-trip
+  useEffect(() => {
+    if (!isVisible || page.source.kind !== 'pdf') return;
+    let cancelled = false;
+    void pdfEngine.getPageLinks(page.source.blobKey, page.source.pdfPageNumber).then((links) => {
+      if (!cancelled) setPdfLinks((prev) => (prev.length === 0 && links.length === 0 ? prev : links));
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [isVisible, page.source]);
+
+  // High-zoom crisp viewport sub-tile pass when zoom*dpr exceeds the 2400px full-page cap
+  useEffect(() => {
+    if (!isVisible || page.source.kind !== 'pdf') return;
     let cancelled = false;
     const dpr = Math.min(2, window.devicePixelRatio || 1);
     const maxScaleForPage = Math.min(
       2400 / Math.max(1, page.widthPt),
       2400 / Math.max(1, page.heightPt)
     );
-    const renderScale = Math.max(1, Math.min(zoom * dpr, maxScaleForPage));
     const { blobKey, pdfPageNumber, rotation } = page.source;
-
-    void pdfEngine.renderPageTile(blobKey, pdfPageNumber, renderScale, rotation).then((bitmap) => {
-      if (cancelled || !bitmap || !pdfCanvasRef.current) return;
-      pdfBitmapRef.current = bitmap;
-      compositePdfWithHighlighters((prevHlStateRef.current?.strokes.length ?? 0) > 0, invertPdf);
-    });
-
-    void pdfEngine.getPageLinks(blobKey, pdfPageNumber).then((links) => {
-      if (!cancelled) setPdfLinks(links);
-    });
-
-    // High-zoom crisp viewport sub-tile pass when zoom*dpr exceeds the 2400px full-page cap
     const subCanvas = pdfSubTileCanvasRef.current;
     if (subCanvas) {
       if (zoom * dpr <= maxScaleForPage + 0.15) {
@@ -452,7 +507,7 @@ const PageSlotBody = memo(function PageSlotBody({
     return () => {
       cancelled = true;
     };
-  }, [isVisible, page.source, page.widthPt, page.heightPt, zoom, invertPdf, compositePdfWithHighlighters]);
+  }, [isVisible, page.source, page.widthPt, page.heightPt, zoom]);
 
   // Synchronously commit Dry Highlighter + Dry Pen updates BEFORE the next browser paint frame
   // (avoids Preact useEffect's rAF + setTimeout 2-frame blink and skips untouched layers in O(1))
