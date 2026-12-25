@@ -85,6 +85,7 @@ afterEach(() => {
   vi.useRealTimers();
   vi.unstubAllGlobals();
   Reflect.deleteProperty(navigator, 'storage');
+  localStorage.clear();
 });
 
 describe('window lock handoff', () => {
@@ -364,5 +365,43 @@ describe('legacy v1 migration', () => {
     expect(notes.get('a')?.title).toBe('edited since');
     expect([...notes.keys()].sort()).toEqual(['a', 'bad']);
     expect(meta.get('migrated_v1')).toBe(true);
+  });
+});
+
+describe('fallback session recovery', () => {
+  it('imports notes written while SQLite was unavailable without overwriting newer ones', async () => {
+    const idb = new FakeIdb();
+    vi.stubGlobal('indexedDB', idb);
+    const { meta, notes, blobs } = useCatalog();
+    meta.set('migrated_v1', true);
+    const page = { pageId: 'pg_1', orderKey: '1', widthPt: 1, heightPt: 1 } as NoteDocument['pages'][0];
+    notes.set('shared', { ...makeNote('shared', 'sqlite'), pages: [page] });
+    const online = FakeWorker.handler;
+
+    FakeWorker.handler = () => {
+      throw new Error('UnknownError');
+    };
+    const offline = (await freshStorage()).quireStorage;
+    await offline.saveNote(makeNote('new'));
+    await offline.saveBlob('pdf_9', new Uint8Array([9]));
+    await offline.saveNote({
+      ...makeNote('shared', 'fallback'),
+      pages: [page],
+      hlc: { ts: 5, counter: 0, deviceId: 'd' },
+    });
+    expect((await offline.getStorageHealth()).privateModeWarning).toBe(true);
+
+    FakeWorker.handler = online;
+    await (await freshStorage()).quireStorage.init();
+    expect(notes.has('new')).toBe(true);
+    expect(blobs.has('pdf_9')).toBe(true);
+    expect(notes.get('shared')?.title).toBe('sqlite');
+    const copy = [...notes.values()].find((n) => n.title === 'fallback (recovered)');
+    expect(copy?.pages[0].pageId).not.toBe('pg_1');
+
+    const count = notes.size;
+    await (await freshStorage()).quireStorage.init();
+    expect(notes.size).toBe(count);
+    expect(idb.stores.meta.size).toBe(0);
   });
 });

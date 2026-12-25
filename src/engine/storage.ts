@@ -228,6 +228,31 @@ export function normalizeLoadedSettings(stored: Record<string, unknown> | null |
   };
 }
 
+// Set while the IndexedDB fallback holds work that SQLite has not imported yet
+const FALLBACK_FLAG_KEY = 'quire-fallback-writes';
+const FALLBACK_MARKER_PREFIX = 'fallback:';
+
+function copyRecoveredNote(note: NoteDocument): NoteDocument {
+  // Page content is stored per pageId, so a copy must not share page IDs with the original
+  const pageIds = new Map(note.pages.map((p) => [p.pageId, createId('pg')]));
+  const remap = <T extends { pageId: string }>(byPage: Record<string, T[]>): Record<string, T[]> => {
+    const out: Record<string, T[]> = {};
+    for (const [oldId, pageId] of pageIds) {
+      out[pageId] = (byPage?.[oldId] ?? []).map((item) => ({ ...item, pageId }));
+    }
+    return out;
+  };
+  return {
+    ...note,
+    id: createId('note'),
+    title: `${note.title} (recovered)`,
+    pages: note.pages.map((p) => ({ ...p, pageId: pageIds.get(p.pageId)! })),
+    strokesByPage: remap(note.strokesByPage),
+    textBoxesByPage: remap(note.textBoxesByPage),
+    imagesByPage: remap(note.imagesByPage),
+  };
+}
+
 class QuireStorage {
   private worker: Worker | null = null;
   private rpcId = 0;
@@ -332,11 +357,13 @@ class QuireStorage {
     noteId: string,
     update: (existing: NoteDocument) => NoteDocument
   ): Promise<void> {
-    return this.writeLegacy(STORE_NOTES, (tx) => {
+    return this.writeLegacy([STORE_NOTES, STORE_META], (tx) => {
       const store = tx.objectStore(STORE_NOTES);
       const req = store.get(noteId);
       req.onsuccess = () => {
-        if (req.result) store.put(update(req.result as NoteDocument));
+        if (!req.result) return;
+        store.put(update(req.result as NoteDocument));
+        this.markFallbackWrite(tx, `note:${noteId}`);
       };
     });
   }
@@ -440,6 +467,7 @@ class QuireStorage {
         this.privateModeWarning = false;
         logDiagnostic('info', 'storage', 'Initialized SQLite WASM (opfs-sahpool) + OPFS worker');
         await this.migrateFromLegacyV1IfNeeded();
+        await this.recoverFallbackWrites();
         return;
       } catch (err) {
         logDiagnostic(
@@ -575,6 +603,85 @@ class QuireStorage {
     }
   }
 
+  /** Notes a write made while SQLite was unexpectedly unavailable, for recoverFallbackWrites. */
+  private markFallbackWrite(tx: IDBTransaction, item: string): void {
+    if (!this.privateModeWarning) return;
+    tx.objectStore(STORE_META).put(Date.now(), FALLBACK_MARKER_PREFIX + item);
+    try {
+      localStorage.setItem(FALLBACK_FLAG_KEY, '1');
+    } catch {
+      // The markers stay in IndexedDB; only the automatic import on next launch is lost
+    }
+  }
+
+  /**
+   * Imports notes, folders and blobs saved in an earlier session that had to fall back to
+   * IndexedDB (locked OPFS handles, worker load failure). Never overwrites a SQLite note.
+   */
+  private async recoverFallbackWrites(): Promise<void> {
+    try {
+      if (!localStorage.getItem(FALLBACK_FLAG_KEY)) return;
+    } catch {
+      return;
+    }
+    try {
+      const keys = (
+        (await this.readLegacy<IDBValidKey[]>(STORE_META, (store) => store.getAllKeys())) ?? []
+      )
+        .map(String)
+        .filter((key) => key.startsWith(FALLBACK_MARKER_PREFIX));
+      let failed = 0;
+      for (const key of keys) {
+        const item = key.slice(FALLBACK_MARKER_PREFIX.length);
+        const id = item.slice(item.indexOf(':') + 1);
+        try {
+          if (item.startsWith('blob:')) {
+            const value = await this.readLegacy<Uint8Array>(STORE_BLOBS, (store) => store.get(id));
+            if (value) {
+              const copy = new Uint8Array(value);
+              await this.callWorker('saveBlob', { key: id, data: copy }, [copy.buffer]);
+            }
+          } else if (item.startsWith('folder:')) {
+            const folder = await this.readLegacy<Folder>(STORE_FOLDERS, (store) => store.get(id));
+            const current = (await this.callWorker<Folder[] | null>('loadAllFolders')) ?? [];
+            if (folder && !current.some((f) => f.id === id)) {
+              await this.callWorker('saveFolder', { folder });
+            }
+          } else if (item.startsWith('note:')) {
+            const note = await this.readLegacy<NoteDocument>(STORE_NOTES, (store) => store.get(id));
+            const current = note
+              ? await this.callWorker<NoteDocument | null>('loadNote', { noteId: id })
+              : null;
+            if (note && !current) {
+              await this.callWorker('saveNote', { note });
+            } else if (
+              note &&
+              current &&
+              !note.deletedAt &&
+              (current.hlc?.ts !== note.hlc?.ts || current.hlc?.counter !== note.hlc?.counter)
+            ) {
+              await this.callWorker('saveNote', { note: copyRecoveredNote(note) });
+            }
+          }
+          await this.writeLegacy(STORE_META, (tx) => {
+            tx.objectStore(STORE_META).delete(key);
+          });
+        } catch (err) {
+          failed++;
+          logDiagnostic('error', 'storage.recovery', `Could not recover ${item}; will retry`, err);
+        }
+      }
+      if (failed === 0) localStorage.removeItem(FALLBACK_FLAG_KEY);
+      logDiagnostic(
+        'info',
+        'storage.recovery',
+        `Recovered ${keys.length - failed} of ${keys.length} items saved in the IndexedDB fallback`
+      );
+    } catch (err) {
+      logDiagnostic('error', 'storage.recovery', 'Fallback recovery failed; will retry', err);
+    }
+  }
+
   async pauseForLockHandoff(): Promise<void> {
     this.handoffEpoch++;
     if (!this.initPromise) return;
@@ -692,8 +799,9 @@ class QuireStorage {
       await this.callWorker('saveBlob', { key, data: bytes }, [bytes.buffer]);
       return;
     }
-    await this.writeLegacy(STORE_BLOBS, (tx) => {
+    await this.writeLegacy([STORE_BLOBS, STORE_META], (tx) => {
       tx.objectStore(STORE_BLOBS).put(bytes, key);
+      this.markFallbackWrite(tx, `blob:${key}`);
     });
   }
 
@@ -771,8 +879,9 @@ class QuireStorage {
       await this.callWorker('saveNote', { note, dirtyPageIds });
       return;
     }
-    await this.writeLegacy(STORE_NOTES, (tx) => {
+    await this.writeLegacy([STORE_NOTES, STORE_META], (tx) => {
       tx.objectStore(STORE_NOTES).put(note);
+      this.markFallbackWrite(tx, `note:${note.id}`);
     });
   }
 
@@ -899,8 +1008,9 @@ class QuireStorage {
       await this.callWorker('saveFolder', { folder });
       return;
     }
-    await this.writeLegacy(STORE_FOLDERS, (tx) => {
+    await this.writeLegacy([STORE_FOLDERS, STORE_META], (tx) => {
       tx.objectStore(STORE_FOLDERS).put(folder);
+      this.markFallbackWrite(tx, `folder:${folder.id}`);
     });
   }
 
