@@ -33,6 +33,29 @@ function sameStrokeRefs(a: VectorStroke[], b: VectorStroke[]): boolean {
   return true;
 }
 
+/** Mirrors renderDryPenLayer: whether a stroke is drawn as a not-yet-replayed ghost at time `t`. */
+function isReplayGhost(s: VectorStroke, sessionId: string | null, t: number): boolean {
+  if (!sessionId || s.audioSessionId !== sessionId || s.startAudioMs === undefined) return false;
+  return t < s.startAudioMs || (s.endAudioMs !== undefined && t <= s.endAudioMs);
+}
+
+/**
+ * Playback advances the clock on every display frame, but the dry layer only changes when a stroke
+ * crosses between ghost and full ink. Holds the last time that made a visible difference.
+ */
+function useHeldReplayTime(strokes: VectorStroke[], sessionId: string | null, timeMs: number): number {
+  const heldRef = useRef(timeMs);
+  if (!sessionId) return 0;
+  const held = heldRef.current;
+  if (
+    held !== timeMs &&
+    strokes.some((s) => isReplayGhost(s, sessionId, held) !== isReplayGhost(s, sessionId, timeMs))
+  ) {
+    heldRef.current = timeMs;
+  }
+  return heldRef.current;
+}
+
 interface PageSlotProps {
   page: PageDescriptor;
   pageIndex: number;
@@ -73,6 +96,8 @@ export const PageSlot = memo(function PageSlot(props: PageSlotProps) {
   const drawingActive = activeTool !== 'pan' && activeTool !== 'text' && fingerDrawMode;
   const ownsTextBox =
     isVisible && selectedTextBoxId !== null && textBoxes.some((b) => b.id === selectedTextBoxId);
+  const replaySessionId = isVisible ? props.replaySessionId : null;
+  const replayTimeMs = useHeldReplayTime(props.strokes, replaySessionId, props.replayTimeMs);
   const ownsImage = isVisible && selectedImageId !== null && images.some((i) => i.id === selectedImageId);
 
   return (
@@ -82,6 +107,8 @@ export const PageSlot = memo(function PageSlot(props: PageSlotProps) {
       activeTool={isVisible ? activeTool : drawingActive ? 'pen' : 'pan'}
       selectedTextBoxId={ownsTextBox ? selectedTextBoxId : null}
       selectedImageId={ownsImage ? selectedImageId : null}
+      replaySessionId={replaySessionId}
+      replayTimeMs={replayTimeMs}
     />
   );
 });
