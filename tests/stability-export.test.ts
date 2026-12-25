@@ -320,6 +320,17 @@ describe('ExportWorker failure', () => {
 });
 
 describe('Full-library backup', () => {
+  it('still backs up notes when the settings row is corrupt', async () => {
+    await quireStorage.saveNote(createNewNote(DEFAULT_SETTINGS, null, 'Good'));
+    const spy = vi.spyOn(quireStorage, 'loadSettings').mockRejectedValue(new Error('Unexpected end of JSON input'));
+    try {
+      const manifest = JSON.parse(strFromU8(unzipSync(await exportFullLibraryBackup())['manifest.json']));
+      expect(manifest.notes).toHaveLength(1);
+    } finally {
+      spy.mockRestore();
+    }
+  });
+
   it('still backs up healthy notes when one note or attachment is unreadable', async () => {
     const good = createNewNote(DEFAULT_SETTINGS, null, 'Good');
     const pid = good.pages[0].pageId;
