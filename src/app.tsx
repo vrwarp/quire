@@ -1613,6 +1613,9 @@ const NoteCard = memo(function NoteCard({
         >
           {thumbUrl && (
             <img
+              // Must precede src: attributes are applied in order and src starts the load
+              loading="lazy"
+              decoding="async"
               src={thumbUrl}
               alt=""
               style={{
