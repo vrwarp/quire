@@ -90,12 +90,11 @@ function closeDocEntry(mod: WrappedPdfiumModule, entry: OpenDocEntry): void {
   }
 }
 
-function evictDocsIfNeeded(mod: WrappedPdfiumModule, keepKey?: string): void {
-  while (openDocs.size > MAX_OPEN_DOCS) {
+function evictDocsIfNeeded(mod: WrappedPdfiumModule, maxDocs: number): void {
+  while (openDocs.size > maxDocs) {
     let oldestKey: string | null = null;
     let oldestTime = Infinity;
     for (const [k, v] of openDocs.entries()) {
-      if (k === keepKey) continue;
       if (v.lastUsed < oldestTime) {
         oldestTime = v.lastUsed;
         oldestKey = k;
@@ -151,10 +150,11 @@ function ensureOpenDoc(
     return existing;
   }
   if (!bytes) return null;
+  // Make room first: the heap never shrinks, so a third large PDF must reuse a closed one's space
+  evictDocsIfNeeded(mod, MAX_OPEN_DOCS - 1);
   const opened = openMemDoc(mod, bytes, '');
   const entry: OpenDocEntry = { ...opened, lastUsed: Date.now() };
   openDocs.set(blobKey, entry);
-  evictDocsIfNeeded(mod, blobKey);
   return entry;
 }
 
