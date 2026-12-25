@@ -34,6 +34,9 @@ const BLOCK_BYTES = BLOCK_RECORDS * RECORD_BYTES; // 524,288 bytes (512 KB)
 const OPFS_TRACE_FILENAME = 'quire-input-trace.bin';
 // Upper bound on how much staged input a page reload / WebContent process kill can lose
 const OPFS_PERSIST_INTERVAL_MS = 2000;
+// The trace shares the origin's quota with the user's notes, so the file must stay bounded. Trimming
+// a quarter at a time keeps the cost of moving the retained records down rare.
+const OPFS_TRIM_TO_RECORDS = Math.floor(MAX_RETAINED_RECORDS * 0.75);
 
 interface SyncAccessHandleLike {
   getSize(): number;
@@ -101,6 +104,7 @@ async function initOpfs(): Promise<void> {
     opfsRecords = existingRecs;
     totalRecorded += existingRecs;
     backend = 'opfs';
+    if (opfsRecords > MAX_RETAINED_RECORDS) trimOpfsTo(OPFS_TRIM_TO_RECORDS);
 
     // If any compressed segments accumulated while OPFS was initializing, flush them to OPFS
     if (compressedSegments.length > 0) {
@@ -132,6 +136,21 @@ function tallyDecisions(arr: Float64Array, count: number): void {
   }
 }
 
+/** Drops the oldest records so only the newest `keep` remain, moving them down in place. */
+function trimOpfsTo(keep: number): void {
+  if (!opfsHandle || opfsRecords <= keep) return;
+  const drop = opfsRecords - keep;
+  const block = new Uint8Array(BLOCK_BYTES);
+  for (let moved = 0; moved < keep; moved += BLOCK_RECORDS) {
+    const view = block.subarray(0, Math.min(BLOCK_RECORDS, keep - moved) * RECORD_BYTES);
+    opfsHandle.read(view, { at: (drop + moved) * RECORD_BYTES });
+    opfsHandle.write(view, { at: moved * RECORD_BYTES });
+  }
+  opfsHandle.truncate(keep * RECORD_BYTES);
+  opfsRecords = keep;
+  droppedRecords += drop;
+}
+
 function flushStagingToStorage(): void {
   if (stagingCount === 0) return;
   const byteLen = stagingCount * RECORD_BYTES;
@@ -143,6 +162,13 @@ function flushStagingToStorage(): void {
       opfsHandle.write(view, { at: writeAt });
       opfsRecords += stagingCount;
       stagingCount = 0;
+      if (opfsRecords > MAX_RETAINED_RECORDS) {
+        try {
+          trimOpfsTo(OPFS_TRIM_TO_RECORDS);
+        } catch {
+          // The next write reports a broken handle
+        }
+      }
       return;
     } catch {
       // Fall through to compressed memory if OPFS write fails (e.g. quota exceeded)

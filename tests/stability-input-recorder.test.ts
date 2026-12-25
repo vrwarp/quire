@@ -1,0 +1,138 @@
+import { afterEach, describe, expect, it, vi } from 'vitest';
+import { gunzipSync, strFromU8 } from 'fflate';
+import {
+  ArbitrationDecision,
+  CHUNK_CAPACITY,
+  InputEventKind,
+  MAX_RETAINED_RECORDS,
+  RECORD_STRIDE,
+  type InputRecorderFromWorkerMessage,
+  type InputRecorderToWorkerMessage,
+} from '../src/engine/inputRecorderProtocol';
+
+const RECORD_BYTES = RECORD_STRIDE * 8;
+
+/** In-memory stand-in for the exclusive OPFS sync access handle. */
+class FakeHandle {
+  closed = false;
+  quotaBytes = Infinity;
+  broken = false;
+  bytes: Uint8Array;
+  constructor(initial = new Uint8Array(0)) {
+    this.bytes = initial;
+  }
+  private check() {
+    if (this.closed || this.broken) throw new DOMException('closed', 'InvalidStateError');
+  }
+  getSize() {
+    this.check();
+    return this.bytes.byteLength;
+  }
+  truncate(n: number) {
+    this.check();
+    const next = new Uint8Array(n);
+    next.set(this.bytes.subarray(0, n));
+    this.bytes = next;
+  }
+  write(view: Uint8Array, opts?: { at?: number }) {
+    this.check();
+    const at = opts?.at ?? 0;
+    const end = at + view.byteLength;
+    if (end > this.bytes.byteLength) {
+      if (end > this.quotaBytes) throw new DOMException('full', 'QuotaExceededError');
+      this.truncate(end);
+    }
+    this.bytes.set(view, at);
+    return view.byteLength;
+  }
+  read(view: Uint8Array, opts?: { at?: number }) {
+    this.check();
+    const src = this.bytes.subarray(opts?.at ?? 0, (opts?.at ?? 0) + view.byteLength);
+    view.set(src);
+    return src.byteLength;
+  }
+  flush() {
+    this.check();
+  }
+  close() {
+    this.closed = true;
+  }
+}
+
+function makeRecords(count: number, firstId = 0): ArrayBuffer {
+  const arr = new Float64Array(CHUNK_CAPACITY * RECORD_STRIDE);
+  for (let i = 0; i < count; i++) {
+    arr[i * RECORD_STRIDE + 2] = InputEventKind.POINTER_MOVE;
+    arr[i * RECORD_STRIDE + 3] = firstId + i;
+    arr[i * RECORD_STRIDE + 15] = ArbitrationDecision.NONE;
+  }
+  return arr.buffer;
+}
+
+async function startWorker(createSyncAccessHandle: () => Promise<unknown>) {
+  vi.resetModules();
+  const posted: InputRecorderFromWorkerMessage[] = [];
+  vi.stubGlobal('postMessage', (m: InputRecorderFromWorkerMessage) => posted.push(m));
+  Object.defineProperty(navigator, 'storage', {
+    configurable: true,
+    value: {
+      getDirectory: async () => ({ getFileHandle: async () => ({ createSyncAccessHandle }) }),
+    },
+  });
+  await import('../src/workers/inputRecorder.worker');
+  const handler = self.onmessage as unknown as (ev: { data: unknown }) => Promise<void>;
+  const send = (msg: InputRecorderToWorkerMessage) => handler({ data: msg });
+  let reqId = 1;
+  return {
+    posted,
+    send,
+    async stats() {
+      const id = reqId++;
+      await send({ type: 'stats', reqId: id });
+      const res = posted.find((m) => m.type === 'stats' && m.reqId === id);
+      return (res as Extract<InputRecorderFromWorkerMessage, { type: 'stats' }>).stats;
+    },
+    async exportIds() {
+      const id = reqId++;
+      await send({ type: 'export', reqId: id, compress: true, meta: {} as never });
+      const res = posted.find((m) => m.type === 'export-result' && m.reqId === id) as Extract<
+        InputRecorderFromWorkerMessage,
+        { type: 'export-result' }
+      >;
+      const lines = strFromU8(gunzipSync(new Uint8Array(res.buffer))).trim().split('\n');
+      return lines.slice(1).map((l) => (JSON.parse(l) as { id: number }).id);
+    },
+  };
+}
+
+describe('input recorder worker', () => {
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    self.onmessage = null;
+    delete (navigator as unknown as Record<string, unknown>).storage;
+  });
+
+  it('caps the OPFS trace so it cannot eat the quota notes are saved to', async () => {
+    // Sparse handle: only the size matters, so 190 MB never has to exist
+    let size = MAX_RETAINED_RECORDS * RECORD_BYTES;
+    const handle = {
+      getSize: () => size,
+      truncate: (n: number) => void (size = n),
+      write: (v: Uint8Array, o: { at: number }) => {
+        size = Math.max(size, o.at + v.byteLength);
+        return v.byteLength;
+      },
+      read: (v: Uint8Array) => v.byteLength,
+      flush: () => {},
+      close: () => {},
+    };
+    const w = await startWorker(async () => handle);
+    await w.stats();
+    await w.send({ type: 'chunk', buffer: makeRecords(10), count: 10 });
+    await w.send({ type: 'persist' });
+    expect(size).toBeLessThan(MAX_RETAINED_RECORDS * RECORD_BYTES);
+    const stats = await w.stats();
+    expect(stats.retainedRecords * RECORD_BYTES).toBe(size);
+    expect(stats.droppedRecords + stats.retainedRecords).toBe(MAX_RETAINED_RECORDS + 10);
+  });
+});
