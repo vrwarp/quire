@@ -1,7 +1,8 @@
+import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import type { BBox, NoteDocument, PageDescriptor, VectorStroke } from '../src/types';
 import { decodeLatestWalFrame, decodePageQbin, encodePageQbin, encodeWalFrame } from '../src/engine/qbin';
-import { PageSpatialIndex, computePageLayoutOffsets } from '../src/engine/spatialIndex';
+import { PageSpatialIndex, STAGE_SPACING, computePageLayoutOffsets } from '../src/engine/spatialIndex';
 import { mergeNoteVersions } from '../src/engine/syncEngine';
 
 /** Deterministic PRNG so failures reproduce. */
@@ -208,12 +209,32 @@ describe('computePageLayoutOffsets', () => {
     ] as PageDescriptor[];
     const first = computePageLayoutOffsets(pages, 1, 'vertical');
     expect(computePageLayoutOffsets(pages, 1, 'vertical')).toBe(first);
-    expect([...first.starts]).toEqual([28, 250]);
+    expect([...first.starts]).toEqual([80, 304]);
 
-    expect([...computePageLayoutOffsets(pages, 2, 'vertical').starts]).toEqual([28, 450]);
-    expect([...computePageLayoutOffsets(pages, 2, 'horizontal').starts]).toEqual([28, 250]);
-    expect([...computePageLayoutOffsets(pages, 2, 'horizontal', 0).starts]).toEqual([28, 228]);
+    expect([...computePageLayoutOffsets(pages, 2, 'vertical').starts]).toEqual([80, 504]);
+    expect([...computePageLayoutOffsets(pages, 2, 'horizontal').starts]).toEqual([36, 264]);
+    expect([...computePageLayoutOffsets(pages, 2, 'horizontal', 0).starts]).toEqual([36, 236]);
     expect([...computePageLayoutOffsets(pages, 2, 'horizontal', 0, 0).starts]).toEqual([0, 200]);
     expect([...computePageLayoutOffsets([pages[1]], 2, 'horizontal', 0, 0).ends]).toEqual([600]);
+  });
+
+  it('uses the padding and gap the stylesheet lays pages out with', () => {
+    const css = readFileSync('src/styles/index.css', 'utf8');
+    const rule = (selector: string) => {
+      const start = css.indexOf(`\n${selector} {`);
+      expect(start).toBeGreaterThan(-1);
+      return css.slice(start, css.indexOf('}', start));
+    };
+    const [top] = /padding: (.+);/.exec(rule('.stage-scroller'))![1].split(' ');
+    const left = /padding: (.+);/.exec(rule('.stage-scroller.dir-horizontal'))![1].split(' ')[3];
+    const gap = (dir: string) => /gap: (.+);/.exec(rule(`.stage-pages-track.dir-${dir}`))![1];
+    expect([top, gap('vertical')]).toEqual([
+      `${STAGE_SPACING.vertical.leadingPadPx}px`,
+      `${STAGE_SPACING.vertical.gapPx}px`,
+    ]);
+    expect([left, gap('horizontal')]).toEqual([
+      `${STAGE_SPACING.horizontal.leadingPadPx}px`,
+      `${STAGE_SPACING.horizontal.gapPx}px`,
+    ]);
   });
 });

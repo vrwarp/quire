@@ -197,6 +197,12 @@ export interface PageLayoutOffsets {
   centers: Float64Array;
 }
 
+/** Must match `.stage-scroller` padding and `.stage-pages-track` gap in styles/index.css. */
+export const STAGE_SPACING: Record<ScrollDirection, { gapPx: number; leadingPadPx: number }> = {
+  vertical: { gapPx: 24, leadingPadPx: 80 },
+  horizontal: { gapPx: 28, leadingPadPx: 36 },
+};
+
 // NoteEditor asks for the offsets on every render (playback ticks, page changes), nearly always
 // with the inputs of the previous call. Results are read-only, so that call's can be shared.
 let lastLayout: {
@@ -212,8 +218,8 @@ export function computePageLayoutOffsets(
   pages: PageDescriptor[],
   zoom: number,
   direction: ScrollDirection,
-  gapPx = 22,
-  leadingPadPx = 28
+  gapPx = STAGE_SPACING[direction].gapPx,
+  leadingPadPx = STAGE_SPACING[direction].leadingPadPx
 ): PageLayoutOffsets {
   if (
     lastLayout !== null &&
