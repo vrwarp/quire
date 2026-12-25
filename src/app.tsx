@@ -992,7 +992,8 @@ export function App() {
 
   // While a note is open the grid is unmounted, but every stroke commit still replaces noteSummaries.
   const libraryVisible = !activeNote;
-  const visibleLibraryNotes = useMemo(() => {
+  // Sorted ahead of the search so that typing only filters: title sort is costly for thousands of notes
+  const sortedLibraryNotes = useMemo(() => {
     if (!libraryVisible) return NO_NOTES;
     let base: NoteSummary[];
     if (filter.kind === 'trash') {
@@ -1008,17 +1009,19 @@ export function App() {
       }
     }
 
-    const searched =
-      searchQuery.trim() && ftsMatchedIds
-        ? base.filter((n) => ftsMatchedIds.has(n.id))
-        : searchNotes(base, folders, searchQuery);
-
-    const sorted = [...searched].sort((a, b) => {
+    return [...base].sort((a, b) => {
       if (sortKey === 'title') return a.title.localeCompare(b.title);
       return b[sortKey] - a[sortKey];
     });
-    return filter.kind === 'recents' ? sorted.slice(0, 12) : sorted;
-  }, [libraryVisible, noteSummaries, activeNotes, folders, filter, searchQuery, ftsMatchedIds, sortKey]);
+  }, [libraryVisible, noteSummaries, activeNotes, filter, sortKey]);
+
+  const visibleLibraryNotes = useMemo(() => {
+    const searched =
+      searchQuery.trim() && ftsMatchedIds
+        ? sortedLibraryNotes.filter((n) => ftsMatchedIds.has(n.id))
+        : searchNotes(sortedLibraryNotes, folders, searchQuery);
+    return filter.kind === 'recents' ? searched.slice(0, 12) : searched;
+  }, [sortedLibraryNotes, folders, filter, searchQuery, ftsMatchedIds]);
 
   const sidebarNotesRef = useRef(noteSummaries);
   if (!sameSidebarNotes(sidebarNotesRef.current, noteSummaries)) {
