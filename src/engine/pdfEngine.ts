@@ -39,6 +39,13 @@ interface DocJob {
   params: Record<string, unknown>;
   resolve: (v: unknown) => void;
   reject: (e: Error) => void;
+  /** Checked when a worker frees up; a true result drops the job (it resolves null). */
+  isStale?: () => boolean;
+}
+
+interface InFlightTile {
+  promise: Promise<ImageBitmap | null>;
+  signals: Array<AbortSignal | undefined>;
 }
 
 // A second worker opens its own copy of a PDF only up to this size
@@ -60,7 +67,7 @@ class PdfEngine {
   private blobSizes = new Map<string, number>();
   private readonly poolSize = 2;
   private tileCache = new Map<string, CachedTile>();
-  private inFlightTiles = new Map<string, Promise<ImageBitmap | null>>();
+  private inFlightTiles = new Map<string, InFlightTile>();
   private readonly maxCachedTiles = 16;
   // Links of a stored PDF page never change (each import gets a fresh blob key), while callers ask
   // again on every zoom step.
@@ -144,7 +151,8 @@ class PdfEngine {
   private callDoc<T>(
     method: DocJob['method'],
     blobKey: string,
-    params: Record<string, unknown>
+    params: Record<string, unknown>,
+    isStale?: () => boolean
   ): Promise<T | null> {
     return new Promise<T | null>((resolve, reject) => {
       const job: DocJob = {
@@ -153,6 +161,7 @@ class PdfEngine {
         params: { ...params, blobKey },
         resolve: (v) => resolve(v as T | null),
         reject,
+        isStale,
       };
       const firstLinkJob =
         method === 'renderTile' ? this.queue.findIndex((j) => j.method === 'getPageLinks') : -1;
@@ -166,6 +175,11 @@ class PdfEngine {
     let i = 0;
     while (i < this.queue.length) {
       const job = this.queue[i];
+      if (job.isStale?.()) {
+        this.queue.splice(i, 1);
+        job.resolve(null);
+        continue;
+      }
       let slot: WorkerSlot | null;
       try {
         slot = this.slotForBlob(job.blobKey);
@@ -243,6 +257,8 @@ class PdfEngine {
 
     const blobKey = `pdf_${createId('blob')}`;
     const slot = this.idleSlot() ?? this.pool[0];
+    const wasIdle = !slot.busy;
+    slot.busy = true; // renders for the open note go to the other worker meanwhile
     const copy = new Uint8Array(bytes);
     const inspected = await this.callSlot<{
       pageCount: number;
@@ -254,7 +270,11 @@ class PdfEngine {
       'inspectAndUnlock',
       { bytes: copy, password: password ?? '', keepOpenAs: blobKey },
       [copy.buffer]
-    );
+    ).finally(() => {
+      if (!wasIdle) return;
+      slot.busy = false;
+      this.pumpQueue();
+    });
     if (inspected.keptOpen) {
       slot.knownBlobs.add(blobKey);
       this.blobSizes.set(blobKey, bytes.byteLength);
@@ -292,11 +312,15 @@ class PdfEngine {
     };
   }
 
+  /**
+   * Resolves null without rendering if every caller's `signal` aborts while the request is queued.
+   */
   async renderPageTile(
     blobKey: string,
     pdfPageNumber: number,
     scale: number,
-    rotation: 0 | 90 | 180 | 270 = 0
+    rotation: 0 | 90 | 180 | 270 = 0,
+    options: { signal?: AbortSignal } = {}
   ): Promise<ImageBitmap | null> {
     const quantizedScale = Math.max(0.25, Math.round(scale * 4) / 4);
     const cacheKey = `${blobKey}:${pdfPageNumber}:${quantizedScale}:${rotation}`;
@@ -307,7 +331,11 @@ class PdfEngine {
     }
 
     const inFlight = this.inFlightTiles.get(cacheKey);
-    if (inFlight) return inFlight;
+    if (inFlight) {
+      inFlight.signals.push(options.signal);
+      return inFlight.promise;
+    }
+    const signals = [options.signal];
 
     const pageKey = `${blobKey}:${pdfPageNumber}`;
     const includeLinks = !this.linkCache.has(pageKey);
@@ -316,7 +344,14 @@ class PdfEngine {
         const res = await this.callDoc<{ bitmap?: ImageBitmap; links?: PdfLinkAnnotation[] }>(
           'renderTile',
           blobKey,
-          { pageNumber: pdfPageNumber, scale: quantizedScale, rotation, includeLinks }
+          { pageNumber: pdfPageNumber, scale: quantizedScale, rotation, includeLinks },
+          () => {
+            if (!signals.every((s) => s?.aborted)) return false;
+            // Unregister right away so that a new caller cannot join a dropped render
+            this.inFlightTiles.delete(cacheKey);
+            this.inFlightTileByPage.delete(pageKey);
+            return true;
+          }
         );
         if (res?.links) this.rememberLinks(pageKey, res.links);
         const bitmap = res?.bitmap ?? null;
@@ -331,10 +366,11 @@ class PdfEngine {
       }
     })();
 
-    this.inFlightTiles.set(cacheKey, promise);
+    const entry: InFlightTile = { promise, signals };
+    this.inFlightTiles.set(cacheKey, entry);
     if (includeLinks) this.inFlightTileByPage.set(pageKey, promise);
     void promise.then(() => {
-      this.inFlightTiles.delete(cacheKey);
+      if (this.inFlightTiles.get(cacheKey) === entry) this.inFlightTiles.delete(cacheKey);
       if (this.inFlightTileByPage.get(pageKey) === promise) this.inFlightTileByPage.delete(pageKey);
     });
     return promise;
@@ -348,15 +384,16 @@ class PdfEngine {
     pdfPageNumber: number,
     scale: number,
     rotation: 0 | 90 | 180 | 270,
-    subRect: PdfSubRect
+    subRect: PdfSubRect,
+    options: { signal?: AbortSignal } = {}
   ): Promise<ImageBitmap | null> {
     try {
-      const res = await this.callDoc<{ bitmap?: ImageBitmap }>('renderTile', blobKey, {
-        pageNumber: pdfPageNumber,
-        scale,
-        rotation,
-        subRect,
-      });
+      const res = await this.callDoc<{ bitmap?: ImageBitmap }>(
+        'renderTile',
+        blobKey,
+        { pageNumber: pdfPageNumber, scale, rotation, subRect },
+        () => options.signal?.aborted === true
+      );
       return res?.bitmap ?? null;
     } catch {
       return null;
@@ -371,13 +408,18 @@ class PdfEngine {
     }
   }
 
-  async getPageLinks(blobKey: string, pdfPageNumber: number): Promise<PdfLinkAnnotation[]> {
+  async getPageLinks(
+    blobKey: string,
+    pdfPageNumber: number,
+    options: { signal?: AbortSignal } = {}
+  ): Promise<PdfLinkAnnotation[]> {
     const pageKey = `${blobKey}:${pdfPageNumber}`;
     // A tile render in flight for this page brings the links along
     const tile = this.inFlightTileByPage.get(pageKey);
     if (tile && !this.linkCache.has(pageKey)) await tile;
     const cached = this.linkCache.get(pageKey);
     if (cached) return cached;
+    if (options.signal?.aborted) return [];
 
     let request = this.inFlightLinks.get(pageKey);
     if (!request) {

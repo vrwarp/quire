@@ -140,3 +140,29 @@ describe('pdfEngine scheduling', () => {
     expect(ok).not.toBeNull();
   });
 });
+
+describe('pdfEngine cancellation', () => {
+  it('drops queued tiles whose callers all left, and only those', async () => {
+    const engine = await freshEngine();
+    await engine.renderPageTile('a', 99, 1);
+    FakeWorker.calls = [];
+
+    const gone = new AbortController();
+    const tiles = Array.from({ length: 10 }, (_, i) =>
+      engine.renderPageTile('a', i + 1, 1, 0, { signal: gone.signal })
+    );
+    const shared = engine.renderPageTile('a', 10, 1); // same tile as the last one, still wanted
+    gone.abort();
+    const again = engine.renderPageTile('a', 5, 1);
+
+    const results = await Promise.all(tiles);
+    expect(await shared).not.toBeNull();
+    expect(await again).not.toBeNull();
+    // Two were already running when the callers left; 5 and 10 have a live caller
+    const rendered = new Set(FakeWorker.calls.map((c) => c.params.pageNumber));
+    expect([...rendered].sort((a, b) => Number(a) - Number(b))).toEqual([1, 2, 5, 10]);
+    expect(results.filter(Boolean).length).toBe(4);
+    // A dropped tile can be requested again
+    expect(await engine.renderPageTile('a', 7, 1)).not.toBeNull();
+  });
+});
