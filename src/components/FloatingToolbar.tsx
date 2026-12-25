@@ -61,8 +61,6 @@ interface DragState {
   pointerId: number;
   startX: number;
   startY: number;
-  currentX: number;
-  currentY: number;
   dragging: boolean;
   outsideToolbar: boolean;
   deleteArmed: boolean;
@@ -78,6 +76,9 @@ const ERASER_VISUAL_DIAMETER_PX: Record<EraserSizePreset, number> = {
   medium: 14,
   large: 21,
 };
+
+const ghostTransform = (x: number, y: number): string =>
+  `translate(${x}px, ${y}px) translate(-50%, -50%)`;
 
 export function FloatingToolbar({
   settings,
@@ -109,6 +110,9 @@ export function FloatingToolbar({
   editModeRef.current = editMode;
   const dragStateRef = useRef(dragState);
   dragStateRef.current = dragState;
+  // The drag ghost follows the pointer outside of state, so a move never re-renders the toolbar
+  const ghostRef = useRef<HTMLDivElement | null>(null);
+  const ghostPosRef = useRef({ x: 0, y: 0 });
 
   const longPressTimerRef = useRef<number>(0);
   const deleteHoldTimerRef = useRef<number>(0);
@@ -289,19 +293,27 @@ export function FloatingToolbar({
     const fromIndex = cur.toolPresets.findIndex((p) => p.id === presetId);
     if (fromIndex < 0) return;
 
-    let targetIndex = fromIndex;
-    for (let i = 0; i < cur.toolPresets.length; i++) {
-      const p = cur.toolPresets[i];
-      const btn = slotButtonRefs.current.get(p.id);
-      if (!btn) continue;
+    // Slots are laid out in order, so walk outwards and stop at the first midpoint that was not
+    // crossed: a move that reorders nothing measures the two neighbours instead of every slot.
+    const coord = isVerticalDock ? clientY : clientX;
+    const midOf = (index: number): number | null => {
+      const btn = slotButtonRefs.current.get(cur.toolPresets[index].id);
+      if (!btn) return null;
       const rect = btn.getBoundingClientRect();
-      const mid = isVerticalDock ? rect.top + rect.height / 2 : rect.left + rect.width / 2;
-      const coord = isVerticalDock ? clientY : clientX;
-      if (i < fromIndex && coord < mid) {
-        targetIndex = i;
-        break;
-      }
-      if (i > fromIndex && coord > mid) {
+      return isVerticalDock ? rect.top + rect.height / 2 : rect.left + rect.width / 2;
+    };
+    let targetIndex = fromIndex;
+    for (let i = fromIndex - 1; i >= 0; i--) {
+      const mid = midOf(i);
+      if (mid === null) continue;
+      if (coord >= mid) break;
+      targetIndex = i;
+    }
+    if (targetIndex === fromIndex) {
+      for (let i = fromIndex + 1; i < cur.toolPresets.length; i++) {
+        const mid = midOf(i);
+        if (mid === null) continue;
+        if (coord <= mid) break;
         targetIndex = i;
       }
     }
@@ -335,8 +347,6 @@ export function FloatingToolbar({
         pointerId,
         startX,
         startY,
-        currentX: startX,
-        currentY: startY,
         dragging: false,
         outsideToolbar: false,
         deleteArmed: false,
@@ -350,8 +360,6 @@ export function FloatingToolbar({
       pointerId,
       startX,
       startY,
-      currentX: startX,
-      currentY: startY,
       dragging: false,
       outsideToolbar: false,
       deleteArmed: false,
@@ -406,6 +414,10 @@ export function FloatingToolbar({
     if (!curDrag.dragging) {
       setOpenPopover(null);
     }
+    ghostPosRef.current = { x: e.clientX, y: e.clientY };
+    if (ghostRef.current) {
+      ghostRef.current.style.transform = ghostTransform(e.clientX, e.clientY);
+    }
     const outside = isPointOutsideToolbar(e.clientX, e.clientY);
     const canDelete = settingsRef.current.toolPresets.length > 1;
 
@@ -415,14 +427,9 @@ export function FloatingToolbar({
         deleteHoldTimerRef.current = 0;
       }
       maybeReorderDraggedPreset(curDrag.presetId, e.clientX, e.clientY);
-      setDragState({
-        ...curDrag,
-        currentX: e.clientX,
-        currentY: e.clientY,
-        dragging: true,
-        outsideToolbar: false,
-        deleteArmed: false,
-      });
+      if (!curDrag.dragging || curDrag.outsideToolbar || curDrag.deleteArmed) {
+        setDragState({ ...curDrag, dragging: true, outsideToolbar: false, deleteArmed: false });
+      }
     } else {
       if (!curDrag.outsideToolbar && canDelete && !deleteHoldTimerRef.current) {
         deleteHoldTimerRef.current = window.setTimeout(() => {
@@ -430,13 +437,9 @@ export function FloatingToolbar({
           setDragState((prev) => (prev && prev.outsideToolbar ? { ...prev, deleteArmed: true } : prev));
         }, DELETE_HOLD_MS);
       }
-      setDragState({
-        ...curDrag,
-        currentX: e.clientX,
-        currentY: e.clientY,
-        dragging: true,
-        outsideToolbar: true,
-      });
+      if (!curDrag.dragging || !curDrag.outsideToolbar) {
+        setDragState({ ...curDrag, dragging: true, outsideToolbar: true });
+      }
     }
   };
 
@@ -958,12 +961,14 @@ export function FloatingToolbar({
       {/* Floating Ghost when dragging a preset in Edit Mode */}
       {draggedPreset && dragState && (
         <div
+          ref={ghostRef}
           class={`preset-drag-ghost ${dragState.deleteArmed ? 'delete-armed' : ''} ${
             dragState.outsideToolbar ? 'outside' : ''
           }`}
           style={{
-            left: `${dragState.currentX}px`,
-            top: `${dragState.currentY}px`,
+            left: '0px',
+            top: '0px',
+            transform: ghostTransform(ghostPosRef.current.x, ghostPosRef.current.y),
           }}
           aria-live="polite"
         >

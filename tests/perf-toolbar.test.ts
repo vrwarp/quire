@@ -1,0 +1,141 @@
+import { h, render } from 'preact';
+import { act } from 'preact/test-utils';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+
+const resolveSpy = vi.hoisted(() => vi.fn((color: string) => color));
+vi.mock('../src/engine/canvasRenderer', () => ({ resolveStrokeColor: resolveSpy }));
+
+import { FloatingToolbar } from '../src/components/FloatingToolbar';
+import { DEFAULT_SETTINGS } from '../src/engine/storage';
+import { DEFAULT_TOOL_PRESETS } from '../src/engine/toolPresets';
+import type { AppSettings, ToolPreset } from '../src/types';
+
+const SLOT = 40;
+let host: HTMLDivElement;
+let settings: AppSettings;
+let measured: string[];
+const noop = () => {};
+
+const handlers = {
+  onSelectPreset: vi.fn(),
+  onSelectUtilityTool: vi.fn(),
+  onUpdateSettings: vi.fn((next: AppSettings) => {
+    settings = next;
+    draw();
+  }),
+};
+
+let extra: Record<string, unknown> = {};
+
+function draw() {
+  render(
+    h(FloatingToolbar, {
+      settings,
+      effectiveTool: 'pen',
+      activePreset: settings.toolPresets.find((p) => p.id === settings.activePresetId)!,
+      activePagePaperTheme: 'light',
+      zoom: 1,
+      closePopoverSignal: 0,
+      onUndo: noop,
+      onRedo: noop,
+      ...handlers,
+      ...extra,
+    }),
+    host
+  );
+}
+
+const slot = (id: string) => host.querySelector<HTMLButtonElement>(`[data-preset-id="${id}"]`)!;
+const order = () =>
+  [...host.querySelectorAll<HTMLElement>('[data-preset-id]')].map((el) => el.dataset.presetId);
+
+function pointer(target: EventTarget, type: string, clientX: number, clientY = 20) {
+  act(() => {
+    target.dispatchEvent(
+      new PointerEvent(type, { bubbles: true, pointerId: 1, pointerType: 'pen', clientX, clientY })
+    );
+  });
+}
+
+function enterEditMode(id: string, x: number) {
+  pointer(slot(id), 'pointerdown', x);
+  act(() => {
+    vi.advanceTimersByTime(500);
+  });
+}
+
+beforeEach(() => {
+  vi.useFakeTimers();
+  host = document.createElement('div');
+  document.body.append(host);
+  extra = {};
+  measured = [];
+  const presets: ToolPreset[] = DEFAULT_TOOL_PRESETS.map((p) => ({ ...p }));
+  settings = {
+    ...DEFAULT_SETTINGS,
+    toolbarDock: 'top',
+    toolPresets: presets,
+    activePresetId: presets[0].id,
+  };
+  // Slots in a row, SLOT px apart, inside a toolbar 0..400 x 0..40
+  vi.spyOn(Element.prototype, 'getBoundingClientRect').mockImplementation(function (this: Element) {
+    const id = (this as HTMLElement).dataset.presetId;
+    if (!id) return new DOMRect(0, 0, 400, 40);
+    measured.push(id);
+    return new DOMRect(order().indexOf(id) * SLOT, 0, SLOT, SLOT);
+  });
+  act(draw);
+});
+
+afterEach(() => {
+  act(() => render(null, host));
+  host.remove();
+  vi.restoreAllMocks();
+  vi.clearAllMocks();
+  vi.useRealTimers();
+});
+
+describe('toolbar preset drag', () => {
+  it('moves the ghost without re-rendering the toolbar and measures only neighbours', () => {
+    const [a] = settings.toolPresets;
+    enterEditMode(a.id, 20);
+    pointer(slot(a.id), 'pointermove', 30);
+    const ghost = host.querySelector<HTMLElement>('.preset-drag-ghost')!;
+    expect(ghost.style.transform).toBe('translate(30px, 20px) translate(-50%, -50%)');
+
+    resolveSpy.mockClear();
+    measured = [];
+    for (let x = 31; x <= 45; x++) pointer(slot(a.id), 'pointermove', x);
+    expect(ghost.style.transform).toBe('translate(45px, 20px) translate(-50%, -50%)');
+    expect(resolveSpy).not.toHaveBeenCalled();
+    expect(measured).toHaveLength(15);
+  });
+
+  it('reorders past every crossed slot in either direction', () => {
+    const ids = settings.toolPresets.map((p) => p.id);
+    enterEditMode(ids[0], 20);
+    pointer(slot(ids[0]), 'pointermove', 110);
+    expect(order()).toEqual([ids[1], ids[2], ids[0], ids[3]]);
+    pointer(slot(ids[0]), 'pointermove', 10);
+    expect(order()).toEqual(ids);
+    pointer(slot(ids[0]), 'pointerup', 10);
+    expect(host.querySelector('.preset-drag-ghost')).toBeNull();
+  });
+
+  it('arms and performs the delete after holding outside the toolbar', () => {
+    const ids = settings.toolPresets.map((p) => p.id);
+    enterEditMode(ids[1], 60);
+    pointer(slot(ids[1]), 'pointermove', 60, 200);
+    const ghost = () => host.querySelector<HTMLElement>('.preset-drag-ghost')!;
+    expect(ghost().className).toContain('outside');
+    act(() => {
+      vi.advanceTimersByTime(500);
+    });
+    expect(ghost().className).toContain('delete-armed');
+    pointer(slot(ids[1]), 'pointermove', 64, 210);
+    expect(ghost().className).toContain('delete-armed');
+    expect(ghost().style.transform).toBe('translate(64px, 210px) translate(-50%, -50%)');
+    pointer(slot(ids[1]), 'pointerup', 64, 210);
+    expect(order()).toEqual([ids[0], ids[2], ids[3]]);
+  });
+});
