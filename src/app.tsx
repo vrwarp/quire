@@ -386,22 +386,26 @@ export function App() {
   }, [hydrated, activeNoteId, noteSummaries]);
 
   // SQLite FTS5 async search across titles, folders, tags, and typed text boxes (<5ms)
+  // One query at a time: keystrokes typed while a query runs collapse into the latest one.
+  const searchTurnRef = useRef<Promise<void>>(Promise.resolve());
+  const trimmedQuery = searchQuery.trim();
   useEffect(() => {
-    const q = searchQuery.trim();
-    if (!q) {
+    if (!trimmedQuery) {
       setFtsMatchedIds(null);
       return;
     }
     let cancelled = false;
-    void quireStorage.searchNoteIds(q).then((ids) => {
-      if (!cancelled) {
-        setFtsMatchedIds(ids ? new Set(ids) : null);
-      }
-    });
+    searchTurnRef.current = searchTurnRef.current
+      .then(async () => {
+        if (cancelled) return;
+        const ids = await quireStorage.searchNoteIds(trimmedQuery);
+        if (!cancelled) setFtsMatchedIds(ids ? new Set(ids) : null);
+      })
+      .catch((err) => logDiagnostic('warn', 'search', 'Library search failed', err));
     return () => {
       cancelled = true;
     };
-  }, [searchQuery]);
+  }, [trimmedQuery]);
 
   // App-level recording elapsed timer
   useEffect(() => {
