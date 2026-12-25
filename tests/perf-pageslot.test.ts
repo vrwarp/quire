@@ -199,4 +199,20 @@ describe('PageSlot dry layer redraw bounds', () => {
     update({ strokes });
     expect(calls.pen).toEqual([['a']]);
   });
+
+  it('repaints only touching highlighters and keeps the page-wide color blend order', () => {
+    const hl = (id: string, x: number, y: number, color: string) =>
+      stroke(id, x, y, { tool: 'highlighter', color, width: 10 });
+    const far = hl('far', 400, 600, 'yellow');
+    const pink = hl('pink', 50, 50, 'pink');
+    const yellow = hl('yellow', 52, 50, 'yellow');
+    update({ strokes: [far, pink, yellow] });
+    expect(calls.hl).toEqual([['far', 'pink', 'yellow']]);
+    const added = hl('added', 51, 52, 'pink');
+    update({ strokes: [far, pink, yellow, added] });
+    expect(calls.hl).toEqual([['yellow', 'pink', 'added']]);
+    // Without `far`, pink composites before yellow everywhere: needs the full redraw
+    update({ strokes: [pink, yellow, added] });
+    expect(calls.hl).toEqual([['pink', 'yellow', 'added']]);
+  });
 });

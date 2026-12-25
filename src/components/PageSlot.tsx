@@ -160,6 +160,18 @@ function diffStrokes(
   return { damaged, appendOnly };
 }
 
+/** Highlighter colors composite in order of first use; that order decides how overlaps blend. */
+function highlighterColorOrder(strokes: VectorStroke[]): string[] {
+  return [...new Set(strokes.map((s) => s.color))];
+}
+
+/** True when the colors both lists share still composite in the same order. */
+function sameColorOrder(prev: string[], next: string[]): boolean {
+  const kept = prev.filter((c) => next.includes(c));
+  const shared = next.filter((c) => prev.includes(c));
+  return kept.every((c, i) => c === shared[i]);
+}
+
 /**
  * Repaints only the part of a stroke layer covered by `damaged`, passing the strokes that touch it to
  * `paint`. The clip sits on whole device pixels, so the result matches a full redraw exactly.
@@ -560,14 +572,29 @@ const PageSlotBody = memo(function PageSlotBody({
         sameStrokeRefs(prevHl.strokes, visibleHlStrokes);
 
       if (!hlUnchanged) {
-        renderDryHighlighterLayer(
-          hlCanvasRef.current,
-          visibleHlStrokes,
-          page.widthPt,
-          page.heightPt,
-          scale,
-          paperTheme
-        );
+        const hlCanvas = hlCanvasRef.current;
+        const paintHl = (hlStrokes: VectorStroke[]) =>
+          renderDryHighlighterLayer(hlCanvas, hlStrokes, page.widthPt, page.heightPt, scale, paperTheme);
+        const colors = highlighterColorOrder(visibleHlStrokes);
+        // An empty layer is a 1x1 canvas, so it always goes through the full path
+        const hlDiff =
+          prevHl !== null &&
+          prevHl.widthPt === page.widthPt &&
+          prevHl.heightPt === page.heightPt &&
+          prevHl.scale === scale &&
+          prevHl.paperTheme === paperTheme &&
+          prevHl.strokes.length > 0 &&
+          visibleHlStrokes.length > 0 &&
+          sameColorOrder(highlighterColorOrder(prevHl.strokes), colors)
+            ? diffStrokes(prevHl.strokes, visibleHlStrokes)
+            : null;
+        const repainted =
+          hlDiff !== null &&
+          (hlDiff.damaged.length === 0 ||
+            repaintDamage(hlCanvas, page, scale, hlDiff.damaged, visibleHlStrokes, (touching) =>
+              paintHl(touching.sort((a, b) => colors.indexOf(a.color) - colors.indexOf(b.color)))
+            ));
+        if (!repainted) paintHl(visibleHlStrokes);
         prevHlStateRef.current = {
           strokes: visibleHlStrokes,
           widthPt: page.widthPt,
