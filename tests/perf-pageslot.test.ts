@@ -1,0 +1,166 @@
+import { h, render } from 'preact';
+import { act } from 'preact/test-utils';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import type { PageDescriptor, VectorStroke } from '../src/types';
+
+const calls = vi.hoisted(() => ({
+  pen: [] as string[][],
+  append: [] as string[],
+  hl: [] as string[][],
+}));
+
+vi.mock('../src/engine/canvasRenderer', async (importActual) => {
+  const actual = await importActual<typeof import('../src/engine/canvasRenderer')>();
+  return {
+    ...actual,
+    renderDryPenLayer: (...args: Parameters<typeof actual.renderDryPenLayer>) => {
+      calls.pen.push(args[1].map((s) => s.id));
+      actual.renderDryPenLayer(...args);
+    },
+    appendDryPenStroke: (...args: Parameters<typeof actual.appendDryPenStroke>) => {
+      calls.append.push(args[1].id);
+      return actual.appendDryPenStroke(...args);
+    },
+    renderDryHighlighterLayer: (...args: Parameters<typeof actual.renderDryHighlighterLayer>) => {
+      calls.hl.push(args[1].map((s) => s.id));
+      actual.renderDryHighlighterLayer(...args);
+    },
+  };
+});
+
+const { PageSlot } = await import('../src/components/PageSlot');
+
+const page: PageDescriptor = {
+  pageId: 'pg',
+  orderKey: 'a',
+  widthPt: 600,
+  heightPt: 800,
+  source: { kind: 'template', template: 'blank' },
+} as PageDescriptor;
+
+function stroke(id: string, x: number, y: number, extra: Partial<VectorStroke> = {}): VectorStroke {
+  const pt = (dx: number) => ({ x: x + dx, y, pressure: 0.5, altitude: 1, azimuth: 0, dtMs: dx });
+  return {
+    id,
+    pageId: 'pg',
+    tool: 'pen',
+    color: '#18181b',
+    width: 2,
+    points: [pt(0), pt(2), pt(4)],
+    bbox: { minX: x, minY: y, maxX: x + 4, maxY: y },
+    ...extra,
+  };
+}
+
+const noop = () => {};
+const base = {
+  page,
+  pageIndex: 0,
+  zoom: 1,
+  isVisible: true,
+  effectivePaperTheme: 'light' as const,
+  invertPdf: false,
+  activeTool: 'pen' as const,
+  fingerDrawMode: false,
+  strokes: [] as VectorStroke[],
+  textBoxes: [],
+  images: [],
+  hiddenStrokeIds: new Set<string>(),
+  selectedTextBoxId: null,
+  selectedImageId: null,
+  replaySessionId: null as string | null,
+  replayTimeMs: 0,
+  onPointerDown: noop,
+  onPointerMove: noop,
+  onPointerUp: noop,
+  onSelectTextBox: noop,
+  onUpdateTextBox: noop,
+  onDeleteTextBox: noop,
+  onSelectImage: noop,
+  onUpdateImage: noop,
+  onDeleteImage: noop,
+  onJumpToPdfPage: noop,
+  onDropFile: noop,
+};
+
+describe('PageSlot dry layer redraw bounds', () => {
+  let host: HTMLDivElement;
+  const update = (props: Partial<typeof base>) => {
+    calls.pen.length = 0;
+    calls.append.length = 0;
+    calls.hl.length = 0;
+    void act(() => render(h(PageSlot, { ...base, ...props }), host));
+  };
+
+  beforeEach(() => {
+    const ctx = new Proxy({} as Record<string, unknown>, {
+      get: (t, k: string) => t[k] ?? noop,
+      set: (t, k: string, v) => ((t[k] = v), true),
+    });
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(ctx as never);
+    host = document.createElement('div');
+    document.body.appendChild(host);
+  });
+
+  afterEach(() => {
+    render(null, host);
+    host.remove();
+    vi.restoreAllMocks();
+  });
+
+  it('appends every stroke of a multi-stroke commit instead of redrawing the page', () => {
+    const strokes = [stroke('a', 50, 50), stroke('b', 300, 300)];
+    update({ strokes });
+    expect(calls.pen).toEqual([['a', 'b']]);
+    update({ strokes: [...strokes, stroke('c', 60, 60), stroke('d', 70, 70)] });
+    expect(calls.append).toEqual(['c', 'd']);
+    expect(calls.pen).toEqual([]);
+  });
+
+  it('repaints only strokes touching an erased, moved or hidden stroke, in z-order', () => {
+    const a = stroke('a', 50, 50);
+    const near = stroke('near', 52, 51);
+    const far = stroke('far', 400, 600);
+    const top = stroke('top', 51, 50);
+    update({ strokes: [a, near, far, top] });
+    update({ strokes: [near, far, top] });
+    expect(calls.pen).toEqual([['near', 'top']]);
+
+    const nearMoved = stroke('near', 400, 100);
+    update({ strokes: [nearMoved, far, top] });
+    expect(calls.pen).toEqual([['near', 'top']]);
+
+    update({ strokes: [nearMoved, far, top], hiddenStrokeIds: new Set(['far']) });
+    expect(calls.pen).toEqual([]);
+  });
+
+  it('falls back to a full redraw when strokes are reordered or the zoom changes', () => {
+    const a = stroke('a', 50, 50);
+    const b = stroke('b', 400, 600);
+    const c = stroke('c', 200, 200);
+    update({ strokes: [a, b, c] });
+    update({ strokes: [b, a, c] });
+    expect(calls.pen).toEqual([['b', 'a', 'c']]);
+    update({ strokes: [b, a, c], zoom: 1.5 });
+    expect(calls.pen).toEqual([['b', 'a', 'c']]);
+  });
+
+  it('redraws during playback only when a stroke becomes replayed', () => {
+    const strokes = [
+      stroke('s1', 50, 50, { audioSessionId: 'rec', startAudioMs: 1000, endAudioMs: 2000 }),
+      stroke('s2', 400, 600, { audioSessionId: 'rec', startAudioMs: 3000, endAudioMs: 4000 }),
+      stroke('plain', 200, 200),
+    ];
+    update({ strokes });
+    update({ strokes, replaySessionId: 'rec', replayTimeMs: 0 });
+    expect(calls.pen).toEqual([['s1', 's2', 'plain']]);
+    for (let t = 16; t <= 2000; t += 16) {
+      update({ strokes, replaySessionId: 'rec', replayTimeMs: t });
+      expect(calls.pen).toEqual([]);
+    }
+    update({ strokes, replaySessionId: 'rec', replayTimeMs: 2016 });
+    expect(calls.pen).toEqual([['s1']]);
+    update({ strokes, replaySessionId: 'rec', replayTimeMs: 500 });
+    expect(calls.pen).toEqual([['s1']]);
+  });
+});
