@@ -1641,6 +1641,13 @@ export function NoteEditor({
       setClosePopoverSignal((n) => n + 1);
     }
 
+    // Plain panning needs no page coordinates: do not force layout at the start of a scroll.
+    if (tool === 'pan' && !playbackSessionId) {
+      setSelectedTextBoxId(null);
+      setSelectedImageId(null);
+      return;
+    }
+
     const { offsetX, offsetY, pRect } = getPageOffsets(pageEl);
     const xPt = (e.clientX - pRect.left) / zoom;
     const yPt = (e.clientY - pRect.top) / zoom;
