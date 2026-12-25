@@ -280,6 +280,16 @@ interface DryLayerState {
 }
 
 const dryLayerStates = new WeakMap<HTMLCanvasElement, DryLayerState>();
+const lossWatched = new WeakSet<HTMLCanvasElement>();
+
+/** A lost backing store (GPU or memory pressure) comes back blank: the next render must be a full one. */
+function watchContextLoss(canvas: HTMLCanvasElement): void {
+  if (lossWatched.has(canvas)) return;
+  lossWatched.add(canvas);
+  const forget = () => dryLayerStates.delete(canvas);
+  canvas.addEventListener?.('contextlost', forget);
+  canvas.addEventListener?.('contextrestored', forget);
+}
 
 /**
  * Strokes whose pixels differ between two renders of a layer, or null when strokes kept by both
@@ -428,6 +438,7 @@ export function renderDryHighlighterLayer(
   const highlighters = strokes.filter(
     (s) => s.tool === 'highlighter' && (!hiddenIds || hiddenIds.size === 0 || !hiddenIds.has(s.id))
   );
+  watchContextLoss(canvas);
   const prev = dryLayerStates.get(canvas);
   dryLayerStates.delete(canvas);
   if (highlighters.length === 0) {
@@ -592,6 +603,7 @@ export function renderDryPenLayer(
   const penStrokes = strokes.filter(
     (s) => s.tool === 'pen' && (!options?.hiddenIds || !options.hiddenIds.has(s.id))
   );
+  watchContextLoss(canvas);
   const prev = dryLayerStates.get(canvas);
   dryLayerStates.delete(canvas);
   if (penStrokes.length === 0) {

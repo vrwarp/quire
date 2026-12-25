@@ -379,6 +379,23 @@ describe('partial dry-layer repaint', () => {
   }, 30_000);
 });
 
+describe('lost canvas contents', () => {
+  it.each(['contextlost', 'contextrestored'])('repaints every stroke after %s', (type) => {
+    const live = new RasterCanvas();
+    const listeners = new Map<string, () => void>();
+    const canvas = Object.assign(live, {
+      addEventListener: (name: string, fn: () => void) => listeners.set(name, fn),
+    });
+    const strokes = scribble(6, 'pen');
+    renderDryPenLayer(canvas.asCanvas(), strokes, 120, 110, 0.5, 'cream');
+    const painted = canvas.pixels.join('|');
+    canvas.pixels.fill('');
+    listeners.get(type)!();
+    renderDryPenLayer(canvas.asCanvas(), strokes, 120, 110, 0.5, 'cream');
+    expect(canvas.pixels.join('|')).toBe(painted);
+  });
+});
+
 describe('dotted template canvas', () => {
   it('fills every dot once, as separate subpaths of a single fill', () => {
     const ctx = new FakeCtx();
