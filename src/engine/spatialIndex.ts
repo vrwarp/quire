@@ -4,6 +4,14 @@ import { bboxesIntersect } from './inkMath';
 /** Most grid cells one stroke may occupy (~3000 pt square); larger ones skip the grid. */
 const MAX_CELLS_PER_STROKE = 4096;
 
+interface IndexedStroke {
+  stroke: VectorStroke;
+  /** Ascending along the page's stroke array; fractional for strokes spliced in between. */
+  order: number;
+  /** Last query that visited this stroke (dedupes multi-cell strokes without a Set). */
+  queryStamp: number;
+}
+
 /**
  * Dynamic 2D Spatial Grid Index (R-tree / Uniform Spatial Hash) per Page.
  *
@@ -12,60 +20,101 @@ const MAX_CELLS_PER_STROKE = 4096;
  */
 export class PageSpatialIndex {
   private readonly cellSize: number;
-  private cells = new Map<number, VectorStroke[]>();
+  private cells = new Map<number, IndexedStroke[]>();
+  private entriesById = new Map<string, IndexedStroke>();
+  private entries: IndexedStroke[] = [];
   /** Strokes whose bounds are too large to spread over the grid; checked on every query. */
-  private oversized: VectorStroke[] = [];
+  private oversized: IndexedStroke[] = [];
   private strokeRef: VectorStroke[] | null = null;
   private strokeCount = 0;
+  private hasDuplicateIds = false;
+  private queryStamp = 0;
 
   constructor(cellSize = 48) {
     this.cellSize = cellSize;
   }
 
   private cellKey(cx: number, cy: number): number {
-    // Supports page coordinates up to ±32767 cells (~1.5M pt) without string allocation
-    return ((cx + 32768) << 16) | ((cy + 32768) & 0xffff);
+    // Supports page coordinates up to ±32767 cells (~1.5M pt) without string allocation.
+    // On-page cells stay small integers, which V8 hashes without boxing a double.
+    return (cy << 16) | (cx & 0xffff);
   }
 
   sync(strokes: VectorStroke[]): void {
     if (this.strokeRef === strokes && this.strokeCount === strokes.length) return;
-    // Fast-path: single stroke appended onto the previous array snapshot
-    if (
-      this.strokeRef !== null &&
-      strokes.length === this.strokeCount + 1 &&
-      strokes.length > 1 &&
-      this.isUnchangedPrefix(strokes)
-    ) {
-      this.insert(strokes[strokes.length - 1]);
-      this.strokeRef = strokes;
-      this.strokeCount = strokes.length;
-      return;
+    if (this.strokeRef === null || this.hasDuplicateIds || !this.applyDelta(strokes)) {
+      this.rebuild(strokes);
     }
-
-    this.cells.clear();
-    this.oversized = [];
-    for (let i = 0; i < strokes.length; i++) {
-      this.insert(strokes[i]);
-    }
+    this.hasDuplicateIds = this.entriesById.size !== strokes.length;
     this.strokeRef = strokes;
     this.strokeCount = strokes.length;
   }
 
+  private rebuild(strokes: VectorStroke[]): void {
+    this.cells.clear();
+    this.oversized = [];
+    this.entriesById.clear();
+    this.entries = strokes.map((stroke, order) => ({ stroke, order, queryStamp: 0 }));
+    for (const entry of this.entries) this.insert(entry);
+  }
+
   /**
-   * The index only syncs when something queries it, so several edits can hide between two syncs
-   * (move strokes with the lasso, then draw one more). Every earlier stroke has to be the same
-   * object, not just the last one, or moved strokes stay indexed at their old position.
+   * Patches only the strokes that differ from the previous snapshot (strokes are immutable, so
+   * identity is enough): an eraser drag yields a new array per hit, and re-bucketing the whole
+   * page each time is what made it O(N). Returns false, with the index untouched, when a full
+   * rebuild is needed (reordered strokes, mostly changed page, no numeric room left).
    */
-  private isUnchangedPrefix(strokes: VectorStroke[]): boolean {
-    const prev = this.strokeRef!;
-    for (let i = this.strokeCount - 1; i >= 0; i--) {
-      if (strokes[i] !== prev[i]) return false;
+  private applyDelta(strokes: VectorStroke[]): boolean {
+    const prev = this.entries;
+    const next: IndexedStroke[] = [];
+    const removed: IndexedStroke[] = [];
+    const added: IndexedStroke[] = [];
+    const addedAt: number[] = [];
+    const maxChanges = 32 + (strokes.length >> 2);
+
+    let i = 0;
+    let j = 0;
+    while (i < prev.length || j < strokes.length) {
+      if (i < prev.length && j < strokes.length && prev[i].stroke === strokes[j]) {
+        next.push(prev[i++]);
+        j++;
+        continue;
+      }
+      if (j < strokes.length && this.entriesById.get(strokes[j].id)?.stroke !== strokes[j]) {
+        const entry = { stroke: strokes[j++], order: 0, queryStamp: 0 };
+        added.push(entry);
+        addedAt.push(next.length);
+        next.push(entry);
+      } else if (i < prev.length) {
+        removed.push(prev[i++]);
+      } else {
+        return false; // A kept stroke moved to another position
+      }
+      if (added.length + removed.length > maxChanges) return false;
     }
+
+    // Number each run of new strokes evenly between its two kept neighbours.
+    for (let start = 0, end = 0; start < added.length; start = end) {
+      do end++;
+      while (end < added.length && addedAt[end] === addedAt[end - 1] + 1);
+      const count = end - start;
+      const before = addedAt[start] - 1;
+      const after = addedAt[end - 1] + 1;
+      const lo = before >= 0 ? next[before].order : -1;
+      const hi = after < next.length ? next[after].order : lo + count + 1;
+      const step = (hi - lo) / (count + 1);
+      if (step < 1e-6) return false;
+      for (let k = 0; k < count; k++) added[start + k].order = lo + step * (k + 1);
+    }
+
+    for (const entry of removed) this.remove(entry);
+    for (const entry of added) this.insert(entry);
+    this.entries = next;
     return true;
   }
 
-  private insert(stroke: VectorStroke): void {
-    const b = stroke.bbox;
+  /** Grid cells covered by `b`, or null when it is too large (or not a number) for the grid. */
+  private cellRange(b: BBox): { minCx: number; maxCx: number; minCy: number; maxCy: number } | null {
     const minCx = Math.floor(b.minX / this.cellSize);
     const maxCx = Math.floor(b.maxX / this.cellSize);
     const minCy = Math.floor(b.minY / this.cellSize);
@@ -78,19 +127,54 @@ export class PageSpatialIndex {
     const rows = maxCy - minCy + 1;
     const max = MAX_CELLS_PER_STROKE;
     if (!(cols <= max && rows <= max && cols * rows <= max)) {
-      this.oversized.push(stroke);
+      return null;
+    }
+    return { minCx, maxCx, minCy, maxCy };
+  }
+
+  /** Lists stay in page order, so queries return strokes exactly as a rebuild would. */
+  private static insertOrdered(list: IndexedStroke[], entry: IndexedStroke): void {
+    let at = list.length;
+    while (at > 0 && list[at - 1].order > entry.order) at--;
+    if (at === list.length) list.push(entry);
+    else list.splice(at, 0, entry);
+  }
+
+  private insert(entry: IndexedStroke): void {
+    this.entriesById.set(entry.stroke.id, entry);
+    const range = this.cellRange(entry.stroke.bbox);
+    if (!range) {
+      PageSpatialIndex.insertOrdered(this.oversized, entry);
       return;
     }
-
+    const { minCx, maxCx, minCy, maxCy } = range;
     for (let cy = minCy; cy <= maxCy; cy++) {
       for (let cx = minCx; cx <= maxCx; cx++) {
         const key = this.cellKey(cx, cy);
-        let bucket = this.cells.get(key);
-        if (!bucket) {
-          bucket = [];
-          this.cells.set(key, bucket);
-        }
-        bucket.push(stroke);
+        const bucket = this.cells.get(key);
+        if (bucket) PageSpatialIndex.insertOrdered(bucket, entry);
+        else this.cells.set(key, [entry]);
+      }
+    }
+  }
+
+  private remove(entry: IndexedStroke): void {
+    this.entriesById.delete(entry.stroke.id);
+    const range = this.cellRange(entry.stroke.bbox);
+    if (!range) {
+      const at = this.oversized.indexOf(entry);
+      if (at >= 0) this.oversized.splice(at, 1);
+      return;
+    }
+    const { minCx, maxCx, minCy, maxCy } = range;
+    for (let cy = minCy; cy <= maxCy; cy++) {
+      for (let cx = minCx; cx <= maxCx; cx++) {
+        const key = this.cellKey(cx, cy);
+        const bucket = this.cells.get(key);
+        const at = bucket ? bucket.indexOf(entry) : -1;
+        if (at < 0) continue;
+        if (bucket!.length === 1) this.cells.delete(key);
+        else bucket!.splice(at, 1);
       }
     }
   }
@@ -101,22 +185,26 @@ export class PageSpatialIndex {
     const minCy = Math.floor(box.minY / this.cellSize);
     const maxCy = Math.floor(box.maxY / this.cellSize);
 
-    const seen = new Set<string>();
-    const results: VectorStroke[] = this.oversized.filter((s) => bboxesIntersect(s.bbox, box));
+    const stamp = ++this.queryStamp;
+    const results: VectorStroke[] = [];
+    for (const entry of this.oversized) {
+      if (bboxesIntersect(entry.stroke.bbox, box)) results.push(entry.stroke);
+    }
     for (let cy = minCy; cy <= maxCy; cy++) {
       for (let cx = minCx; cx <= maxCx; cx++) {
         const bucket = this.cells.get(this.cellKey(cx, cy));
         if (!bucket) continue;
         for (let i = 0; i < bucket.length; i++) {
-          const s = bucket[i];
-          if (!seen.has(s.id) && bboxesIntersect(s.bbox, box)) {
-            seen.add(s.id);
-            results.push(s);
-          }
+          const entry = bucket[i];
+          if (entry.queryStamp === stamp) continue;
+          entry.queryStamp = stamp;
+          if (bboxesIntersect(entry.stroke.bbox, box)) results.push(entry.stroke);
         }
       }
     }
-    return results;
+    if (!this.hasDuplicateIds) return results;
+    const seen = new Set<string>();
+    return results.filter((s) => !seen.has(s.id) && seen.add(s.id));
   }
 
   queryPoint(x: number, y: number, radiusPt: number): VectorStroke[] {
@@ -139,15 +227,41 @@ export interface PageLayoutOffsets {
   centers: Float64Array;
 }
 
+/** Must match `.stage-scroller` padding and `.stage-pages-track` gap in styles/index.css. */
+export const STAGE_SPACING: Record<ScrollDirection, { gapPx: number; leadingPadPx: number }> = {
+  vertical: { gapPx: 24, leadingPadPx: 80 },
+  horizontal: { gapPx: 28, leadingPadPx: 36 },
+};
+
+// NoteEditor asks for the offsets on every render (playback ticks, page changes), nearly always
+// with the inputs of the previous call. Results are read-only, so that call's can be shared.
+let lastLayout: {
+  pages: PageDescriptor[];
+  zoom: number;
+  direction: ScrollDirection;
+  gapPx: number;
+  leadingPadPx: number;
+  offsets: PageLayoutOffsets;
+} | null = null;
+
 export function computePageLayoutOffsets(
   pages: PageDescriptor[],
   zoom: number,
   direction: ScrollDirection,
-  // Must match the gap of `.stage-pages-track` and the leading padding of `.stage-scroller` in
-  // index.css: a gap error adds up page by page and unmounts the canvases on screen in long notes.
-  gapPx = direction === 'vertical' ? 24 : 28,
-  leadingPadPx = direction === 'vertical' ? 80 : 36
+  gapPx = STAGE_SPACING[direction].gapPx,
+  leadingPadPx = STAGE_SPACING[direction].leadingPadPx
 ): PageLayoutOffsets {
+  if (
+    lastLayout !== null &&
+    lastLayout.pages === pages &&
+    lastLayout.zoom === zoom &&
+    lastLayout.direction === direction &&
+    lastLayout.gapPx === gapPx &&
+    lastLayout.leadingPadPx === leadingPadPx
+  ) {
+    return lastLayout.offsets;
+  }
+
   const n = pages.length;
   const starts = new Float64Array(n);
   const ends = new Float64Array(n);
@@ -165,7 +279,9 @@ export function computePageLayoutOffsets(
     cursor += dim + gapPx;
   }
 
-  return { starts, ends, centers };
+  const offsets = { starts, ends, centers };
+  lastLayout = { pages, zoom, direction, gapPx, leadingPadPx, offsets };
+  return offsets;
 }
 
 export function findActivePageIndexBinary(

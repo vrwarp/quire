@@ -400,17 +400,19 @@ export class AudioSyncRecorder {
   }
 
   private async acquireWakeLock(): Promise<void> {
-    // Overwriting a held sentinel would leave it locked forever
+    // Overwriting a held sentinel would orphan it and keep the screen on after stop()
     if (this.wakeLock && !this.wakeLock.released) return;
     try {
       if ('wakeLock' in navigator && navigator.wakeLock?.request) {
         const lock = await navigator.wakeLock.request('screen');
-        if (!this.stream || (this.wakeLock && !this.wakeLock.released)) {
+        const held = this.wakeLock as WakeLockSentinel | null;
+        if (!this.stream || (held && !held.released)) {
           // Stopped, or another request won, while this one was pending
-          await lock.release();
+          await lock.release().catch(() => {});
           return;
         }
         this.wakeLock = lock;
+        this.removeFallbackVideo();
         return;
       }
     } catch {
@@ -433,12 +435,24 @@ export class AudioSyncRecorder {
         video.style.cssText =
           'position:fixed;width:1px;height:1px;opacity:0.001;pointer-events:none;top:0;left:0;';
         document.body.appendChild(video);
+        // Tracked before play() settles, so an overlapping acquire or stop() cannot orphan a looping video
         this.fallbackVideoEl = video;
         await video.play().catch(() => {});
       } catch {
         // Non-fatal
       }
     }
+  }
+
+  private removeFallbackVideo(): void {
+    if (!this.fallbackVideoEl) return;
+    try {
+      this.fallbackVideoEl.pause();
+      this.fallbackVideoEl.remove();
+    } catch {
+      // ignore
+    }
+    this.fallbackVideoEl = null;
   }
 
   private async releaseWakeLock(): Promise<void> {
@@ -448,15 +462,7 @@ export class AudioSyncRecorder {
       // ignore
     }
     this.wakeLock = null;
-    if (this.fallbackVideoEl) {
-      try {
-        this.fallbackVideoEl.pause();
-        this.fallbackVideoEl.remove();
-      } catch {
-        // ignore
-      }
-      this.fallbackVideoEl = null;
-    }
+    this.removeFallbackVideo();
   }
 }
 

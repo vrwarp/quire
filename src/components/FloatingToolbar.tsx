@@ -1,3 +1,5 @@
+import type { RefObject } from 'preact';
+import { memo } from './memo';
 import { useEffect, useLayoutEffect, useRef, useState } from 'preact/hooks';
 import {
   Check,
@@ -61,8 +63,6 @@ interface DragState {
   pointerId: number;
   startX: number;
   startY: number;
-  currentX: number;
-  currentY: number;
   dragging: boolean;
   outsideToolbar: boolean;
   deleteArmed: boolean;
@@ -79,7 +79,386 @@ const ERASER_VISUAL_DIAMETER_PX: Record<EraserSizePreset, number> = {
   large: 21,
 };
 
-export function FloatingToolbar({
+const ghostTransform = (x: number, y: number): string =>
+  `translate(${x}px, ${y}px) translate(-50%, -50%)`;
+
+interface ToolbarActions {
+  slotPointerDown: (preset: ToolPreset, e: PointerEvent) => void;
+  slotClick: (preset: ToolPreset) => void;
+  updatePreset: (presetId: string, updater: (prev: ToolPreset) => ToolPreset) => void;
+  queueCustomColor: (presetId: string, color: string) => void;
+  flushCustomColor: () => void;
+  clickEraser: () => void;
+  selectUtility: (tool: 'lasso' | 'text' | 'pan') => void;
+  undo: () => void;
+  redo: () => void;
+}
+
+// The parts below are memoized because the toolbar itself renders on every pen-down
+// (closePopoverSignal) and zoom step. Handlers go through this ref, so they are never stale.
+type ActionsRef = RefObject<ToolbarActions>;
+
+const PresetSlotButton = memo(function PresetSlotButton({
+  preset,
+  semanticId,
+  active,
+  editMode,
+  draggingSource,
+  paperTheme,
+  slotButtonRefs,
+  actionsRef,
+}: {
+  preset: ToolPreset;
+  semanticId: string | undefined;
+  active: boolean;
+  editMode: boolean;
+  draggingSource: boolean;
+  paperTheme: PaperTheme;
+  slotButtonRefs: RefObject<Map<string, HTMLButtonElement>>;
+  actionsRef: ActionsRef;
+}) {
+  const displayHex =
+    preset.tool === 'highlighter'
+      ? preset.color
+      : resolveStrokeColor(preset.color, paperTheme, 'pen');
+  const indicatorPx = computeThicknessIndicatorPx(preset.tool, preset.width);
+
+  return (
+    <button
+      ref={(el) => {
+        if (el) slotButtonRefs.current.set(preset.id, el);
+        else slotButtonRefs.current.delete(preset.id);
+      }}
+      id={semanticId}
+      type="button"
+      class={`btn-icon tool-preset-btn ${active ? 'active' : ''} ${
+        editMode ? 'editing' : ''
+      } ${draggingSource ? 'dragging-source' : ''}`}
+      data-preset-id={preset.id}
+      data-preset-tool={preset.tool}
+      data-canonical-color={preset.color}
+      data-resolved-color={displayHex}
+      data-width={preset.width}
+      title={
+        editMode
+          ? 'Tap to configure, drag to reorder, or drag outside toolbar and hold to remove'
+          : `${preset.tool === 'pen' ? 'Pen' : 'Highlighter'} (${preset.width} pt) — Tap active tool to customize, long-press to edit toolbar`
+      }
+      aria-label={`${preset.tool === 'pen' ? 'Pen' : 'Highlighter'} preset ${preset.width} pt`}
+      aria-pressed={active}
+      onContextMenu={(e) => e.preventDefault()}
+      onPointerDown={(e) => actionsRef.current.slotPointerDown(preset, e)}
+      onClick={() => actionsRef.current.slotClick(preset)}
+    >
+      <span class="preset-icon-glyph" style={{ color: displayHex }}>
+        {preset.tool === 'highlighter' ? <Highlighter size={17} /> : <PenTool size={17} />}
+      </span>
+      <span
+        class={`preset-size-indicator ${preset.tool}`}
+        style={{
+          background: displayHex,
+          height: `${indicatorPx}px`,
+          width: preset.tool === 'highlighter' ? '16px' : `${Math.max(4, indicatorPx + 1.5)}px`,
+          opacity: preset.tool === 'highlighter' ? 0.65 : 1,
+        }}
+      />
+    </button>
+  );
+});
+
+const UtilityButtons = memo(function UtilityButtons({
+  effectiveTool,
+  eraserMode,
+  eraserButtonRef,
+  actionsRef,
+}: {
+  effectiveTool: ToolKind;
+  eraserMode: EraserMode;
+  eraserButtonRef: RefObject<HTMLButtonElement | null>;
+  actionsRef: ActionsRef;
+}) {
+  return (
+    <>
+      <button
+        ref={eraserButtonRef}
+        id="tool-eraser"
+        type="button"
+        class={`btn-icon ${effectiveTool === 'eraser' ? 'active' : ''}`}
+        title={`Eraser (${eraserMode === 'stroke' ? 'Whole Stroke' : 'Partial Precision'}) — Tap again to configure`}
+        aria-label="Eraser Tool"
+        aria-pressed={effectiveTool === 'eraser'}
+        onClick={() => actionsRef.current.clickEraser()}
+      >
+        <Eraser size={17} />
+      </button>
+      <button
+        id="tool-lasso"
+        type="button"
+        class={`btn-icon ${effectiveTool === 'lasso' ? 'active' : ''}`}
+        title="Lasso Select (Move, Resize, Recolor)"
+        aria-label="Lasso Tool"
+        aria-pressed={effectiveTool === 'lasso'}
+        onClick={() => actionsRef.current.selectUtility('lasso')}
+      >
+        <Lasso size={17} />
+      </button>
+      <button
+        id="tool-text"
+        type="button"
+        class={`btn-icon ${effectiveTool === 'text' ? 'active' : ''}`}
+        title="Typed Text Box"
+        aria-label="Text Tool"
+        aria-pressed={effectiveTool === 'text'}
+        onClick={() => actionsRef.current.selectUtility('text')}
+      >
+        <Type size={17} />
+      </button>
+      <button
+        id="tool-pan"
+        type="button"
+        class={`btn-icon ${effectiveTool === 'pan' ? 'active' : ''}`}
+        title="Read / Pan / Tap-to-Jump Audio & PDF Links"
+        aria-label="Pan and Read Mode"
+        aria-pressed={effectiveTool === 'pan'}
+        onClick={() => actionsRef.current.selectUtility('pan')}
+      >
+        <Hand size={17} />
+      </button>
+
+      <span class="toolbar-divider" />
+
+      <button
+        id="btn-undo"
+        type="button"
+        class="btn-icon"
+        title="Undo (Cmd+Z or 2-finger tap)"
+        aria-label="Undo"
+        onClick={() => actionsRef.current.undo()}
+      >
+        <Undo2 size={16} />
+      </button>
+      <button
+        id="btn-redo"
+        type="button"
+        class="btn-icon"
+        title="Redo (Cmd+Shift+Z or 3-finger tap)"
+        aria-label="Redo"
+        onClick={() => actionsRef.current.redo()}
+      >
+        <Redo2 size={16} />
+      </button>
+    </>
+  );
+});
+
+const PresetPopover = memo(function PresetPopover({
+  preset,
+  left,
+  top,
+  paperTheme,
+  zoom,
+  getPenWidthFactor,
+  popoverRef,
+  actionsRef,
+}: {
+  preset: ToolPreset;
+  left: number;
+  top: number;
+  paperTheme: PaperTheme;
+  zoom: number;
+  getPenWidthFactor?: () => number;
+  popoverRef: RefObject<HTMLDivElement | null>;
+  actionsRef: ActionsRef;
+}) {
+  const displayHex =
+    preset.tool === 'highlighter'
+      ? preset.color
+      : resolveStrokeColor(preset.color, paperTheme, 'pen');
+  const penFactor = getPenWidthFactor?.() ?? DEFAULT_PEN_WIDTH_FACTOR;
+  const preview = computeLivePreviewMetrics(
+    preset.tool,
+    preset.width,
+    zoom,
+    40,
+    penFactor
+  );
+  const sizeSteps = getSizeStepsForTool(preset.tool);
+  const stepDots = computeSizeStepDots(preset.tool, zoom, 26, penFactor);
+  const curatedColors = getCuratedColorsForTool(preset.tool);
+  const isCustomColor = !curatedColors.some(
+    (c) => c.toLowerCase() === preset.color.toLowerCase()
+  );
+
+  return (
+    <div
+      ref={popoverRef}
+      id="preset-config-popover"
+      class="toolbar-popover"
+      role="dialog"
+      aria-label="Configure Tool Preset"
+      style={{ left: `${left}px`, top: `${top}px` }}
+    >
+      <div class="popover-header-row">
+        <div class="popover-segmented" role="group" aria-label="Tool Type">
+          <button
+            id="btn-preset-type-pen"
+            type="button"
+            class={`popover-seg-btn ${preset.tool === 'pen' ? 'active' : ''}`}
+            aria-pressed={preset.tool === 'pen'}
+            onClick={() =>
+              actionsRef.current.updatePreset(preset.id, (p) => convertPresetTool(p, 'pen'))
+            }
+          >
+            <PenTool size={13} /> Pen
+          </button>
+          <button
+            id="btn-preset-type-highlighter"
+            type="button"
+            class={`popover-seg-btn ${preset.tool === 'highlighter' ? 'active' : ''}`}
+            aria-pressed={preset.tool === 'highlighter'}
+            onClick={() =>
+              actionsRef.current.updatePreset(preset.id, (p) => convertPresetTool(p, 'highlighter'))
+            }
+          >
+            <Highlighter size={13} /> Highlighter
+          </button>
+        </div>
+        <span class="popover-size-badge" data-testid="preset-width-readout">
+          {preset.width} pt
+        </span>
+      </div>
+
+      {/* Live 1:1 Zoom-Matched Stroke Preview */}
+      <div
+        class={`stroke-preview-box paper-${paperTheme}`}
+        data-preview-px={preview.displayPx}
+        data-preview-clamped={preview.clamped ? 'true' : 'false'}
+      >
+        <svg
+          viewBox="0 0 220 58"
+          width="220"
+          height="58"
+          class="stroke-preview-svg"
+          aria-hidden="true"
+        >
+          {/* SVG presentation attributes must be kebab-case: Preact writes camelCase
+              names verbatim and the browser then ignores them (1 px default stroke). */}
+          <path
+            d="M 22 33 C 68 15, 132 48, 198 25"
+            fill="none"
+            stroke={displayHex}
+            stroke-width={preview.displayPx}
+            stroke-linecap={preset.tool === 'highlighter' ? 'butt' : 'round'}
+            stroke-opacity={
+              preset.tool === 'highlighter'
+                ? paperTheme === 'dark'
+                  ? 0.34
+                  : 0.4
+                : 1
+            }
+          />
+        </svg>
+        <span class="stroke-preview-meta">
+          {preview.clamped
+            ? `Clamped · ${Math.round(zoom * 100)}% zoom`
+            : `1:1 · ${Math.round(zoom * 100)}% zoom`}
+        </span>
+      </div>
+
+      {/* Discrete Size Steps (no slider) */}
+      <div class="popover-section">
+        <div class="popover-section-label popover-section-label-row">
+          <span>Stroke Size</span>
+          <span class="popover-section-hint" data-testid="size-dots-scale">
+            {stepDots.actualSize
+              ? `actual size at ${Math.round(zoom * 100)}%`
+              : 'scaled to fit'}
+          </span>
+        </div>
+        <div class="size-steps-row" role="group" aria-label="Stroke Size Presets">
+          {sizeSteps.map((step, stepIdx) => {
+            const active = preset.width === step;
+            const dotSize = stepDots.px[stepIdx];
+            return (
+              <button
+                key={step}
+                type="button"
+                class={`size-step-btn ${active ? 'active' : ''}`}
+                data-size-step={step}
+                aria-pressed={active}
+                title={`${step} pt`}
+                onClick={() =>
+                  actionsRef.current.updatePreset(preset.id, (p) => ({ ...p, width: step }))
+                }
+              >
+                <span class="size-step-visual">
+                  <span
+                    class={`size-step-dot ${preset.tool}`}
+                    style={{
+                      background: displayHex,
+                      width: preset.tool === 'highlighter' ? '18px' : `${dotSize}px`,
+                      height: `${dotSize}px`,
+                      opacity: preset.tool === 'highlighter' ? 0.65 : 1,
+                    }}
+                  />
+                </span>
+                <span class="size-step-label">{step}</span>
+              </button>
+            );
+          })}
+        </div>
+      </div>
+
+      {/* Curated Color Swatches + Custom Color Picker */}
+      <div class="popover-section">
+        <div class="popover-section-label">Color</div>
+        <div class="popover-swatch-grid">
+          {curatedColors.map((hex) => {
+            const swatchDisplay =
+              preset.tool === 'highlighter'
+                ? hex
+                : resolveStrokeColor(hex, paperTheme, 'pen');
+            const selected = preset.color.toLowerCase() === hex.toLowerCase();
+            return (
+              <button
+                key={hex}
+                type="button"
+                class={`color-swatch ${selected ? 'active' : ''}`}
+                style={{ background: swatchDisplay }}
+                data-canonical-color={hex}
+                data-resolved-color={swatchDisplay}
+                aria-label={`Color ${swatchDisplay}`}
+                aria-pressed={selected}
+                onClick={() =>
+                  actionsRef.current.updatePreset(preset.id, (p) => ({ ...p, color: hex }))
+                }
+              />
+            );
+          })}
+          <label
+            class={`color-swatch custom-color-swatch ${isCustomColor ? 'active' : ''}`}
+            title="Pick custom color"
+            aria-label="Pick custom color"
+            style={isCustomColor ? { background: displayHex } : undefined}
+          >
+            <input
+              id="input-custom-preset-color"
+              type="color"
+              value={preset.color}
+              onInput={(e) => {
+                const hex = (e.target as HTMLInputElement).value.toLowerCase();
+                actionsRef.current.queueCustomColor(preset.id, hex);
+              }}
+              onChange={() => actionsRef.current.flushCustomColor()}
+            />
+          </label>
+        </div>
+      </div>
+    </div>
+  );
+});
+
+export const FloatingToolbar = memo(function FloatingToolbar({
   settings,
   effectiveTool,
   activePreset,
@@ -109,12 +488,17 @@ export function FloatingToolbar({
   editModeRef.current = editMode;
   const dragStateRef = useRef(dragState);
   dragStateRef.current = dragState;
+  // The drag ghost follows the pointer outside of state, so a move never re-renders the toolbar
+  const ghostRef = useRef<HTMLDivElement | null>(null);
+  const ghostPosRef = useRef({ x: 0, y: 0 });
 
   const longPressTimerRef = useRef<number>(0);
   const releaseEarlyListenersRef = useRef<(() => void) | null>(null);
   const deleteHoldTimerRef = useRef<number>(0);
   const suppressNextClickRef = useRef<boolean>(false);
   const pendingNewPresetIdRef = useRef<string | null>(null);
+  const pendingColorRef = useRef<{ presetId: string; color: string } | null>(null);
+  const colorFrameRef = useRef<number>(0);
 
   const isVerticalDock = settings.toolbarDock === 'left' || settings.toolbarDock === 'right';
   const isInkActive = effectiveTool === 'pen' || effectiveTool === 'highlighter';
@@ -137,8 +521,9 @@ export function FloatingToolbar({
     }
   }, [settings.toolPresets]);
 
-  // Compute and clamp popover anchor position relative to target button
-  useEffect(() => {
+  // Compute and clamp popover anchor position relative to target button. A layout effect, so the
+  // popover is in the first painted frame instead of costing an extra one without it.
+  useLayoutEffect(() => {
     if (!openPopover) {
       setPopoverPos(null);
       return;
@@ -170,7 +555,10 @@ export function FloatingToolbar({
 
       left = Math.max(pad, Math.min(window.innerWidth - popWidth - pad, left));
       top = Math.max(56, Math.min(window.innerHeight - popHeight - pad, top));
-      setPopoverPos({ left: Math.round(left), top: Math.round(top) });
+      const next = { left: Math.round(left), top: Math.round(top) };
+      setPopoverPos((prev) =>
+        prev && prev.left === next.left && prev.top === next.top ? prev : next
+      );
     };
 
     computePos();
@@ -209,9 +597,19 @@ export function FloatingToolbar({
     };
   }, [openPopover, editMode]);
 
-  // Cleanup timers on unmount
+  // Cleanup timers on unmount. Animation frames stop in a hidden page, which may then be killed,
+  // so a pending color is applied right away when that happens.
   useEffect(() => {
+    const flushIfHidden = () => {
+      if (document.visibilityState === 'hidden') actionsRef.current.flushCustomColor();
+    };
+    const flushNow = () => actionsRef.current.flushCustomColor();
+    document.addEventListener('visibilitychange', flushIfHidden);
+    window.addEventListener('pagehide', flushNow);
     return () => {
+      document.removeEventListener('visibilitychange', flushIfHidden);
+      window.removeEventListener('pagehide', flushNow);
+      actionsRef.current.flushCustomColor();
       window.clearTimeout(longPressTimerRef.current);
       window.clearTimeout(deleteHoldTimerRef.current);
       releaseEarlyListenersRef.current?.();
@@ -225,9 +623,21 @@ export function FloatingToolbar({
     deleteHoldTimerRef.current = 0;
   };
 
+  const takePendingColor = () => {
+    const pending = pendingColorRef.current;
+    pendingColorRef.current = null;
+    window.cancelAnimationFrame(colorFrameRef.current);
+    colorFrameRef.current = 0;
+    return pending;
+  };
+
   const updatePreset = (presetId: string, updater: (prev: ToolPreset) => ToolPreset) => {
     const cur = settingsRef.current;
-    const nextPresets = cur.toolPresets.map((p) => (p.id === presetId ? updater(p) : p));
+    const pending = takePendingColor();
+    const nextPresets = cur.toolPresets.map((p) => {
+      const base = pending?.presetId === p.id ? { ...p, color: pending.color } : p;
+      return p.id === presetId ? updater(base) : base;
+    });
     const updated = nextPresets.find((p) => p.id === presetId);
     onUpdateSettings({
       ...cur,
@@ -236,6 +646,22 @@ export function FloatingToolbar({
     if (updated && cur.activePresetId === presetId && isInkActive) {
       onSelectPreset(updated, true);
     }
+  };
+
+  // The native color picker fires "input" continuously while dragging, and every settings update
+  // re-renders the app and writes to storage, so apply at most one color per frame.
+  const queueCustomColor = (presetId: string, color: string) => {
+    pendingColorRef.current = { presetId, color };
+    if (!colorFrameRef.current) {
+      colorFrameRef.current = window.requestAnimationFrame(() =>
+        actionsRef.current.flushCustomColor()
+      );
+    }
+  };
+
+  const flushCustomColor = () => {
+    const pending = pendingColorRef.current;
+    if (pending) updatePreset(pending.presetId, (p) => p);
   };
 
   const handleAddPreset = () => {
@@ -294,19 +720,27 @@ export function FloatingToolbar({
     const fromIndex = cur.toolPresets.findIndex((p) => p.id === presetId);
     if (fromIndex < 0) return;
 
-    let targetIndex = fromIndex;
-    for (let i = 0; i < cur.toolPresets.length; i++) {
-      const p = cur.toolPresets[i];
-      const btn = slotButtonRefs.current.get(p.id);
-      if (!btn) continue;
+    // Slots are laid out in order, so walk outwards and stop at the first midpoint that was not
+    // crossed: a move that reorders nothing measures the two neighbours instead of every slot.
+    const coord = isVerticalDock ? clientY : clientX;
+    const midOf = (index: number): number | null => {
+      const btn = slotButtonRefs.current.get(cur.toolPresets[index].id);
+      if (!btn) return null;
       const rect = btn.getBoundingClientRect();
-      const mid = isVerticalDock ? rect.top + rect.height / 2 : rect.left + rect.width / 2;
-      const coord = isVerticalDock ? clientY : clientX;
-      if (i < fromIndex && coord < mid) {
-        targetIndex = i;
-        break;
-      }
-      if (i > fromIndex && coord > mid) {
+      return isVerticalDock ? rect.top + rect.height / 2 : rect.left + rect.width / 2;
+    };
+    let targetIndex = fromIndex;
+    for (let i = fromIndex - 1; i >= 0; i--) {
+      const mid = midOf(i);
+      if (mid === null) continue;
+      if (coord >= mid) break;
+      targetIndex = i;
+    }
+    if (targetIndex === fromIndex) {
+      for (let i = fromIndex + 1; i < cur.toolPresets.length; i++) {
+        const mid = midOf(i);
+        if (mid === null) continue;
+        if (coord <= mid) break;
         targetIndex = i;
       }
     }
@@ -341,8 +775,6 @@ export function FloatingToolbar({
         pointerId,
         startX,
         startY,
-        currentX: startX,
-        currentY: startY,
         dragging: false,
         outsideToolbar: false,
         deleteArmed: false,
@@ -356,8 +788,6 @@ export function FloatingToolbar({
       pointerId,
       startX,
       startY,
-      currentX: startX,
-      currentY: startY,
       dragging: false,
       outsideToolbar: false,
       deleteArmed: false,
@@ -427,6 +857,10 @@ export function FloatingToolbar({
     if (!curDrag.dragging) {
       setOpenPopover(null);
     }
+    ghostPosRef.current = { x: e.clientX, y: e.clientY };
+    if (ghostRef.current) {
+      ghostRef.current.style.transform = ghostTransform(e.clientX, e.clientY);
+    }
     const outside = isPointOutsideToolbar(e.clientX, e.clientY);
     const canDelete = settingsRef.current.toolPresets.length > 1;
 
@@ -436,14 +870,9 @@ export function FloatingToolbar({
         deleteHoldTimerRef.current = 0;
       }
       maybeReorderDraggedPreset(curDrag.presetId, e.clientX, e.clientY);
-      setDragState({
-        ...curDrag,
-        currentX: e.clientX,
-        currentY: e.clientY,
-        dragging: true,
-        outsideToolbar: false,
-        deleteArmed: false,
-      });
+      if (!curDrag.dragging || curDrag.outsideToolbar || curDrag.deleteArmed) {
+        setDragState({ ...curDrag, dragging: true, outsideToolbar: false, deleteArmed: false });
+      }
     } else {
       if (!curDrag.outsideToolbar && canDelete && !deleteHoldTimerRef.current) {
         deleteHoldTimerRef.current = window.setTimeout(() => {
@@ -451,13 +880,9 @@ export function FloatingToolbar({
           setDragState((prev) => (prev && prev.outsideToolbar ? { ...prev, deleteArmed: true } : prev));
         }, DELETE_HOLD_MS);
       }
-      setDragState({
-        ...curDrag,
-        currentX: e.clientX,
-        currentY: e.clientY,
-        dragging: true,
-        outsideToolbar: true,
-      });
+      if (!curDrag.dragging || !curDrag.outsideToolbar) {
+        setDragState({ ...curDrag, dragging: true, outsideToolbar: true });
+      }
     }
   };
 
@@ -541,6 +966,24 @@ export function FloatingToolbar({
     onSelectUtilityTool('eraser');
   };
 
+  const actions: ToolbarActions = {
+    slotPointerDown: handlePresetPointerDown,
+    slotClick: handlePresetClick,
+    updatePreset,
+    queueCustomColor,
+    flushCustomColor,
+    clickEraser: handleEraserClick,
+    selectUtility: (tool) => {
+      setOpenPopover(null);
+      setEditMode(false);
+      onSelectUtilityTool(tool);
+    },
+    undo: onUndo,
+    redo: onRedo,
+  };
+  const actionsRef = useRef(actions);
+  actionsRef.current = actions;
+
   // Identify first pen and first highlighter preset for stable semantic IDs
   const firstPenId = settings.toolPresets.find((p) => p.tool === 'pen')?.id;
   const firstHlId = settings.toolPresets.find((p) => p.tool === 'highlighter')?.id;
@@ -563,64 +1006,25 @@ export function FloatingToolbar({
         aria-label="Drawing Tools"
       >
         <div class="preset-slot-group" role="group" aria-label="Ink Tool Presets">
-          {settings.toolPresets.map((preset) => {
-            const isSlotActive = isInkActive && activePreset.id === preset.id;
-            const isDraggingThis = dragState?.dragging && dragState.presetId === preset.id;
-            const displayHex =
-              preset.tool === 'highlighter'
-                ? preset.color
-                : resolveStrokeColor(preset.color, activePagePaperTheme, 'pen');
-            const indicatorPx = computeThicknessIndicatorPx(preset.tool, preset.width);
-            const semanticId =
-              preset.id === firstPenId
-                ? 'tool-pen'
-                : preset.id === firstHlId
-                ? 'tool-highlighter'
-                : undefined;
-
-            return (
-              <button
-                key={preset.id}
-                ref={(el) => {
-                  if (el) slotButtonRefs.current.set(preset.id, el);
-                  else slotButtonRefs.current.delete(preset.id);
-                }}
-                id={semanticId}
-                type="button"
-                class={`btn-icon tool-preset-btn ${isSlotActive ? 'active' : ''} ${
-                  editMode ? 'editing' : ''
-                } ${isDraggingThis ? 'dragging-source' : ''}`}
-                data-preset-id={preset.id}
-                data-preset-tool={preset.tool}
-                data-canonical-color={preset.color}
-                data-resolved-color={displayHex}
-                data-width={preset.width}
-                title={
-                  editMode
-                    ? 'Tap to configure, drag to reorder, or drag outside toolbar and hold to remove'
-                    : `${preset.tool === 'pen' ? 'Pen' : 'Highlighter'} (${preset.width} pt) — Tap active tool to customize, long-press to edit toolbar`
-                }
-                aria-label={`${preset.tool === 'pen' ? 'Pen' : 'Highlighter'} preset ${preset.width} pt`}
-                aria-pressed={isSlotActive}
-                onContextMenu={(e) => e.preventDefault()}
-                onPointerDown={(e) => handlePresetPointerDown(preset, e)}
-                onClick={() => handlePresetClick(preset)}
-              >
-                <span class="preset-icon-glyph" style={{ color: displayHex }}>
-                  {preset.tool === 'highlighter' ? <Highlighter size={17} /> : <PenTool size={17} />}
-                </span>
-                <span
-                  class={`preset-size-indicator ${preset.tool}`}
-                  style={{
-                    background: displayHex,
-                    height: `${indicatorPx}px`,
-                    width: preset.tool === 'highlighter' ? '16px' : `${Math.max(4, indicatorPx + 1.5)}px`,
-                    opacity: preset.tool === 'highlighter' ? 0.65 : 1,
-                  }}
-                />
-              </button>
-            );
-          })}
+          {settings.toolPresets.map((preset) => (
+            <PresetSlotButton
+              key={preset.id}
+              preset={preset}
+              semanticId={
+                preset.id === firstPenId
+                  ? 'tool-pen'
+                  : preset.id === firstHlId
+                  ? 'tool-highlighter'
+                  : undefined
+              }
+              active={isInkActive && activePreset.id === preset.id}
+              editMode={editMode}
+              draggingSource={!!dragState?.dragging && dragState.presetId === preset.id}
+              paperTheme={activePagePaperTheme}
+              slotButtonRefs={slotButtonRefs}
+              actionsRef={actionsRef}
+            />
+          ))}
 
           {editMode && settings.toolPresets.length < MAX_TOOL_PRESETS && (
             <button
@@ -655,279 +1059,26 @@ export function FloatingToolbar({
 
         <span class="toolbar-divider" />
 
-        <button
-          ref={eraserButtonRef}
-          id="tool-eraser"
-          type="button"
-          class={`btn-icon ${effectiveTool === 'eraser' ? 'active' : ''}`}
-          title={`Eraser (${settings.eraserMode === 'stroke' ? 'Whole Stroke' : 'Partial Precision'}) — Tap again to configure`}
-          aria-label="Eraser Tool"
-          aria-pressed={effectiveTool === 'eraser'}
-          onClick={handleEraserClick}
-        >
-          <Eraser size={17} />
-        </button>
-        <button
-          id="tool-lasso"
-          type="button"
-          class={`btn-icon ${effectiveTool === 'lasso' ? 'active' : ''}`}
-          title="Lasso Select (Move, Resize, Recolor)"
-          aria-label="Lasso Tool"
-          aria-pressed={effectiveTool === 'lasso'}
-          onClick={() => {
-            setOpenPopover(null);
-            setEditMode(false);
-            onSelectUtilityTool('lasso');
-          }}
-        >
-          <Lasso size={17} />
-        </button>
-        <button
-          id="tool-text"
-          type="button"
-          class={`btn-icon ${effectiveTool === 'text' ? 'active' : ''}`}
-          title="Typed Text Box"
-          aria-label="Text Tool"
-          aria-pressed={effectiveTool === 'text'}
-          onClick={() => {
-            setOpenPopover(null);
-            setEditMode(false);
-            onSelectUtilityTool('text');
-          }}
-        >
-          <Type size={17} />
-        </button>
-        <button
-          id="tool-pan"
-          type="button"
-          class={`btn-icon ${effectiveTool === 'pan' ? 'active' : ''}`}
-          title="Read / Pan / Tap-to-Jump Audio & PDF Links"
-          aria-label="Pan and Read Mode"
-          aria-pressed={effectiveTool === 'pan'}
-          onClick={() => {
-            setOpenPopover(null);
-            setEditMode(false);
-            onSelectUtilityTool('pan');
-          }}
-        >
-          <Hand size={17} />
-        </button>
-
-        <span class="toolbar-divider" />
-
-        <button
-          id="btn-undo"
-          type="button"
-          class="btn-icon"
-          title="Undo (Cmd+Z or 2-finger tap)"
-          aria-label="Undo"
-          onClick={onUndo}
-        >
-          <Undo2 size={16} />
-        </button>
-        <button
-          id="btn-redo"
-          type="button"
-          class="btn-icon"
-          title="Redo (Cmd+Shift+Z or 3-finger tap)"
-          aria-label="Redo"
-          onClick={onRedo}
-        >
-          <Redo2 size={16} />
-        </button>
+        <UtilityButtons
+          effectiveTool={effectiveTool}
+          eraserMode={settings.eraserMode}
+          eraserButtonRef={eraserButtonRef}
+          actionsRef={actionsRef}
+        />
       </nav>
 
       {/* Preset Configuration Popover */}
       {popoverPreset && popoverPos && (
-        <div
-          ref={popoverRef}
-          id="preset-config-popover"
-          class="toolbar-popover"
-          role="dialog"
-          aria-label="Configure Tool Preset"
-          style={{ left: `${popoverPos.left}px`, top: `${popoverPos.top}px` }}
-        >
-          {(() => {
-            const displayHex =
-              popoverPreset.tool === 'highlighter'
-                ? popoverPreset.color
-                : resolveStrokeColor(popoverPreset.color, activePagePaperTheme, 'pen');
-            const penFactor = getPenWidthFactor?.() ?? DEFAULT_PEN_WIDTH_FACTOR;
-            const preview = computeLivePreviewMetrics(
-              popoverPreset.tool,
-              popoverPreset.width,
-              zoom,
-              40,
-              penFactor
-            );
-            const sizeSteps = getSizeStepsForTool(popoverPreset.tool);
-            const stepDots = computeSizeStepDots(popoverPreset.tool, zoom, 26, penFactor);
-            const curatedColors = getCuratedColorsForTool(popoverPreset.tool);
-            const isCustomColor = !curatedColors.some(
-              (c) => c.toLowerCase() === popoverPreset.color.toLowerCase()
-            );
-
-            return (
-              <>
-                <div class="popover-header-row">
-                  <div class="popover-segmented" role="group" aria-label="Tool Type">
-                    <button
-                      id="btn-preset-type-pen"
-                      type="button"
-                      class={`popover-seg-btn ${popoverPreset.tool === 'pen' ? 'active' : ''}`}
-                      aria-pressed={popoverPreset.tool === 'pen'}
-                      onClick={() =>
-                        updatePreset(popoverPreset.id, (p) => convertPresetTool(p, 'pen'))
-                      }
-                    >
-                      <PenTool size={13} /> Pen
-                    </button>
-                    <button
-                      id="btn-preset-type-highlighter"
-                      type="button"
-                      class={`popover-seg-btn ${popoverPreset.tool === 'highlighter' ? 'active' : ''}`}
-                      aria-pressed={popoverPreset.tool === 'highlighter'}
-                      onClick={() =>
-                        updatePreset(popoverPreset.id, (p) => convertPresetTool(p, 'highlighter'))
-                      }
-                    >
-                      <Highlighter size={13} /> Highlighter
-                    </button>
-                  </div>
-                  <span class="popover-size-badge" data-testid="preset-width-readout">
-                    {popoverPreset.width} pt
-                  </span>
-                </div>
-
-                {/* Live 1:1 Zoom-Matched Stroke Preview */}
-                <div
-                  class={`stroke-preview-box paper-${activePagePaperTheme}`}
-                  data-preview-px={preview.displayPx}
-                  data-preview-clamped={preview.clamped ? 'true' : 'false'}
-                >
-                  <svg
-                    viewBox="0 0 220 58"
-                    width="220"
-                    height="58"
-                    class="stroke-preview-svg"
-                    aria-hidden="true"
-                  >
-                    {/* SVG presentation attributes must be kebab-case: Preact writes camelCase
-                        names verbatim and the browser then ignores them (1 px default stroke). */}
-                    <path
-                      d="M 22 33 C 68 15, 132 48, 198 25"
-                      fill="none"
-                      stroke={displayHex}
-                      stroke-width={preview.displayPx}
-                      stroke-linecap={popoverPreset.tool === 'highlighter' ? 'butt' : 'round'}
-                      stroke-opacity={
-                        popoverPreset.tool === 'highlighter'
-                          ? activePagePaperTheme === 'dark'
-                            ? 0.34
-                            : 0.4
-                          : 1
-                      }
-                    />
-                  </svg>
-                  <span class="stroke-preview-meta">
-                    {preview.clamped
-                      ? `Clamped · ${Math.round(zoom * 100)}% zoom`
-                      : `1:1 · ${Math.round(zoom * 100)}% zoom`}
-                  </span>
-                </div>
-
-                {/* Discrete Size Steps (no slider) */}
-                <div class="popover-section">
-                  <div class="popover-section-label popover-section-label-row">
-                    <span>Stroke Size</span>
-                    <span class="popover-section-hint" data-testid="size-dots-scale">
-                      {stepDots.actualSize
-                        ? `actual size at ${Math.round(zoom * 100)}%`
-                        : 'scaled to fit'}
-                    </span>
-                  </div>
-                  <div class="size-steps-row" role="group" aria-label="Stroke Size Presets">
-                    {sizeSteps.map((step, stepIdx) => {
-                      const active = popoverPreset.width === step;
-                      const dotSize = stepDots.px[stepIdx];
-                      return (
-                        <button
-                          key={step}
-                          type="button"
-                          class={`size-step-btn ${active ? 'active' : ''}`}
-                          data-size-step={step}
-                          aria-pressed={active}
-                          title={`${step} pt`}
-                          onClick={() =>
-                            updatePreset(popoverPreset.id, (p) => ({ ...p, width: step }))
-                          }
-                        >
-                          <span class="size-step-visual">
-                            <span
-                              class={`size-step-dot ${popoverPreset.tool}`}
-                              style={{
-                                background: displayHex,
-                                width: popoverPreset.tool === 'highlighter' ? '18px' : `${dotSize}px`,
-                                height: `${dotSize}px`,
-                                opacity: popoverPreset.tool === 'highlighter' ? 0.65 : 1,
-                              }}
-                            />
-                          </span>
-                          <span class="size-step-label">{step}</span>
-                        </button>
-                      );
-                    })}
-                  </div>
-                </div>
-
-                {/* Curated Color Swatches + Custom Color Picker */}
-                <div class="popover-section">
-                  <div class="popover-section-label">Color</div>
-                  <div class="popover-swatch-grid">
-                    {curatedColors.map((hex) => {
-                      const swatchDisplay =
-                        popoverPreset.tool === 'highlighter'
-                          ? hex
-                          : resolveStrokeColor(hex, activePagePaperTheme, 'pen');
-                      const selected = popoverPreset.color.toLowerCase() === hex.toLowerCase();
-                      return (
-                        <button
-                          key={hex}
-                          type="button"
-                          class={`color-swatch ${selected ? 'active' : ''}`}
-                          style={{ background: swatchDisplay }}
-                          data-canonical-color={hex}
-                          data-resolved-color={swatchDisplay}
-                          aria-label={`Color ${swatchDisplay}`}
-                          aria-pressed={selected}
-                          onClick={() =>
-                            updatePreset(popoverPreset.id, (p) => ({ ...p, color: hex }))
-                          }
-                        />
-                      );
-                    })}
-                    <label
-                      class={`color-swatch custom-color-swatch ${isCustomColor ? 'active' : ''}`}
-                      title="Pick custom color"
-                      aria-label="Pick custom color"
-                      style={isCustomColor ? { background: displayHex } : undefined}
-                    >
-                      <input
-                        id="input-custom-preset-color"
-                        type="color"
-                        value={popoverPreset.color}
-                        onInput={(e) => {
-                          const hex = (e.target as HTMLInputElement).value.toLowerCase();
-                          updatePreset(popoverPreset.id, (p) => ({ ...p, color: hex }));
-                        }}
-                      />
-                    </label>
-                  </div>
-                </div>
-              </>
-            );
-          })()}
-        </div>
+        <PresetPopover
+          preset={popoverPreset}
+          left={popoverPos.left}
+          top={popoverPos.top}
+          paperTheme={activePagePaperTheme}
+          zoom={zoom}
+          getPenWidthFactor={getPenWidthFactor}
+          popoverRef={popoverRef}
+          actionsRef={actionsRef}
+        />
       )}
 
       {/* Eraser Configuration Popover */}
@@ -1008,12 +1159,14 @@ export function FloatingToolbar({
       {/* Floating Ghost when dragging a preset in Edit Mode */}
       {draggedPreset && dragState && (
         <div
+          ref={ghostRef}
           class={`preset-drag-ghost ${dragState.deleteArmed ? 'delete-armed' : ''} ${
             dragState.outsideToolbar ? 'outside' : ''
           }`}
           style={{
-            left: `${dragState.currentX}px`,
-            top: `${dragState.currentY}px`,
+            left: '0px',
+            top: '0px',
+            transform: ghostTransform(ghostPosRef.current.x, ghostPosRef.current.y),
           }}
           aria-live="polite"
         >
@@ -1043,4 +1196,4 @@ export function FloatingToolbar({
       )}
     </>
   );
-}
+});

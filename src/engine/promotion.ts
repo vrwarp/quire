@@ -22,6 +22,7 @@ export class ProMotionGovernor {
   private pinned = false;
   private rafId = 0;
   private holdTimer = 0;
+  private holdUntil = 0;
   private pacerForward = true;
   private lastPacerAt = -Infinity;
   private lastVsync = 0;
@@ -71,7 +72,6 @@ export class ProMotionGovernor {
   }
 
   wake(): void {
-    window.clearTimeout(this.holdTimer);
     if (!this.active) {
       this.active = true;
       this.host.appendChild(this.rateMark);
@@ -80,24 +80,49 @@ export class ProMotionGovernor {
       this.rafId = requestAnimationFrame(this.tick);
       this.onStatusChange?.(true);
     }
-    if (!this.pinned) {
-      this.holdTimer = window.setTimeout(() => this.park(), this.holdMs);
+    if (!this.pinned) this.extendHold();
+  }
+
+  /**
+   * `wake()` runs on every pointermove and scroll sample, so it only moves the deadline; the
+   * one pending timer re-arms itself for the remainder instead of being replaced each time.
+   */
+  private extendHold(): void {
+    this.holdUntil = performance.now() + this.holdMs;
+    if (this.holdTimer === 0) {
+      this.holdTimer = window.setTimeout(this.onHoldTimer, this.holdMs);
     }
   }
+
+  private clearHold(): void {
+    window.clearTimeout(this.holdTimer);
+    this.holdTimer = 0;
+  }
+
+  private onHoldTimer = (): void => {
+    this.holdTimer = 0;
+    if (!this.active || this.pinned) return;
+    const remaining = this.holdUntil - performance.now();
+    if (remaining > 1) {
+      this.holdTimer = window.setTimeout(this.onHoldTimer, remaining);
+      return;
+    }
+    this.park();
+  };
 
   setPinned(pinned: boolean): void {
     this.pinned = pinned;
     if (pinned) {
+      this.clearHold();
       this.wake();
     } else if (this.active) {
-      window.clearTimeout(this.holdTimer);
-      this.holdTimer = window.setTimeout(() => this.park(), this.holdMs);
+      this.extendHold();
     }
   }
 
   park(): void {
     if (!this.active) return;
-    window.clearTimeout(this.holdTimer);
+    this.clearHold();
     cancelAnimationFrame(this.rafId);
     this.rateMark.remove();
     this.pacer.remove();

@@ -44,8 +44,25 @@ function collectContentIds(note: NoteDocument): Set<string> {
 }
 
 function hasContentMissingFrom(note: NoteDocument, other: NoteDocument): boolean {
-  const otherIds = collectContentIds(other);
-  return [...collectContentIds(note)].some((id) => !otherIds.has(id));
+  const otherPageIds = new Set(other.pages.map((p) => p.pageId));
+  let otherIds: Set<string> | null = null;
+  const missing = (items?: Array<{ id: string }>, otherItems?: Array<{ id: string }>): boolean => {
+    for (let i = 0; i < (items?.length ?? 0); i++) {
+      // Usual case: unchanged page, or one side only appended. No id set needed.
+      if (otherItems?.[i]?.id === items![i].id) continue;
+      otherIds ??= collectContentIds(other);
+      if (!otherIds.has(items![i].id)) return true;
+    }
+    return false;
+  };
+  return note.pages.some(({ pageId }) => {
+    const shared = otherPageIds.has(pageId) ? other : null;
+    return (
+      missing(note.strokesByPage?.[pageId], shared?.strokesByPage?.[pageId]) ||
+      missing(note.textBoxesByPage?.[pageId], shared?.textBoxesByPage?.[pageId]) ||
+      missing(note.imagesByPage?.[pageId], shared?.imagesByPage?.[pageId])
+    );
+  });
 }
 
 export function mergeNoteVersions(local: NoteDocument, remote: NoteDocument): SyncMergeResult {
@@ -76,8 +93,10 @@ export function mergeNoteVersions(local: NoteDocument, remote: NoteDocument): Sy
     month: 'short',
     day: 'numeric',
   });
+  // Shares page data with `remote`: notes are immutable, and deep-cloning every ink point here
+  // stalled the main thread right before saveNote clones it again for the worker.
   const conflictCopy: NoteDocument = {
-    ...structuredClone(remote),
+    ...remote,
     id: createId('note'),
     title: `${remote.title} — Conflict Copy [${remoteHlc.deviceId.slice(0, 8)}, ${dateLabel}]`,
     updatedAt: Date.now(),
@@ -88,8 +107,9 @@ export function mergeNoteVersions(local: NoteDocument, remote: NoteDocument): Sy
 }
 
 /**
- * Gives every page of `note` a new id. Page ink is stored per page id, so a copy saved next to
- * its original must not share them: whichever is saved last would overwrite the other's ink.
+ * Gives every page of `note` a new id. Storage keys page files by `pageId` alone, so a copy saved
+ * under the original ids would overwrite the original's ink, and deleting it would delete that
+ * note's pages. Ink points are shared, not cloned.
  */
 export function withFreshPageIds(note: NoteDocument): NoteDocument {
   const copy: NoteDocument = { ...note, strokesByPage: {}, textBoxesByPage: {}, imagesByPage: {} };

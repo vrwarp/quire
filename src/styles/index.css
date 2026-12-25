@@ -437,9 +437,8 @@ select:focus-visible {
   align-items: center;
   justify-content: space-between;
   padding: 14px 22px;
+  /* No backdrop-filter: only the flat desk colour sits behind (nothing scrolls under it). */
   background: var(--surface-glass);
-  backdrop-filter: blur(14px);
-  -webkit-backdrop-filter: blur(14px);
   border-bottom: 1px solid var(--border-subtle);
   gap: 12px;
 }
@@ -525,6 +524,9 @@ select:focus-visible {
   box-shadow: var(--shadow-sm);
   transition: transform 140ms ease, box-shadow 140ms ease;
   cursor: pointer;
+  /* Off-screen cards skip layout and paint; the intrinsic height is a grid card's content box. */
+  content-visibility: auto;
+  contain-intrinsic-height: auto 210px;
 }
 
 .note-card:hover {
@@ -537,6 +539,7 @@ select:focus-visible {
   align-items: center;
   justify-content: space-between;
   padding: 11px 16px;
+  contain-intrinsic-height: auto 34px;
 }
 
 .note-thumb {
@@ -619,8 +622,6 @@ select:focus-visible {
   justify-content: space-between;
   padding: 8px 14px;
   background: var(--surface-glass);
-  backdrop-filter: blur(14px);
-  -webkit-backdrop-filter: blur(14px);
   border-bottom: 1px solid var(--border-subtle);
   gap: 10px;
   z-index: 25;
@@ -1348,6 +1349,13 @@ select:focus-visible {
   min-height: 100%;
 }
 
+/* Only ever read on the slot itself: not inheriting it keeps a zoom commit from restyling the
+   contents of all 300 slots. */
+@property --page-zoom {
+  syntax: '*';
+  inherits: false;
+}
+
 .page-slot {
   position: relative;
   flex-shrink: 0;
@@ -1371,20 +1379,14 @@ select:focus-visible {
 /* Paper Templates (Canonical Vector SVG — zero tile-wrap seam & zero subpixel beat aliasing) */
 .paper-theme-light {
   background-color: #ffffff;
-  --paper-rule: rgba(148, 163, 184, 0.34);
-  --paper-margin: rgba(239, 68, 68, 0.28);
 }
 
 .paper-theme-cream {
   background-color: #faf6ee;
-  --paper-rule: rgba(168, 152, 128, 0.32);
-  --paper-margin: rgba(200, 90, 50, 0.26);
 }
 
 .paper-theme-dark {
   background-color: #181b21;
-  --paper-rule: rgba(240, 236, 228, 0.12);
-  --paper-margin: rgba(224, 120, 80, 0.24);
 }
 
 .pdf-night-canvas {
@@ -1629,6 +1631,8 @@ select:focus-visible {
   display: flex;
   flex-direction: column;
   gap: 8px;
+  content-visibility: auto;
+  contain-intrinsic-height: auto 144px;
 }
 
 .page-thumb-card.active {

@@ -11,6 +11,8 @@ export const RECORD_STRIDE = 16;
 export const CHUNK_CAPACITY = 512;
 export const MAX_RETAINED_RECORDS = 1_500_000; // >1 hour of continuous 240 Hz pen + touch input
 
+export const OPFS_TRACE_FILENAME = 'quire-input-trace.bin';
+
 export const InputEventKind = {
   POINTER_DOWN: 1,
   POINTER_MOVE: 2,
@@ -183,7 +185,8 @@ export type InputRecorderFromWorkerMessage =
   | {
       type: 'export-result';
       reqId: number;
-      buffer: ArrayBuffer;
+      /** Consecutive pieces of the file, transferred without joining them */
+      buffers: ArrayBuffer[];
       compressed: boolean;
       recordCount: number;
     }

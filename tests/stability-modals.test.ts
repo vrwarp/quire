@@ -318,8 +318,7 @@ describe('PageManagerModal', () => {
     await vi.waitFor(() => expect(thumbs.loadThumbUrl).toHaveBeenCalledTimes(1));
     cache.set('pg_0', 'blob:new'); // generateAndCacheThumbnail revoked blob:old
     slow.resolve(null);
-    await vi.waitFor(() => expect(root.querySelector('img')).not.toBeNull());
-    expect(root.querySelector('img')!.getAttribute('src')).toBe('blob:new');
+    await vi.waitFor(() => expect(root.querySelector('img')?.getAttribute('src')).toBe('blob:new'));
 
     root.querySelector('img')!.dispatchEvent(new Event('error'));
     await settle();

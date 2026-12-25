@@ -1,6 +1,11 @@
 import type { PageDescriptor, PaperTheme, TextBoxItem, VectorStroke } from '../types';
 import { drawPaperTemplateCanvas } from './paperTemplate';
-import { renderDryHighlighterLayer, renderDryPenLayer, resolveStrokeColor } from './canvasRenderer';
+import {
+  appendDryPenStroke,
+  renderDryHighlighterLayer,
+  renderDryPenLayer,
+  resolveStrokeColor,
+} from './canvasRenderer';
 import { pdfEngine } from './pdfEngine';
 import { quireStorage } from './storage';
 import { logDiagnostic } from './diagnostics';
@@ -17,6 +22,63 @@ const memoryThumbUrls = new Map<string, string>();
 /** One superseded URL per page, kept alive because mounted views may still reference it. */
 const retiredThumbUrls = new Map<string, string>();
 const inFlightThumbs = new Map<string, Promise<string | null>>();
+
+/** Frees the backing store now: WebKit keeps detached canvases against its memory cap until GC. */
+function releaseCanvas(canvas: HTMLCanvasElement): void {
+  canvas.width = 0;
+  canvas.height = 0;
+}
+
+// Pen layer of the page thumbnailed last, so refreshes while writing only draw the new strokes
+let penLayer: {
+  canvas: HTMLCanvasElement;
+  key: string;
+  strokes: VectorStroke[];
+} | null = null;
+
+// Not worth keeping in the background, where iPadOS may also discard the pixels we would append to
+if (typeof document !== 'undefined') {
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState !== 'hidden' || !penLayer) return;
+    releaseCanvas(penLayer.canvas);
+    penLayer = null;
+  });
+}
+
+function createPenCanvas(): HTMLCanvasElement {
+  const canvas = document.createElement('canvas');
+  // A lost context comes back blank: appending to it would drop the earlier strokes
+  canvas.addEventListener('contextlost', () => {
+    if (penLayer?.canvas === canvas) penLayer = null;
+  });
+  return canvas;
+}
+
+function drawPenLayer(
+  page: PageDescriptor,
+  strokes: VectorStroke[],
+  scale: number,
+  paperTheme: PaperTheme
+): HTMLCanvasElement {
+  const key = `${page.pageId}:${page.widthPt}:${page.heightPt}:${paperTheme}`;
+  const pen = strokes.filter((s) => s.tool === 'pen');
+  const canvas = penLayer?.canvas ?? createPenCanvas();
+  const drawn = penLayer?.key === key ? penLayer.strokes : [];
+  penLayer = null;
+  const appended =
+    drawn.length > 0 &&
+    drawn.length <= pen.length &&
+    drawn.every((s, i) => s === pen[i]) &&
+    pen
+      .slice(drawn.length)
+      .every((s) => appendDryPenStroke(canvas, s, page.widthPt, page.heightPt, scale, paperTheme));
+  const complete =
+    appended ||
+    renderDryPenLayer(canvas, pen, page.widthPt, page.heightPt, scale, paperTheme) !== false;
+  // After a failed render nothing on the canvas may be appended to later
+  penLayer = { canvas, key, strokes: complete ? pen : [] };
+  return canvas;
+}
 
 export function getCachedThumbUrl(pageId: string): string | null {
   return memoryThumbUrls.get(pageId) ?? null;
@@ -48,12 +110,6 @@ export async function loadThumbUrl(pageId: string): Promise<string | null> {
 
   inFlightThumbs.set(pageId, p);
   return p;
-}
-
-/** iPad Safari frees canvas memory only on GC, and its global canvas budget runs out before that. */
-function releaseCanvas(canvas: HTMLCanvasElement): void {
-  canvas.width = 0;
-  canvas.height = 0;
 }
 
 export async function generateAndCacheThumbnail(
@@ -108,12 +164,10 @@ export async function generateAndCacheThumbnail(
     }
     releaseCanvas(hlCanvas);
 
-    const penCanvas = document.createElement('canvas');
-    renderDryPenLayer(penCanvas, strokes, page.widthPt, page.heightPt, scale, paperTheme);
+    const penCanvas = drawPenLayer(page, strokes, scale, paperTheme);
     if (penCanvas.width > 1) {
       ctx.drawImage(penCanvas, 0, 0, w, h);
     }
-    releaseCanvas(penCanvas);
   }
 
   if (textBoxes.length > 0) {

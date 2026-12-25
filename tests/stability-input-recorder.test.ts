@@ -99,7 +99,7 @@ async function startWorker(createSyncAccessHandle: () => Promise<unknown>) {
         InputRecorderFromWorkerMessage,
         { type: 'export-result' }
       >;
-      const lines = strFromU8(gunzipSync(new Uint8Array(res.buffer))).trim().split('\n');
+      const lines = strFromU8(gunzipSync(Buffer.concat(res.buffers.map((b: ArrayBuffer) => new Uint8Array(b))))).trim().split('\n');
       return lines.slice(1).map((l) => (JSON.parse(l) as { id: number }).id);
     },
   };

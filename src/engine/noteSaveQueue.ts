@@ -40,8 +40,9 @@ export class NoteSaveQueue {
     this.onError = onError;
   }
 
+  /** Without `dirtyPageIds` every page is written; an empty list writes the note's details only. */
   enqueue(note: NoteDocument, dirtyPageIds?: string[], immediate = false): void {
-    const dirty = dirtyPageIds && dirtyPageIds.length > 0 ? new Set(dirtyPageIds) : undefined;
+    const dirty = dirtyPageIds && new Set(dirtyPageIds);
     this.merge(note, dirty, SAVE_DEBOUNCE_MS);
     if (immediate) this.dispatch(note.id);
   }

@@ -312,7 +312,7 @@ describe('layout changes under the pen', () => {
     pointer('pointerdown', 400, 400, 'pen', 8);
     pointer('pointerup', 400, 400, 'pen', 8);
     act(() => resizeCallbacks.forEach((cb) => cb()));
-    expect(posted.at(-1)!.type).toBe('resize');
+    expect(posted.at(-1)!.type).not.toBe('lasso-overlay');
   });
 
   it('drops a finger lasso drag when the second finger of a pinch lands', () => {

@@ -110,93 +110,291 @@ export function strokeHalfWidth(baseWidth: number, pressure: number, isHighlight
   return baseWidth * (0.38 + 0.62 * Math.pow(clamped, 0.85)) * 0.5;
 }
 
+// Shared tessellation buffers, reused across calls so redrawing a dense page does not allocate
+// an object per interpolated point. Only valid until the next call on the same thread.
+const DENSE_STRIDE = 4; // x, y, pressure, position in raw samples (integer = raw sample itself)
+let denseBuf = new Float64Array(1024 * DENSE_STRIDE);
+let leftBuf = new Float64Array(2048 * 2);
+let rightBuf = new Float64Array(2048 * 2);
+
 /**
  * True Barry–Goldman Centripetal Catmull-Rom interpolation (alpha = 0.5).
  * Mathematically guaranteed never to form cusps, overshoot horns, or self-intersections
  * even when adjacent stylus segment lengths vary by >50x.
+ *
+ * Writes into `denseBuf` and returns the number of dense points.
  */
+function densifyIntoBuffer(points: StrokePoint[], subdivisions: number): number {
+  const n = points.length;
+  if (n === 0) return 0;
+  const maxFloats = (1 + (n - 1) * Math.max(1, subdivisions)) * DENSE_STRIDE;
+  if (denseBuf.length < maxFloats) {
+    denseBuf = new Float64Array(Math.max(maxFloats, denseBuf.length * 2));
+  }
+  const out = denseBuf;
+  let p1 = points[0];
+  out[0] = p1.x;
+  out[1] = p1.y;
+  out[2] = p1.pressure;
+  out[3] = 0;
+  let o = DENSE_STRIDE;
+  const interpolate = n >= 3;
+
+  // Each segment's delta and length are carried over as the next segment's "previous" ones.
+  let prevDx = 0;
+  let prevDy = 0;
+  let prevLen = 0;
+  let segDx = 0;
+  let segDy = 0;
+  let segLen = 0;
+  if (n > 1) {
+    segDx = points[1].x - p1.x;
+    segDy = points[1].y - p1.y;
+    segLen = Math.sqrt(segDx * segDx + segDy * segDy);
+  }
+
+  for (let i = 0; i < n - 1; i++) {
+    const p2 = points[i + 1];
+    const hasNext = i + 2 < n;
+    let nextDx = 0;
+    let nextDy = 0;
+    let nextLen = 0;
+    if (hasNext) {
+      const p3 = points[i + 2];
+      nextDx = p3.x - p2.x;
+      nextDy = p3.y - p2.y;
+      nextLen = Math.sqrt(nextDx * nextDx + nextDy * nextDy);
+    }
+
+    const steps =
+      !interpolate || segLen < 2.2 ? 1 : Math.min(subdivisions, Math.ceil(segLen / 3.5));
+
+    if (steps > 1) {
+      const sharpStart =
+        i === 0 ||
+        prevLen < 1e-4 ||
+        (prevDx * segDx + prevDy * segDy) / (prevLen * segLen) < 0.25;
+      const sharpEnd =
+        !hasNext ||
+        nextLen < 1e-4 ||
+        (segDx * nextDx + segDy * nextDy) / (segLen * nextLen) < 0.25;
+
+      // Knot spacing is sqrt(chord length) (alpha = 0.5); t0 = 0
+      const segKnot = Math.max(1e-3, Math.sqrt(segLen));
+      const t1 = sharpStart ? segKnot : Math.max(1e-3, Math.sqrt(prevLen));
+      const t2 = t1 + segKnot;
+      const t3 = t2 + (sharpEnd ? segKnot : Math.max(1e-3, Math.sqrt(nextLen)));
+
+      const p1x = p1.x;
+      const p1y = p1.y;
+      const p2x = p2.x;
+      const p2y = p2.y;
+      const p0x = sharpStart ? p1x - segDx : p1x - prevDx;
+      const p0y = sharpStart ? p1y - segDy : p1y - prevDy;
+      const p3x = sharpEnd ? p2x + segDx : p2x + nextDx;
+      const p3y = sharpEnd ? p2y + segDy : p2y + nextDy;
+      const p1p = p1.pressure;
+      const dp = p2.pressure - p1p;
+
+      const inv10 = 1 / t1;
+      const inv21 = 1 / (t2 - t1);
+      const inv32 = 1 / (t3 - t2);
+      const inv20 = 1 / t2;
+      const inv31 = 1 / (t3 - t1);
+
+      for (let s = 1; s < steps; s++) {
+        const frac = s / steps;
+        const t = t1 + (t2 - t1) * frac;
+        const d1 = t1 - t;
+        const d2 = t2 - t;
+        const d3 = t3 - t;
+
+        const a1x = (d1 * p0x + t * p1x) * inv10;
+        const a1y = (d1 * p0y + t * p1y) * inv10;
+        const a2x = (d2 * p1x - d1 * p2x) * inv21;
+        const a2y = (d2 * p1y - d1 * p2y) * inv21;
+        const a3x = (d3 * p2x - d2 * p3x) * inv32;
+        const a3y = (d3 * p2y - d2 * p3y) * inv32;
+
+        const b1x = (d2 * a1x + t * a2x) * inv20;
+        const b1y = (d2 * a1y + t * a2y) * inv20;
+        const b2x = (d3 * a2x - d1 * a3x) * inv31;
+        const b2y = (d3 * a2y - d1 * a3y) * inv31;
+
+        out[o] = (d2 * b1x - d1 * b2x) * inv21;
+        out[o + 1] = (d2 * b1y - d1 * b2y) * inv21;
+        out[o + 2] = p1p + dp * frac;
+        out[o + 3] = i + frac;
+        o += DENSE_STRIDE;
+      }
+    }
+
+    // steps is NaN next to a corrupt (non-finite) sample, which is dropped
+    if (steps >= 1) {
+      out[o] = p2.x;
+      out[o + 1] = p2.y;
+      out[o + 2] = p2.pressure;
+      out[o + 3] = i + 1;
+      o += DENSE_STRIDE;
+    }
+
+    p1 = p2;
+    prevDx = segDx;
+    prevDy = segDy;
+    prevLen = segLen;
+    segDx = nextDx;
+    segDy = nextDy;
+    segLen = nextLen;
+  }
+  return o / DENSE_STRIDE;
+}
+
 export function densifyStrokePoints(points: StrokePoint[], subdivisions = 3): StrokePoint[] {
   if (points.length < 3) return points;
+  const count = densifyIntoBuffer(points, subdivisions);
+  const buf = denseBuf;
   const out: StrokePoint[] = [points[0]];
-
-  const knotDelta = (a: StrokePoint, b: StrokePoint): number => {
-    const d = Math.hypot(b.x - a.x, b.y - a.y);
-    return Math.max(1e-3, Math.sqrt(d)); // alpha = 0.5 (centripetal)
-  };
-
-  for (let i = 0; i < points.length - 1; i++) {
-    const p0 = points[Math.max(0, i - 1)];
-    const p1 = points[i];
-    const p2 = points[i + 1];
-    const p3 = points[Math.min(points.length - 1, i + 2)];
-    const segLen = Math.hypot(p2.x - p1.x, p2.y - p1.y);
-    const steps = segLen < 2.2 ? 1 : Math.min(subdivisions, Math.ceil(segLen / 3.5));
-
-    if (steps === 1) {
-      out.push(p2);
+  for (let i = 1; i < count; i++) {
+    const o = i * DENSE_STRIDE;
+    const seg = Math.floor(buf[o + 3]);
+    const frac = buf[o + 3] - seg;
+    if (frac === 0) {
+      out.push(points[seg]);
       continue;
     }
-
-    const segDx = p2.x - p1.x;
-    const segDy = p2.y - p1.y;
-    const prevLen = Math.hypot(p1.x - p0.x, p1.y - p0.y);
-    const nextLen = Math.hypot(p3.x - p2.x, p3.y - p2.y);
-    const prevDot =
-      i === 0 || prevLen < 1e-4
-        ? -1
-        : ((p1.x - p0.x) * segDx + (p1.y - p0.y) * segDy) / (prevLen * segLen);
-    const nextDot =
-      i + 2 >= points.length || nextLen < 1e-4
-        ? -1
-        : (segDx * (p3.x - p2.x) + segDy * (p3.y - p2.y)) / (segLen * nextLen);
-
-    const sharpStart = i === 0 || prevDot < 0.25;
-    const sharpEnd = i + 2 >= points.length || nextDot < 0.25;
-
-    const t0 = 0;
-    const t1 = sharpStart ? t0 + knotDelta(p1, p2) : t0 + knotDelta(p0, p1);
-    const t2 = t1 + knotDelta(p1, p2);
-    const t3 = sharpEnd ? t2 + knotDelta(p1, p2) : t2 + knotDelta(p2, p3);
-
-    const p0x = sharpStart ? p1.x - segDx : p0.x;
-    const p0y = sharpStart ? p1.y - segDy : p0.y;
-    const p3x = sharpEnd ? p2.x + segDx : p3.x;
-    const p3y = sharpEnd ? p2.y + segDy : p3.y;
-
-    for (let s = 1; s <= steps; s++) {
-      if (s === steps) {
-        out.push(p2);
-        continue;
-      }
-      const frac = s / steps;
-      const t = t1 + (t2 - t1) * frac;
-
-      const a1x = ((t1 - t) / (t1 - t0)) * p0x + ((t - t0) / (t1 - t0)) * p1.x;
-      const a1y = ((t1 - t) / (t1 - t0)) * p0y + ((t - t0) / (t1 - t0)) * p1.y;
-      const a2x = ((t2 - t) / (t2 - t1)) * p1.x + ((t - t1) / (t2 - t1)) * p2.x;
-      const a2y = ((t2 - t) / (t2 - t1)) * p1.y + ((t - t1) / (t2 - t1)) * p2.y;
-      const a3x = ((t3 - t) / (t3 - t2)) * p2.x + ((t - t2) / (t3 - t2)) * p3x;
-      const a3y = ((t3 - t) / (t3 - t2)) * p2.y + ((t - t2) / (t3 - t2)) * p3y;
-
-      const b1x = ((t2 - t) / (t2 - t0)) * a1x + ((t - t0) / (t2 - t0)) * a2x;
-      const b1y = ((t2 - t) / (t2 - t0)) * a1y + ((t - t0) / (t2 - t0)) * a2y;
-      const b2x = ((t3 - t) / (t3 - t1)) * a2x + ((t - t1) / (t3 - t1)) * a3x;
-      const b2y = ((t3 - t) / (t3 - t1)) * a2y + ((t - t1) / (t3 - t1)) * a3y;
-
-      const x = ((t2 - t) / (t2 - t1)) * b1x + ((t - t1) / (t2 - t1)) * b2x;
-      const y = ((t2 - t) / (t2 - t1)) * b1y + ((t - t1) / (t2 - t1)) * b2y;
-
-      out.push({
-        x,
-        y,
-        pressure: p1.pressure + (p2.pressure - p1.pressure) * frac,
-        altitude: p1.altitude + (p2.altitude - p1.altitude) * frac,
-        azimuth: p1.azimuth + (p2.azimuth - p1.azimuth) * frac,
-        dtMs: Math.round(p1.dtMs + (p2.dtMs - p1.dtMs) * frac),
-      });
-    }
+    const p1 = points[seg];
+    const p2 = points[seg + 1];
+    out.push({
+      x: buf[o],
+      y: buf[o + 1],
+      pressure: buf[o + 2],
+      altitude: p1.altitude + (p2.altitude - p1.altitude) * frac,
+      azimuth: p1.azimuth + (p2.azimuth - p1.azimuth) * frac,
+      dtMs: Math.round(p1.dtMs + (p2.dtMs - p1.dtMs) * frac),
+    });
   }
   return out;
+}
+
+/**
+ * Allocation-free outline of a variable-width stroke ribbon: `left` / `right` hold `count`
+ * interleaved x,y pairs. The arrays are shared scratch (longer than `count * 2`) and are
+ * overwritten by the next outline call, so consume them immediately and never retain them.
+ */
+export function buildStrokeOutlineCoords(
+  rawPoints: StrokePoint[],
+  baseWidth: number,
+  isHighlighter: boolean
+): { count: number; left: Float64Array; right: Float64Array } {
+  const n = densifyIntoBuffer(rawPoints, 3);
+  const maxFloats = Math.max(9, n * 3) * 2;
+  if (leftBuf.length < maxFloats) {
+    const size = Math.max(maxFloats, leftBuf.length * 2);
+    leftBuf = new Float64Array(size);
+    rightBuf = new Float64Array(size);
+  }
+  const pts = denseBuf;
+  const left = leftBuf;
+  const right = rightBuf;
+  if (n === 0) return { count: 0, left, right };
+  let o = 0;
+
+  if (n === 1) {
+    const r = strokeHalfWidth(baseWidth, pts[2], isHighlighter);
+    for (let i = 0; i <= 8; i++) {
+      const a = (i / 8) * Math.PI;
+      left[o] = pts[0] + Math.cos(a) * r;
+      left[o + 1] = pts[1] + Math.sin(a) * r;
+      right[o] = pts[0] + Math.cos(a + Math.PI) * r;
+      right[o + 1] = pts[1] + Math.sin(a + Math.PI) * r;
+      o += 2;
+    }
+    return { count: 9, left, right };
+  }
+
+  // Unit tangents of the segments entering / leaving point i; coincident points have none.
+  let hasIn = false;
+  let inX = 0;
+  let inY = 0;
+  let lastX = 1;
+  let lastY = 0;
+  for (let i = 0, p = 0; i < n - 1; i++, p += DENSE_STRIDE) {
+    const dx = pts[p + DENSE_STRIDE] - pts[p];
+    const dy = pts[p + DENSE_STRIDE + 1] - pts[p + 1];
+    const len = Math.sqrt(dx * dx + dy * dy);
+    if (!(len < 1e-4)) {
+      lastX = dx / len;
+      lastY = dy / len;
+      break;
+    }
+  }
+
+  // Mouse / finger ink and snapped shapes have constant pressure: skip the repeated Math.pow
+  let hwPressure = pts[2];
+  let hw = strokeHalfWidth(baseWidth, hwPressure, isHighlighter);
+
+  for (let i = 0, p = 0; i < n; i++, p += DENSE_STRIDE) {
+    const x = pts[p];
+    const y = pts[p + 1];
+    const pressure = pts[p + 2];
+    if (pressure !== hwPressure) {
+      hwPressure = pressure;
+      hw = strokeHalfWidth(baseWidth, pressure, isHighlighter);
+    }
+
+    let hasOut = false;
+    let outX = 0;
+    let outY = 0;
+    if (i + 1 < n) {
+      const dx = pts[p + DENSE_STRIDE] - x;
+      const dy = pts[p + DENSE_STRIDE + 1] - y;
+      const len = Math.sqrt(dx * dx + dy * dy);
+      if (!(len < 1e-4)) {
+        hasOut = true;
+        outX = dx / len;
+        outY = dy / len;
+      }
+    }
+
+    const uInX = hasIn ? inX : hasOut ? outX : lastX;
+    const uInY = hasIn ? inY : hasOut ? outY : lastY;
+    const uOutX = hasOut ? outX : hasIn ? inX : lastX;
+    const uOutY = hasOut ? outY : hasIn ? inY : lastY;
+    lastX = uOutX;
+    lastY = uOutY;
+    hasIn = hasOut;
+    inX = outX;
+    inY = outY;
+
+    const bx = -uInY - uOutY;
+    const by = uInX + uOutX;
+    const bLen = Math.sqrt(bx * bx + by * by);
+
+    if (bLen < 0.25) {
+      // Near-180° hairpin fold-back (e.g. snapped arrow wing): emit rounded cap instead of 0-width pinch
+      left[o] = x - uInY * hw;
+      left[o + 1] = y + uInX * hw;
+      right[o] = x + uInY * hw;
+      right[o + 1] = y - uInX * hw;
+      left[o + 2] = right[o + 2] = x + uInX * hw;
+      left[o + 3] = right[o + 3] = y + uInY * hw;
+      left[o + 4] = x - uOutY * hw;
+      left[o + 5] = y + uOutX * hw;
+      right[o + 4] = x + uOutY * hw;
+      right[o + 5] = y - uOutX * hw;
+      o += 6;
+    } else {
+      const nx = bx / bLen;
+      const ny = by / bLen;
+      const miterHw = hw / Math.max(0.65, ny * uOutX - nx * uOutY);
+      left[o] = x + nx * miterHw;
+      left[o + 1] = y + ny * miterHw;
+      right[o] = x - nx * miterHw;
+      right[o + 1] = y - ny * miterHw;
+      o += 2;
+    }
+  }
+  return { count: o / 2, left, right };
 }
 
 /**
@@ -208,80 +406,18 @@ export function buildStrokeOutline(
   baseWidth: number,
   isHighlighter: boolean
 ): { left: Array<{ x: number; y: number }>; right: Array<{ x: number; y: number }> } {
-  const pts = densifyStrokePoints(rawPoints, 3);
-  if (pts.length === 0) return { left: [], right: [] };
-  if (pts.length === 1) {
-    const r = strokeHalfWidth(baseWidth, pts[0].pressure, isHighlighter);
-    const left: Array<{ x: number; y: number }> = [];
-    const right: Array<{ x: number; y: number }> = [];
-    for (let i = 0; i <= 8; i++) {
-      const a = (i / 8) * Math.PI;
-      left.push({ x: pts[0].x + Math.cos(a) * r, y: pts[0].y + Math.sin(a) * r });
-      right.push({ x: pts[0].x + Math.cos(a + Math.PI) * r, y: pts[0].y + Math.sin(a + Math.PI) * r });
-    }
-    return { left, right };
-  }
-
+  const coords = buildStrokeOutlineCoords(rawPoints, baseWidth, isHighlighter);
   const left: Array<{ x: number; y: number }> = [];
   const right: Array<{ x: number; y: number }> = [];
-
-  const segUnit = (a: StrokePoint, b: StrokePoint): { x: number; y: number } | null => {
-    const dx = b.x - a.x;
-    const dy = b.y - a.y;
-    const len = Math.hypot(dx, dy);
-    if (len < 1e-4) return null;
-    return { x: dx / len, y: dy / len };
-  };
-
-  let lastValidTangent = { x: 1, y: 0 };
-  for (let i = 0; i < pts.length - 1; i++) {
-    const u = segUnit(pts[i], pts[i + 1]);
-    if (u) {
-      lastValidTangent = u;
-      break;
-    }
-  }
-
-  for (let i = 0; i < pts.length; i++) {
-    const hw = strokeHalfWidth(baseWidth, pts[i].pressure, isHighlighter);
-    const tIn = i > 0 ? segUnit(pts[i - 1], pts[i]) : null;
-    const tOut = i + 1 < pts.length ? segUnit(pts[i], pts[i + 1]) : null;
-    const uIn = tIn ?? tOut ?? lastValidTangent;
-    const uOut = tOut ?? tIn ?? lastValidTangent;
-    lastValidTangent = uOut;
-
-    const nInX = -uIn.y;
-    const nInY = uIn.x;
-    const nOutX = -uOut.y;
-    const nOutY = uOut.x;
-
-    const bx = nInX + nOutX;
-    const by = nInY + nOutY;
-    const bLen = Math.hypot(bx, by);
-
-    if (bLen < 0.25) {
-      // Near-180° hairpin fold-back (e.g. snapped arrow wing): emit rounded cap instead of 0-width pinch
-      left.push(
-        { x: pts[i].x + nInX * hw, y: pts[i].y + nInY * hw },
-        { x: pts[i].x + uIn.x * hw, y: pts[i].y + uIn.y * hw },
-        { x: pts[i].x + nOutX * hw, y: pts[i].y + nOutY * hw }
-      );
-      right.push(
-        { x: pts[i].x - nInX * hw, y: pts[i].y - nInY * hw },
-        { x: pts[i].x + uIn.x * hw, y: pts[i].y + uIn.y * hw },
-        { x: pts[i].x - nOutX * hw, y: pts[i].y - nOutY * hw }
-      );
-    } else {
-      const nx = bx / bLen;
-      const ny = by / bLen;
-      const cosHalf = Math.max(0.65, nx * nOutX + ny * nOutY);
-      const miterHw = hw / cosHalf;
-      left.push({ x: pts[i].x + nx * miterHw, y: pts[i].y + ny * miterHw });
-      right.push({ x: pts[i].x - nx * miterHw, y: pts[i].y - ny * miterHw });
-    }
+  for (let i = 0, end = coords.count * 2; i < end; i += 2) {
+    left.push({ x: coords.left[i], y: coords.left[i + 1] });
+    right.push({ x: coords.right[i], y: coords.right[i + 1] });
   }
   return { left, right };
 }
+
+/** Keeps the bounding-box rejects below conservative against rounding in the exact circle tests. */
+const PROBE_SLACK = 1e-6;
 
 /**
  * Hit-tests a stroke against a circular probe (eraser or audio tap-to-seek).
@@ -303,10 +439,35 @@ export function hitTestStroke(stroke: VectorStroke, x: number, y: number, radius
     const dy = y - pts[0].y;
     return dx * dx + dy * dy <= rSq;
   }
-  for (let i = 0; i < pts.length - 1; i++) {
-    if (pointToSegmentDistSq(x, y, pts[i].x, pts[i].y, pts[i + 1].x, pts[i + 1].y) <= rSq) {
-      return true;
+  if (pts.length === 0) return false;
+  return polylineWithin(pts, x, y, r);
+}
+
+/** True if any segment of `pts` (two points or more) comes within `r` of (x, y). */
+function polylineWithin(pts: StrokePoint[], x: number, y: number, r: number): boolean {
+  const rSq = r * r;
+  // Most segments of a stroke under the eraser lie wholly beyond one side of the probe's box
+  const x0 = x - r - PROBE_SLACK;
+  const x1 = x + r + PROBE_SLACK;
+  const y0 = y - r - PROBE_SLACK;
+  const y1 = y + r + PROBE_SLACK;
+  let a = pts[0];
+  let ax = a.x;
+  for (let i = 1; i < pts.length; i++) {
+    const b = pts[i];
+    const bx = b.x;
+    if (!((ax < x0 && bx < x0) || (ax > x1 && bx > x1))) {
+      const ay = a.y;
+      const by = b.y;
+      if (
+        !((ay < y0 && by < y0) || (ay > y1 && by > y1)) &&
+        pointToSegmentDistSq(x, y, ax, ay, bx, by) <= rSq
+      ) {
+        return true;
+      }
     }
+    a = b;
+    ax = bx;
   }
   return false;
 }
@@ -346,6 +507,10 @@ export function partialEraseStroke(
     const dy = pts[0].y - cy;
     return dx * dx + dy * dy <= rSq ? [] : null;
   }
+
+  // The hit test above is wider than the clip radius: skip copying a stroke that nothing will cut.
+  // The margin covers segments under 1e-3 long, which the distance test treats as a single point.
+  if (!polylineWithin(pts, cx, cy, r + 2e-3)) return null;
 
   const chunks: StrokePoint[][] = [];
   let current: StrokePoint[] = [];
@@ -436,42 +601,114 @@ export function partialEraseStroke(
  */
 export function pointInPolygon(x: number, y: number, polygon: Array<{ x: number; y: number }>): boolean {
   let inside = false;
-  for (let i = 0, j = polygon.length - 1; i < polygon.length; j = i++) {
-    const xi = polygon[i].x;
-    const yi = polygon[i].y;
-    const xj = polygon[j].x;
-    const yj = polygon[j].y;
-    const intersect = yi > y !== yj > y && x < ((xj - xi) * (y - yi)) / (yj - yi + 1e-9) + xi;
-    if (intersect) inside = !inside;
+  const n = polygon.length;
+  if (n === 0) return false;
+  let xj = polygon[n - 1].x;
+  let yj = polygon[n - 1].y;
+  for (let i = 0; i < n; i++) {
+    const p = polygon[i];
+    const xi = p.x;
+    const yi = p.y;
+    if (yi > y !== yj > y && x < ((xj - xi) * (y - yi)) / (yj - yi + 1e-9) + xi) {
+      inside = !inside;
+    }
+    xj = xi;
+    yj = yi;
   }
   return inside;
 }
 
+let lassoEdgeBuf = new Float64Array(256 * 4);
+
 export function strokeInLasso(stroke: VectorStroke, polygon: Array<{ x: number; y: number }>): boolean {
-  if (polygon.length < 3 || stroke.points.length === 0) return false;
-  if (stroke.points.length === 1) {
-    return pointInPolygon(stroke.points[0].x, stroke.points[0].y, polygon);
+  const pts = stroke.points;
+  const vertexCount = polygon.length;
+  if (vertexCount < 3 || pts.length === 0) return false;
+  if (pts.length === 1) {
+    return pointInPolygon(pts[0].x, pts[0].y, polygon);
   }
+
+  let minX = Infinity;
+  let minY = Infinity;
+  let maxX = -Infinity;
+  let maxY = -Infinity;
+  for (let i = 0; i < pts.length; i++) {
+    const p = pts[i];
+    if (p.x < minX) minX = p.x;
+    if (p.y < minY) minY = p.y;
+    if (p.x > maxX) maxX = p.x;
+    if (p.y > maxY) maxY = p.y;
+  }
+
+  // A freehand lasso has 1,000+ vertices, so testing every stroke sample against every edge is
+  // O(samples x vertices) per stroke. Keep only the edges a rightward ray from this stroke can hit.
+  if (lassoEdgeBuf.length < vertexCount * 4) {
+    lassoEdgeBuf = new Float64Array(vertexCount * 4 * 2);
+  }
+  const edges = lassoEdgeBuf;
+  let edgeFloats = 0;
+  let mayCrossStroke = false;
+  let prev = polygon[vertexCount - 1];
+  let yj = prev.y;
+  for (let i = 0; i < vertexCount; i++) {
+    const vertex = polygon[i];
+    const yi = vertex.y;
+    if (!((yi > maxY && yj > maxY) || (yi <= minY && yj <= minY))) {
+      const xi = vertex.x;
+      const xj = prev.x;
+      // Slack for the 1e-9 divide guard in the crossing formula; near-flat edges are always kept
+      const slack = Math.abs(yj - yi) > 1e-6 ? Math.abs(xj - xi) * 0.002 + 1e-6 : Infinity;
+      if (!(Math.max(xi, xj) + slack < minX)) {
+        edges[edgeFloats] = xi;
+        edges[edgeFloats + 1] = yi;
+        edges[edgeFloats + 2] = xj;
+        edges[edgeFloats + 3] = yj;
+        edgeFloats += 4;
+        if (!(Math.min(xi, xj) - slack > maxX)) mayCrossStroke = true;
+      }
+    }
+    prev = vertex;
+    yj = yi;
+  }
+  if (edgeFloats === 0) return false;
+
+  const inside = (x: number, y: number): boolean => {
+    let odd = false;
+    for (let e = 0; e < edgeFloats; e += 4) {
+      const yi = edges[e + 1];
+      const yk = edges[e + 3];
+      if (yi > y !== yk > y) {
+        const xi = edges[e];
+        if (x < ((edges[e + 2] - xi) * (y - yi)) / (yk - yi + 1e-9) + xi) odd = !odd;
+      }
+    }
+    return odd;
+  };
+
+  // No edge reaches the stroke's bounds: the whole stroke is on one side of the lasso
+  if (!mayCrossStroke) return inside(pts[0].x, pts[0].y);
 
   let hits = 0;
   let checked = 0;
 
-  for (let i = 0; i < stroke.points.length - 1; i++) {
-    const a = stroke.points[i];
-    const b = stroke.points[i + 1];
-    const segLen = Math.hypot(b.x - a.x, b.y - a.y);
-    const subSteps = Math.max(1, Math.min(24, Math.ceil(segLen / 10)));
+  for (let i = 0; i < pts.length - 1; i++) {
+    const a = pts[i];
+    const b = pts[i + 1];
+    const dx = b.x - a.x;
+    const dy = b.y - a.y;
+    const subSteps =
+      dx * dx + dy * dy < 99.9 ? 1 : Math.max(1, Math.min(24, Math.ceil(Math.hypot(dx, dy) / 10)));
     for (let s = 0; s < subSteps; s++) {
       const t = s / subSteps;
       checked++;
-      if (pointInPolygon(a.x + (b.x - a.x) * t, a.y + (b.y - a.y) * t, polygon)) {
+      if (inside(a.x + dx * t, a.y + dy * t)) {
         hits++;
       }
     }
   }
-  const last = stroke.points[stroke.points.length - 1];
+  const last = pts[pts.length - 1];
   checked++;
-  if (pointInPolygon(last.x, last.y, polygon)) {
+  if (inside(last.x, last.y)) {
     hits++;
   }
 
@@ -498,14 +735,18 @@ export function generateOrderKey(prev?: string | null, next?: string | null): st
  * replaced on the very next frame by true 240 Hz Apple Pencil samples.
  */
 export class StylusKinematicPredictor {
-  private history: Array<{ x: number; y: number; pressure: number; tMs: number }> = [];
+  // Only the previous sample feeds the estimator, so keep it in fields: this runs per 240 Hz sample
+  private sampleCount = 0;
+  private prevX = 0;
+  private prevY = 0;
+  private prevT = 0;
   private vx = 0;
   private vy = 0;
   private ax = 0;
   private ay = 0;
 
   reset(): void {
-    this.history.length = 0;
+    this.sampleCount = 0;
     this.vx = 0;
     this.vy = 0;
     this.ax = 0;
@@ -513,14 +754,12 @@ export class StylusKinematicPredictor {
   }
 
   pushSample(pt: StrokePoint, tMs: number): void {
-    const n = this.history.length;
-    if (n > 0) {
-      const prev = this.history[n - 1];
-      const dt = Math.max(2.5, tMs - prev.tMs);
-      const instVx = (pt.x - prev.x) / dt;
-      const instVy = (pt.y - prev.y) / dt;
+    if (this.sampleCount > 0) {
+      const dt = Math.max(2.5, tMs - this.prevT);
+      const instVx = (pt.x - this.prevX) / dt;
+      const instVy = (pt.y - this.prevY) / dt;
 
-      if (n === 1) {
+      if (this.sampleCount === 1) {
         this.vx = instVx;
         this.vy = instVy;
       } else {
@@ -535,10 +774,10 @@ export class StylusKinematicPredictor {
       }
     }
 
-    this.history.push({ x: pt.x, y: pt.y, pressure: pt.pressure, tMs });
-    if (this.history.length > 6) {
-      this.history.shift();
-    }
+    this.prevX = pt.x;
+    this.prevY = pt.y;
+    this.prevT = tMs;
+    this.sampleCount++;
   }
 
   predict(
@@ -546,7 +785,7 @@ export class StylusKinematicPredictor {
     nativePredicted: StrokePoint[],
     lookaheadMs: number
   ): StrokePoint[] {
-    if (lookaheadMs <= 0 || this.history.length < 2) {
+    if (lookaheadMs <= 0 || this.sampleCount < 2) {
       return nativePredicted;
     }
 

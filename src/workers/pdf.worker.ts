@@ -52,8 +52,8 @@ interface OpenDocEntry {
 }
 
 let pdfiumPromise: Promise<WrappedPdfiumModule> | null = null;
-/** Kept so that replacing the PDFium instance (trap, background trim) also works offline. */
-let wasmBinary: ArrayBuffer | null = null;
+/** Kept so that replacing the PDFium instance (trap, background trim) needs no download or compile. */
+let wasmModule: WebAssembly.Module | null = null;
 /** A WASM heap never shrinks, so on background an instance grown past this is discarded. */
 const MAX_IDLE_HEAP_BYTES = 64 * 1024 * 1024;
 const openDocs = new Map<string, OpenDocEntry>();
@@ -63,24 +63,52 @@ const MAX_IMPORT_PAGES = 20_000;
 /** Just under iPadOS's 16,777,216 px canvas limit (leaves room for rounding); larger rasters also risk OOM. */
 const MAX_TILE_PIXELS = 16_700_000;
 
+/** Compiles while streaming where possible, so no copy of the 4.6 MB file is pinned per worker. */
+async function compilePdfium(): Promise<WebAssembly.Module> {
+  const resp = await fetch(pdfiumWasmUrl);
+  if (!resp.ok) throw new Error(`Failed to fetch PDFium WASM (${resp.status})`);
+  // compileStreaming insists on the MIME type, which not every host sends
+  if (
+    typeof WebAssembly.compileStreaming === 'function' &&
+    resp.headers?.get('Content-Type') === 'application/wasm'
+  ) {
+    return WebAssembly.compileStreaming(resp);
+  }
+  return WebAssembly.compile(await resp.arrayBuffer());
+}
+
+function instantiatePdfium(): Promise<WrappedPdfiumModule> {
+  return new Promise((resolve, reject) => {
+    const instantiateWasm = (
+      imports: WebAssembly.Imports,
+      onInstance: (instance: WebAssembly.Instance) => void
+    ) => {
+      (async () => {
+        wasmModule ??= await compilePdfium();
+        onInstance(await WebAssembly.instantiate(wasmModule, imports));
+      })().catch(reject); // Emscripten itself would wait forever
+      return {};
+    };
+    initPdfium({ instantiateWasm } as Parameters<typeof initPdfium>[0]).then(resolve, reject);
+  });
+}
+
+/** After a trap/abort the instance is unusable: the next request starts a fresh one. */
+function discardPdfium(): void {
+  pdfiumPromise = null;
+  openDocs.clear(); // pointers into the dead heap
+}
+
 function getPdfium(): Promise<WrappedPdfiumModule> {
   if (!pdfiumPromise) {
-    pdfiumPromise = (async () => {
-      if (!wasmBinary) {
-        const resp = await fetch(pdfiumWasmUrl);
-        if (!resp.ok) {
-          throw new Error(`Failed to fetch PDFium WASM (${resp.status})`);
-        }
-        wasmBinary = await resp.arrayBuffer();
-      }
-      const mod = await initPdfium({ wasmBinary });
+    const loading = instantiatePdfium().then((mod) => {
       mod.PDFiumExt_Init();
       return mod;
-    })();
-    // A failed init (e.g. the WASM fetch while offline) must not be cached, so the next request retries
-    pdfiumPromise.catch(() => {
-      pdfiumPromise = null;
-      wasmBinary = null; // may be a truncated download or a captive-portal page
+    });
+    pdfiumPromise = loading;
+    // A failed load (e.g. offline before the WASM is cached) must not poison later requests
+    loading.catch(() => {
+      if (pdfiumPromise === loading) pdfiumPromise = null;
     });
   }
   return pdfiumPromise;
@@ -99,8 +127,9 @@ function closeDocEntry(mod: WrappedPdfiumModule, entry: OpenDocEntry): void {
   }
 }
 
-function evictDocsIfNeeded(mod: WrappedPdfiumModule, maxDocs: number): void {
-  while (openDocs.size > maxDocs) {
+/** Closes the least recently used documents until one more fits. */
+function makeRoomForDoc(mod: WrappedPdfiumModule): void {
+  while (openDocs.size >= MAX_OPEN_DOCS) {
     let oldestKey: string | null = null;
     let oldestTime = Infinity;
     for (const [k, v] of openDocs.entries()) {
@@ -160,8 +189,8 @@ function ensureOpenDoc(
     return existing;
   }
   if (!bytes) return null;
-  // Make room first: the heap never shrinks, so a third large PDF must reuse a closed one's space
-  evictDocsIfNeeded(mod, MAX_OPEN_DOCS - 1);
+  // Close first: otherwise the heap peaks at one file more than is kept, and it never shrinks
+  makeRoomForDoc(mod);
   const opened = openMemDoc(mod, bytes, '');
   const entry: OpenDocEntry = { ...opened, lastUsed: Date.now() };
   openDocs.set(blobKey, entry);
@@ -195,6 +224,83 @@ function saveUnlockedCopy(mod: WrappedPdfiumModule, docPtr: number): Uint8Array 
   }
 }
 
+function extractPageLinks(
+  mod: WrappedPdfiumModule,
+  docPtr: number,
+  pagePtr: number
+): PdfWorkerLink[] {
+  const links: PdfWorkerLink[] = [];
+  const startPosPtr = mod.pdfium.wasmExports.malloc(4);
+  const linkAnnotPtr = mod.pdfium.wasmExports.malloc(4);
+  const rectPtr = mod.pdfium.wasmExports.malloc(16); // FS_RECTF: left, top, right, bottom (4 floats)
+
+  try {
+    const pageH = mod.FPDF_GetPageHeightF(pagePtr) || 792;
+    mod.pdfium.setValue(startPosPtr, 0, 'i32');
+
+    while (mod.FPDFLink_Enumerate(pagePtr, startPosPtr, linkAnnotPtr)) {
+      const annot = mod.pdfium.getValue(linkAnnotPtr, 'i32');
+      if (!annot) continue;
+      if (!mod.FPDFLink_GetAnnotRect(annot, rectPtr)) continue;
+
+      const left = mod.pdfium.getValue(rectPtr, 'float');
+      const topPdf = mod.pdfium.getValue(rectPtr + 4, 'float');
+      const right = mod.pdfium.getValue(rectPtr + 8, 'float');
+      const bottomPdf = mod.pdfium.getValue(rectPtr + 12, 'float');
+
+      // Convert PDF bottom-left coordinates to viewport top-left
+      const x = Math.min(left, right);
+      const yTop = pageH - Math.max(topPdf, bottomPdf);
+      const w = Math.abs(right - left);
+      const h = Math.abs(topPdf - bottomPdf);
+
+      const destPtr = mod.FPDFLink_GetDest(docPtr, annot);
+      if (destPtr) {
+        const destIdx = mod.FPDFDest_GetDestPageIndex(docPtr, destPtr);
+        if (destIdx >= 0) {
+          links.push({ rectPt: [x, yTop, w, h], destPageNumber: destIdx + 1 });
+          continue;
+        }
+      }
+
+      const actionPtr = mod.FPDFLink_GetAction(annot);
+      if (actionPtr) {
+        const actionType = mod.FPDFAction_GetType(actionPtr);
+        if (actionType === PDFACTION_GOTO) {
+          const actDest = mod.FPDFAction_GetDest(docPtr, actionPtr);
+          if (actDest) {
+            const destIdx = mod.FPDFDest_GetDestPageIndex(docPtr, actDest);
+            if (destIdx >= 0) {
+              links.push({ rectPt: [x, yTop, w, h], destPageNumber: destIdx + 1 });
+            }
+          }
+        } else if (actionType === PDFACTION_URI) {
+          const uriLen = mod.FPDFAction_GetURIPath(docPtr, actionPtr, 0, 0);
+          if (uriLen > 1) {
+            const uriBuf = mod.pdfium.wasmExports.malloc(uriLen);
+            if (uriBuf) {
+              try {
+                mod.FPDFAction_GetURIPath(docPtr, actionPtr, uriBuf, uriLen);
+                const url = mod.pdfium.UTF8ToString(uriBuf);
+                if (url) {
+                  links.push({ rectPt: [x, yTop, w, h], url });
+                }
+              } finally {
+                mod.pdfium.wasmExports.free(uriBuf);
+              }
+            }
+          }
+        }
+      }
+    }
+    return links;
+  } finally {
+    mod.pdfium.wasmExports.free(startPosPtr);
+    mod.pdfium.wasmExports.free(linkAnnotPtr);
+    mod.pdfium.wasmExports.free(rectPtr);
+  }
+}
+
 async function handleRequest(
   method: PdfWorkerRequest['method'],
   params: Record<string, unknown> = {}
@@ -221,7 +327,10 @@ async function handleRequest(
   if (method === 'inspectAndUnlock') {
     const bytes = params.bytes as Uint8Array;
     const password = typeof params.password === 'string' ? params.password : '';
+    const keepOpenAs = typeof params.keepOpenAs === 'string' ? params.keepOpenAs : '';
+    makeRoomForDoc(mod);
     const { docPtr, dataPtr } = openMemDoc(mod, bytes, password);
+    let keptOpen = false;
     try {
       const pageCount = mod.FPDF_GetPageCount(docPtr);
       if (pageCount <= 0) throw new Error('This PDF has no pages.');
@@ -265,12 +374,18 @@ async function handleRequest(
 
       const transfer: Transferable[] = [];
       if (unlockedBytes) transfer.push(unlockedBytes.buffer);
+      // Not after unlocking: removing the encryption changed the open document
+      if (keepOpenAs && !unlockedBytes) {
+        // The importer renders this document next: skip re-reading and re-parsing the whole file
+        openDocs.set(keepOpenAs, { docPtr, dataPtr, lastUsed: Date.now() });
+        keptOpen = true;
+      }
       return {
-        result: { pageCount, dims, unlockedBytes },
+        result: { pageCount, dims, unlockedBytes, keptOpen },
         transfer,
       };
     } finally {
-      closeDocEntry(mod, { docPtr, dataPtr, lastUsed: 0 });
+      if (!keptOpen) closeDocEntry(mod, { docPtr, dataPtr, lastUsed: 0 });
     }
   }
 
@@ -292,8 +407,11 @@ async function handleRequest(
 
     // Copy the pixels out and release every PDFium handle before awaiting createImageBitmap:
     // another request (evictAll on background, or opening a third PDF) can run during that
-    // await and close this document, after which FPDF_ClosePage would be a use-after-free.
+    // await and close this document, after which FPDF_ClosePage would be a use-after-free. Each
+    // queued render would also stack another multi-MB buffer on a heap that never shrinks.
     let imageData: ImageData;
+    let links: PdfWorkerLink[] | undefined;
+    let trapped = false;
     try {
       const pageW = mod.FPDF_GetPageWidthF(pagePtr) || 612;
       const pageH = mod.FPDF_GetPageHeightF(pagePtr) || 792;
@@ -334,21 +452,35 @@ async function handleRequest(
             rotSteps,
             FPDF_ANNOT | FPDF_REVERSE_BYTE_ORDER
           );
-          const rgbaCopy = new Uint8ClampedArray(bufSize);
-          rgbaCopy.set(getHeapU8(mod).subarray(bufPtr, bufPtr + bufSize));
-          imageData = new ImageData(rgbaCopy, outW, outH);
+          // slice() copies straight into a fresh buffer without zero-filling it first
+          const rgba = getHeapU8(mod).slice(bufPtr, bufPtr + bufSize);
+          imageData = new ImageData(new Uint8ClampedArray(rgba.buffer), outW, outH);
         } finally {
           mod.FPDFBitmap_Destroy(bitmapPtr);
         }
       } finally {
         mod.pdfium.wasmExports.free(bufPtr);
       }
+      if (params.includeLinks) {
+        // The parsed page is at hand; a separate getPageLinks would load it all over again
+        try {
+          links = extractPageLinks(mod, entry.docPtr, pagePtr);
+        } catch (err) {
+          // The tile must not fail because of its links; getPageLinks can still be asked for them
+          if (err instanceof WebAssembly.RuntimeError) {
+            trapped = true;
+            links = []; // asking again would only trap again
+            discardPdfium();
+          }
+        }
+      }
     } finally {
-      mod.FPDF_ClosePage(pagePtr);
+      if (!trapped) mod.FPDF_ClosePage(pagePtr);
     }
+
     const bitmap = await createImageBitmap(imageData);
     return {
-      result: { bitmap, width: imageData.width, height: imageData.height },
+      result: { bitmap, width: imageData.width, height: imageData.height, links },
       transfer: [bitmap],
     };
   }
@@ -366,75 +498,12 @@ async function handleRequest(
     const pagePtr = mod.FPDF_LoadPage(entry.docPtr, pageNumber - 1);
     if (!pagePtr) return { result: { links: [] }, transfer: [] };
 
-    const links: PdfWorkerLink[] = [];
-    const startPosPtr = mod.pdfium.wasmExports.malloc(4);
-    const linkAnnotPtr = mod.pdfium.wasmExports.malloc(4);
-    const rectPtr = mod.pdfium.wasmExports.malloc(16); // FS_RECTF: left, top, right, bottom (4 floats)
-
     try {
-      const pageH = mod.FPDF_GetPageHeightF(pagePtr) || 792;
-      mod.pdfium.setValue(startPosPtr, 0, 'i32');
-
-      while (mod.FPDFLink_Enumerate(pagePtr, startPosPtr, linkAnnotPtr)) {
-        const annot = mod.pdfium.getValue(linkAnnotPtr, 'i32');
-        if (!annot) continue;
-        if (!mod.FPDFLink_GetAnnotRect(annot, rectPtr)) continue;
-
-        const left = mod.pdfium.getValue(rectPtr, 'float');
-        const topPdf = mod.pdfium.getValue(rectPtr + 4, 'float');
-        const right = mod.pdfium.getValue(rectPtr + 8, 'float');
-        const bottomPdf = mod.pdfium.getValue(rectPtr + 12, 'float');
-
-        // Convert PDF bottom-left coordinates to viewport top-left
-        const x = Math.min(left, right);
-        const yTop = pageH - Math.max(topPdf, bottomPdf);
-        const w = Math.abs(right - left);
-        const h = Math.abs(topPdf - bottomPdf);
-
-        const destPtr = mod.FPDFLink_GetDest(entry.docPtr, annot);
-        if (destPtr) {
-          const destIdx = mod.FPDFDest_GetDestPageIndex(entry.docPtr, destPtr);
-          if (destIdx >= 0) {
-            links.push({ rectPt: [x, yTop, w, h], destPageNumber: destIdx + 1 });
-            continue;
-          }
-        }
-
-        const actionPtr = mod.FPDFLink_GetAction(annot);
-        if (actionPtr) {
-          const actionType = mod.FPDFAction_GetType(actionPtr);
-          if (actionType === PDFACTION_GOTO) {
-            const actDest = mod.FPDFAction_GetDest(entry.docPtr, actionPtr);
-            if (actDest) {
-              const destIdx = mod.FPDFDest_GetDestPageIndex(entry.docPtr, actDest);
-              if (destIdx >= 0) {
-                links.push({ rectPt: [x, yTop, w, h], destPageNumber: destIdx + 1 });
-              }
-            }
-          } else if (actionType === PDFACTION_URI) {
-            const uriLen = mod.FPDFAction_GetURIPath(entry.docPtr, actionPtr, 0, 0);
-            if (uriLen > 1) {
-              const uriBuf = mod.pdfium.wasmExports.malloc(uriLen);
-              if (uriBuf) {
-                try {
-                  mod.FPDFAction_GetURIPath(entry.docPtr, actionPtr, uriBuf, uriLen);
-                  const url = mod.pdfium.UTF8ToString(uriBuf);
-                  if (url) {
-                    links.push({ rectPt: [x, yTop, w, h], url });
-                  }
-                } finally {
-                  mod.pdfium.wasmExports.free(uriBuf);
-                }
-              }
-            }
-          }
-        }
-      }
-      return { result: { links }, transfer: [] };
+      return {
+        result: { links: extractPageLinks(mod, entry.docPtr, pagePtr) },
+        transfer: [],
+      };
     } finally {
-      mod.pdfium.wasmExports.free(startPosPtr);
-      mod.pdfium.wasmExports.free(linkAnnotPtr);
-      mod.pdfium.wasmExports.free(rectPtr);
       mod.FPDF_ClosePage(pagePtr);
     }
   }
@@ -449,10 +518,8 @@ self.onmessage = async (ev: MessageEvent<PdfWorkerRequest>) => {
     self.postMessage({ id, ok: true, result } satisfies PdfWorkerResponse, transfer);
   } catch (err) {
     if (err instanceof WebAssembly.RuntimeError) {
-      // A trap/abort (corrupt PDF, WASM OOM) leaves the PDFium instance unusable: start a fresh
-      // one on the next request and forget pointers into the dead heap.
-      pdfiumPromise = null;
-      openDocs.clear();
+      // Corrupt PDF or WASM OOM
+      discardPdfium();
     }
     self.postMessage({
       id,

@@ -37,6 +37,11 @@ interface QbinHeaderMeta {
   images: ImageItem[];
 }
 
+const WAL_HEADER_BYTES = 8;
+
+/** Snapshots from encodePageQbin, which are allocated with room for a WAL header in front. */
+const snapshotsWithWalHeadroom = new WeakSet<Uint8Array>();
+
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
 
@@ -71,8 +76,9 @@ export function encodePageQbin(payload: PagePayload): Uint8Array {
   const alignedPointsOffset = (headerLen + 3) & ~3;
   const totalBytes = alignedPointsOffset + totalPoints * POINT_STRIDE_BYTES;
 
-  const out = new Uint8Array(totalBytes);
-  const view = new DataView(out.buffer);
+  const buffer = new ArrayBuffer(WAL_HEADER_BYTES + totalBytes);
+  const out = new Uint8Array(buffer, WAL_HEADER_BYTES, totalBytes);
+  const view = new DataView(buffer, WAL_HEADER_BYTES, totalBytes);
   view.setUint32(0, MAGIC, true);
   view.setUint32(4, VERSION, true);
   view.setUint32(8, metaBytes.byteLength, true);
@@ -92,6 +98,7 @@ export function encodePageQbin(payload: PagePayload): Uint8Array {
     }
   }
 
+  snapshotsWithWalHeadroom.add(out);
   return out;
 }
 
@@ -164,13 +171,22 @@ export function decodePageQbin(bytes: Uint8Array): PagePayload {
 /**
  * Wraps a `.qbin` frame in a length-prefixed WAL record (`[4B length][4B checksum][payload]`)
  * so partial writes from a power loss are cleanly ignored during WAL replay.
+ *
+ * Snapshots fresh from `encodePageQbin` are framed in place (the frame shares their memory):
+ * a dense page is several MB and this runs on every autosave.
  */
 export function encodeWalFrame(qbinBytes: Uint8Array): Uint8Array {
-  const frame = new Uint8Array(8 + qbinBytes.byteLength);
-  const view = new DataView(frame.buffer);
+  const frameLen = WAL_HEADER_BYTES + qbinBytes.byteLength;
+  let frame: Uint8Array;
+  if (snapshotsWithWalHeadroom.has(qbinBytes)) {
+    frame = new Uint8Array(qbinBytes.buffer, qbinBytes.byteOffset - WAL_HEADER_BYTES, frameLen);
+  } else {
+    frame = new Uint8Array(frameLen);
+    frame.set(qbinBytes, WAL_HEADER_BYTES);
+  }
+  const view = new DataView(frame.buffer, frame.byteOffset, frameLen);
   view.setUint32(0, qbinBytes.byteLength, true);
   view.setUint32(4, fnv1a32(qbinBytes), true);
-  frame.set(qbinBytes, 8);
   return frame;
 }
 
@@ -178,26 +194,39 @@ export function encodeWalFrame(qbinBytes: Uint8Array): Uint8Array {
  * Scans an append-only WAL buffer and returns the last complete, checksum-valid `.qbin` frame.
  */
 export function decodeLatestWalFrame(walBytes: Uint8Array): PagePayload | null {
-  let offset = 0;
-  let latestSlice: Uint8Array | null = null;
   const view = new DataView(walBytes.buffer, walBytes.byteOffset, walBytes.byteLength);
 
+  const frameAt = (offset: number): Uint8Array | null => {
+    if (offset < 0 || offset + 8 > walBytes.byteLength) return null;
+    const len = view.getUint32(offset, true);
+    if (len === 0 || offset + 8 + len > walBytes.byteLength) return null;
+    const slice = walBytes.subarray(offset + 8, offset + 8 + len);
+    return fnv1a32(slice) === view.getUint32(offset + 4, true) ? slice : null;
+  };
+
+  // Every frame is a full page snapshot. In an intact WAL the length fields lead to the frame that
+  // ends the file, so only that one needs its checksum computed.
+  let offset = 0;
+  let newestOffset = -1;
   while (offset + 8 <= walBytes.byteLength) {
     const len = view.getUint32(offset, true);
-    const expectedHash = view.getUint32(offset + 4, true);
-    if (len > 0 && offset + 8 + len <= walBytes.byteLength) {
-      const slice = walBytes.subarray(offset + 8, offset + 8 + len);
-      if (fnv1a32(slice) === expectedHash) {
-        latestSlice = slice;
-        offset += 8 + len;
-        continue;
-      }
-    }
-    // Torn frame from a crash or a full disk. Later sessions append after it, so its length
-    // field cannot be trusted: look for the next frame instead of dropping everything newer.
-    offset = findNextWalFrame(view, offset + 1);
+    if (len === 0 || offset + 8 + len > walBytes.byteLength) break;
+    newestOffset = offset;
+    offset += 8 + len;
   }
 
+  const newest = offset === walBytes.byteLength ? frameAt(newestOffset) : null;
+  if (newest) return decodePageQbin(newest);
+
+  // Torn frame from a crash or a full disk. Later sessions append after it, so its length field
+  // cannot be trusted: check every frame, and look for the next one instead of dropping newer ink.
+  let latestSlice: Uint8Array | null = null;
+  offset = 0;
+  while (offset + 8 <= walBytes.byteLength) {
+    const slice = frameAt(offset);
+    if (slice) latestSlice = slice;
+    offset = slice ? offset + 8 + slice.byteLength : findNextWalFrame(view, offset + 1);
+  }
   return latestSlice ? decodePageQbin(latestSlice) : null;
 }
 

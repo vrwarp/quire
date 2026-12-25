@@ -1,4 +1,3 @@
-import { zipSync, unzipSync, strToU8, strFromU8 } from 'fflate';
 import type {
   AppSettings,
   AudioSession,
@@ -12,7 +11,6 @@ import type {
 } from '../types';
 import { renderDryHighlighterLayer, renderDryPenLayer, resolveStrokeColor } from './canvasRenderer';
 import { drawPaperTemplateCanvas } from './paperTemplate';
-import { buildVectorPdfBytes } from './pdfVectorBuilder';
 import { createId, noteToSummary, quireStorage } from './storage';
 import { pdfEngine } from './pdfEngine';
 import { mergeNoteVersions, tickHLC } from './syncEngine';
@@ -32,6 +30,8 @@ export interface QuireImportSummary {
   conflictCopies: NoteDocument[];
   importedFolders: Folder[];
   restoredSettings?: AppSettings;
+  /** The archive was cut off: attachments near its end may be missing. */
+  truncated?: boolean;
 }
 
 let exportWorker: Worker | null = null;
@@ -118,14 +118,14 @@ function getUnicodeFontUrl(): string | undefined {
 async function collectBlobsForNotes(
   notes: NoteDocument[],
   /** Receives the titles of notes with at least one attachment that could not be read. */
-  incompleteTitles: string[] = []
+  incompleteTitles: string[]
 ): Promise<Record<string, Uint8Array>> {
-  const blobKeys = new Set<string>();
   const usedBy = new Map<string, Set<NoteDocument>>();
   for (const note of notes) {
     const use = (key: string) => {
-      blobKeys.add(key);
-      usedBy.set(key, (usedBy.get(key) ?? new Set()).add(note));
+      const users = usedBy.get(key);
+      if (users) users.add(note);
+      else usedBy.set(key, new Set([note]));
     };
     for (const p of note.pages) {
       if (p.source.kind === 'pdf') use(p.source.blobKey);
@@ -136,43 +136,88 @@ async function collectBlobsForNotes(
     for (const aud of note.audioSessions) use(aud.blobKey);
   }
 
-  const blobs: Record<string, Uint8Array> = {};
-  const missing: string[] = [];
+  const { blobs, missing } = await loadBlobs(usedBy.keys());
   const incomplete = new Set<NoteDocument>();
-  const markIncomplete = (key: string) => usedBy.get(key)?.forEach((n) => incomplete.add(n));
-  for (const key of blobKeys) {
-    try {
-      const data = await quireStorage.loadBlob(key);
-      if (data) blobs[key] = data;
-      else {
-        missing.push(key);
-        markIncomplete(key);
-      }
-    } catch (err) {
-      // One unreadable attachment must not stop everything else from being exported
-      missing.push(`${key} (${(err as Error)?.message ?? err})`);
-      markIncomplete(key);
-    }
-  }
-  if (missing.length > 0) {
-    logDiagnostic('error', 'export', `${missing.length} attachment(s) could not be read`, missing.join(', '));
-  }
+  for (const key of missing) usedBy.get(key)?.forEach((n) => incomplete.add(n));
   incompleteTitles.push(...[...incomplete].map((n) => n.title));
   return blobs;
 }
 
+async function loadBlobs(
+  blobKeys: Iterable<string>
+): Promise<{ blobs: Record<string, Uint8Array>; missing: string[] }> {
+  const blobs: Record<string, Uint8Array> = {};
+  const missing: string[] = [];
+  const details: string[] = [];
+  for (const key of blobKeys) {
+    try {
+      const data = await quireStorage.loadBlob(key);
+      if (data) {
+        blobs[key] = data;
+        continue;
+      }
+      details.push(key);
+    } catch (err) {
+      // One unreadable attachment must not stop everything else from being exported
+      details.push(`${key} (${(err as Error)?.message ?? err})`);
+    }
+    missing.push(key);
+  }
+  if (missing.length > 0) {
+    logDiagnostic('error', 'export', `${missing.length} attachment(s) could not be read`, details.join(', '));
+  }
+  return { blobs, missing };
+}
+
+function selectPages(note: NoteDocument, pageIndices?: number[]): NoteDocument['pages'] {
+  return pageIndices && pageIndices.length > 0
+    ? note.pages.filter((_, i) => pageIndices.includes(i))
+    : note.pages;
+}
+
 /**
- * `loadBlob` hands out a fresh buffer per call, so exports transfer it to the worker as is.
+ * The note as the PDF builder needs it: `pages` stays whole so indices still match, but ink of
+ * unselected pages and the audio timelines are not structured-cloned into the worker.
+ */
+function slimNoteForPdf(note: NoteDocument, pageIndices?: number[]): NoteDocument {
+  const ids = selectPages(note, pageIndices).map((p) => p.pageId);
+  const pick = <T,>(byPage: Record<string, T>): Record<string, T> =>
+    Object.fromEntries(ids.filter((id) => id in byPage).map((id) => [id, byPage[id]]));
+  return {
+    ...note,
+    audioSessions: [],
+    strokesByPage: pick(note.strokesByPage),
+    imagesByPage: pick(note.imagesByPage),
+    textBoxesByPage: pick(note.textBoxesByPage),
+  };
+}
+
+/** Only what the exported pages draw: no audio, no assets of pages outside the range. */
+async function collectPdfExportBlobs(
+  note: NoteDocument,
+  pageIndices?: number[]
+): Promise<Record<string, Uint8Array>> {
+  const blobKeys = new Set<string>();
+  for (const p of selectPages(note, pageIndices)) {
+    if (p.source.kind === 'pdf') blobKeys.add(p.source.blobKey);
+    for (const img of note.imagesByPage[p.pageId] ?? []) blobKeys.add(img.blobKey);
+  }
+  return (await loadBlobs(blobKeys)).blobs;
+}
+
+/**
+ * `loadBlob` hands over a fresh copy per call, so its buffers can move to the worker as they are.
  * Copying first held every PDF and recording in memory twice, enough to crash the tab on iPad.
  */
-function blobBuffers(blobs: Record<string, Uint8Array>): Transferable[] {
-  return Object.values(blobs)
-    .filter((b) => b.byteLength > 0)
-    .map((b) => b.buffer);
+function blobTransferList(blobs: Record<string, Uint8Array>): Transferable[] {
+  const buffers = new Set<Transferable>();
+  for (const v of Object.values(blobs)) {
+    if (v.byteLength > 0) buffers.add(v.buffer);
+  }
+  return [...buffers];
 }
 
 let skippedBackupNotes: string[] = [];
-
 let incompleteArchiveNotes: string[] = [];
 
 /**
@@ -226,23 +271,25 @@ export async function exportNoteToVectorPdf(
   options: PdfExportOptions = { includeBackground: true }
 ): Promise<Uint8Array> {
   options.onProgress?.(2, 'Loading page assets…');
-  const blobs = await collectBlobsForNotes([note]);
+  const blobs = await collectPdfExportBlobs(note, options.pageIndices);
 
   if (typeof Worker !== 'undefined') {
     return await callExportWorker<Uint8Array>(
       'exportVectorPdf',
       {
-        note,
+        note: slimNoteForPdf(note, options.pageIndices),
         blobs,
         includeBackground: options.includeBackground,
         pageIndices: options.pageIndices,
         fontUrl: getUnicodeFontUrl(),
       },
-      blobBuffers(blobs),
+      blobTransferList(blobs),
       options.onProgress
     );
   }
 
+  // pdf-lib + fontkit are over 1 MB and already live in ExportWorker: load them only without one.
+  const { buildVectorPdfBytes } = await import('./pdfVectorBuilder');
   return await buildVectorPdfBytes({
     note,
     blobs,
@@ -306,7 +353,7 @@ export async function exportPageToPng(
       const bytes = await quireStorage.loadBlob(img.blobKey);
       if (!bytes) continue;
       try {
-        const bmp = await createImageBitmap(new Blob([new Uint8Array(bytes)]));
+        const bmp = await createImageBitmap(new Blob([bytes as BlobPart]));
         const cropW = Math.max(0.1, img.crop.w);
         const cropH = Math.max(0.1, img.crop.h);
         const sx = img.crop.x * bmp.width;
@@ -337,6 +384,8 @@ export async function exportPageToPng(
     ctx.drawImage(hlCanvas, 0, 0);
     ctx.restore();
   }
+  // Safari caps total canvas memory and collects canvases late: free each backing store when done.
+  hlCanvas.width = hlCanvas.height = 0;
 
   if (desc.source.kind === 'template' && includeBackground) {
     drawPaperTemplateCanvas(ctx, desc.source.template, paperTheme, desc.widthPt, desc.heightPt, scale, {
@@ -350,6 +399,7 @@ export async function exportPageToPng(
   if (penCanvas.width > 1) {
     ctx.drawImage(penCanvas, 0, 0);
   }
+  penCanvas.width = penCanvas.height = 0;
 
   const textBoxes = note.textBoxesByPage[desc.pageId] ?? [];
   if (textBoxes.length > 0) {
@@ -382,8 +432,7 @@ export async function exportPageToPng(
   }
 
   const png = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, 'image/png'));
-  // WebKit keeps canvas backing stores until GC and stops allocating at its total canvas budget
-  for (const c of [canvas, hlCanvas, penCanvas]) c.width = c.height = 0;
+  canvas.width = canvas.height = 0;
   if (!png) throw new Error('PNG export failed');
   return png;
 }
@@ -409,11 +458,12 @@ export async function exportNoteToQuireBundle(
     return await callExportWorker<Uint8Array>(
       'packArchive',
       { manifest, blobs },
-      blobBuffers(blobs),
+      blobTransferList(blobs),
       onProgress
     );
   }
 
+  const { zipSync, strToU8 } = await import('fflate');
   const files: Record<string, Uint8Array> = {
     'manifest.json': strToU8(JSON.stringify(manifest)),
   };
@@ -456,11 +506,12 @@ export async function exportFullLibraryBackup(
     return await callExportWorker<Uint8Array>(
       'packArchive',
       { manifest, blobs },
-      blobBuffers(blobs),
+      blobTransferList(blobs),
       onProgress
     );
   }
 
+  const { zipSync, strToU8 } = await import('fflate');
   const files: Record<string, Uint8Array> = {
     'manifest.json': strToU8(JSON.stringify(manifest)),
   };
@@ -656,16 +707,23 @@ export async function importQuireArchive(
     settings?: AppSettings;
   };
   let blobs: Record<string, Uint8Array> = {};
+  let truncated = false;
 
   if (typeof Worker !== 'undefined') {
     const copy = new Uint8Array(bytes);
     const unpacked = await callExportWorker<{
       manifest: typeof manifest;
       blobs: Record<string, Uint8Array>;
+      salvaged: boolean;
     }>('unpackArchive', { bytes: copy }, [copy.buffer], onProgress);
     manifest = unpacked.manifest;
     blobs = unpacked.blobs;
+    truncated = unpacked.salvaged;
+    if (truncated) {
+      logDiagnostic('error', 'import', 'The .quire archive is cut off: attachments near its end may be missing');
+    }
   } else {
+    const { unzipSync, strFromU8 } = await import('fflate');
     const entries = unzipSync(bytes);
     const manifestBytes = entries['manifest.json'];
     if (!manifestBytes) throw new Error('Invalid .quire archive: missing manifest.json');
@@ -819,6 +877,7 @@ export async function importQuireArchive(
     conflictCopies,
     importedFolders,
     restoredSettings: manifest.settings,
+    truncated,
   };
 }
 
@@ -831,7 +890,7 @@ export async function importQuireBundle(bytes: Uint8Array): Promise<NoteDocument
 }
 
 export function triggerFileDownload(data: Uint8Array | Blob, fileName: string, mimeType: string): void {
-  const blob = data instanceof Blob ? data : new Blob([data as Uint8Array<ArrayBuffer>], { type: mimeType });
+  const blob = data instanceof Blob ? data : new Blob([data as BlobPart], { type: mimeType });
   const url = URL.createObjectURL(blob);
   const a = document.createElement('a');
   a.href = url;
@@ -853,7 +912,7 @@ export async function shareOrDownloadFile(
   mimeType: string,
   preferShareSheet = false
 ): Promise<'shared' | 'downloaded' | 'cancelled'> {
-  const blob = data instanceof Blob ? data : new Blob([data as Uint8Array<ArrayBuffer>], { type: mimeType });
+  const blob = data instanceof Blob ? data : new Blob([data as BlobPart], { type: mimeType });
   if (preferShareSheet && typeof navigator !== 'undefined' && typeof navigator.share === 'function') {
     try {
       const file = new File([blob], fileName, { type: mimeType });

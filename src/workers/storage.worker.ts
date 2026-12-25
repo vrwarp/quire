@@ -55,6 +55,13 @@ let sahPool: any = null;
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
 let db: any = null;
 let paused = false;
+// note_id -> notes_fts rowid. `note_id` is UNINDEXED in FTS5, so filtering on it scans every
+// indexed note. Built on first use; dropped with the connection since another tab may write.
+let ftsRowids: Map<string, number> | null = null;
+
+const SQLITE_ERROR = 1; // e.g. no such table
+const SQLITE_IOERR = 10;
+const SQLITE_CORRUPT = 11;
 
 let quireRootDir: FileSystemDirectoryHandle | null = null;
 let pagesDir: FileSystemDirectoryHandle | null = null;
@@ -72,11 +79,13 @@ const sessionBlobKeys = new Set<string>();
 async function ensureOpfsDirs(): Promise<void> {
   if (quireRootDir && pagesDir && walDir && blobsDir && thumbsDir) return;
   const root = await navigator.storage.getDirectory();
-  quireRootDir = await root.getDirectoryHandle('quire-v2', { create: true });
-  pagesDir = await quireRootDir.getDirectoryHandle('pages', { create: true });
-  walDir = await quireRootDir.getDirectoryHandle('wal', { create: true });
-  blobsDir = await quireRootDir.getDirectoryHandle('blobs', { create: true });
-  thumbsDir = await quireRootDir.getDirectoryHandle('thumbs', { create: true });
+  const quireRoot = await root.getDirectoryHandle('quire-v2', { create: true });
+  quireRootDir = quireRoot;
+  [pagesDir, walDir, blobsDir, thumbsDir] = await Promise.all(
+    ['pages', 'wal', 'blobs', 'thumbs'].map((name) =>
+      quireRoot.getDirectoryHandle(name, { create: true })
+    )
+  );
 }
 
 function sanitizeFileKey(key: string): string {
@@ -160,14 +169,21 @@ function findWalAppendOffset(sah: SyncHandle): number {
 async function readOpfsSync(
   dir: FileSystemDirectoryHandle,
   fileName: string,
-  strict = false
+  strict = false,
+  /** Given the first 12 bytes and the file size, how many bytes to read (default: all). */
+  readLength?: (prefix: Uint8Array, size: number) => number
 ): Promise<Uint8Array | null> {
   try {
     const fh = (await dir.getFileHandle(sanitizeFileKey(fileName))) as FileHandleWithSync;
     const sah = await fh.createSyncAccessHandle();
     try {
-      const size = sah.getSize();
+      let size = sah.getSize();
       if (size === 0) return new Uint8Array(0);
+      if (readLength) {
+        const prefix = new Uint8Array(12);
+        sah.read(prefix, { at: 0 });
+        size = readLength(prefix, size);
+      }
       const buf = new Uint8Array(size);
       sah.read(buf, { at: 0 });
       return buf;
@@ -179,6 +195,32 @@ async function readOpfsSync(
     if (strict && (err as { name?: string } | null)?.name !== 'NotFoundError') throw err;
     return null;
   }
+}
+
+// OPFS lookups are IPC round trips, so serial per-page work is mostly waiting
+const OPFS_CONCURRENCY = 8;
+
+/**
+ * Runs `fn` over `items` with bounded concurrency. Callers must pass items touching distinct
+ * files (sync access handles are exclusive). Never settles while a handle may still be open:
+ * after a failure no new item starts, running ones finish, then the first error is rethrown.
+ */
+async function forEachConcurrent<T>(items: T[], fn: (item: T) => Promise<void>): Promise<void> {
+  let next = 0;
+  let failed = false;
+  let firstError: unknown;
+  const lane = async () => {
+    while (!failed && next < items.length) {
+      try {
+        await fn(items[next++]);
+      } catch (err) {
+        if (!failed) firstError = err;
+        failed = true;
+      }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(OPFS_CONCURRENCY, items.length) }, lane));
+  if (failed) throw firstError;
 }
 
 async function deleteOpfsFile(dir: FileSystemDirectoryHandle, fileName: string): Promise<void> {
@@ -248,6 +290,7 @@ function initSchema(): void {
 
 function openCatalogDb(): void {
   if (db) return;
+  ftsRowids = null; // another tab, or the rollback of a hot journal, may have changed the index
   db = new sahPool.OpfsSAHPoolDb('/catalog.sqlite');
   try {
     initSchema();
@@ -304,12 +347,65 @@ function closeStreamingHandle(key: string): void {
   }
 }
 
+function inTransaction(fn: () => void): void {
+  // Not db.transaction(): after an I/O error SQLite has already rolled back, and the failing
+  // ROLLBACK would replace the error code that runRpc needs to reopen the catalog.
+  try {
+    db.exec('BEGIN');
+    fn();
+    db.exec('COMMIT');
+  } catch (err) {
+    ftsRowids = null; // Rolled back: the map may hold rowids that no longer exist
+    try {
+      db.exec('ROLLBACK');
+    } catch {
+      // Rolled back already
+    }
+    throw err;
+  }
+}
+
+function getFtsRowids(): Map<string, number> {
+  if (!ftsRowids) {
+    ftsRowids = new Map();
+    const rows: Array<{ rowid: number; note_id: string }> = db.selectObjects(
+      'SELECT rowid, note_id FROM notes_fts'
+    );
+    for (const r of rows) ftsRowids.set(r.note_id, r.rowid);
+  }
+  return ftsRowids;
+}
+
+function deleteNoteFts(noteId: string): void {
+  const rowids = getFtsRowids();
+  const rowid = rowids.get(noteId);
+  if (rowid === undefined) return;
+  db.exec({ sql: 'DELETE FROM notes_fts WHERE rowid = ?', bind: [rowid] });
+  rowids.delete(noteId);
+}
+
 /** The search index is derived data: damage to it must never fail the save of a note. */
 function rebuildNoteFts(noteId: string): void {
   try {
     writeNoteFts(noteId);
   } catch (err) {
+    ftsRowids = null;
     console.warn(`Search index update failed for note ${noteId}`, err);
+  }
+}
+
+/**
+ * For use inside a transaction: a passing error (disk full, I/O) rolls everything back so that a
+ * retry re-indexes, but a missing or corrupt index must not block a rename or a delete forever.
+ */
+function reindexNote(noteId: string): void {
+  try {
+    writeNoteFts(noteId);
+  } catch (err) {
+    const code = ((err ?? {}) as { resultCode?: number }).resultCode ?? 0;
+    if ((code & 0xff) !== SQLITE_ERROR && (code & 0xff) !== SQLITE_CORRUPT) throw err;
+    ftsRowids = null;
+    console.warn(`Search index is damaged: note ${noteId} not re-indexed`, err);
   }
 }
 
@@ -321,8 +417,10 @@ function writeNoteFts(noteId: string): void {
      WHERE n.id = ?`,
     [noteId]
   );
-  db.exec({ sql: 'DELETE FROM notes_fts WHERE note_id = ?', bind: [noteId] });
-  if (!row) return;
+  if (!row) {
+    deleteNoteFts(noteId);
+    return;
+  }
 
   const textRows: Array<{ plain_text: string }> = db.selectObjects(
     'SELECT plain_text FROM page_index WHERE note_id = ?',
@@ -339,10 +437,31 @@ function writeNoteFts(noteId: string): void {
     tagsStr = '';
   }
 
+  const title = row.title ?? '';
+  const folderName = row.folder_name ?? '';
+  const rowid = getFtsRowids().get(noteId);
+  if (rowid !== undefined) {
+    // Ink-only autosaves leave the indexed text unchanged: skip the FTS write (and its fsync)
+    const current = db.selectObject(
+      'SELECT title, folder_name, tags, body_text FROM notes_fts WHERE rowid = ?',
+      [rowid]
+    );
+    if (
+      current &&
+      current.title === title &&
+      current.folder_name === folderName &&
+      current.tags === tagsStr &&
+      current.body_text === bodyText
+    ) {
+      return;
+    }
+    deleteNoteFts(noteId);
+  }
   db.exec({
     sql: 'INSERT INTO notes_fts(note_id, title, folder_name, tags, body_text) VALUES (?, ?, ?, ?, ?)',
-    bind: [noteId, row.title ?? '', row.folder_name ?? '', tagsStr, bodyText],
+    bind: [noteId, title, folderName, tagsStr, bodyText],
   });
+  getFtsRowids().set(noteId, Number(db.selectValue('SELECT last_insert_rowid()')));
 }
 
 /** A stored `null` (from a malformed import) must not reach the UI as a list. */
@@ -378,10 +497,43 @@ function rowToSummary(row: Record<string, unknown>): NoteSummary {
   };
 }
 
+function upsertNoteRow(summary: NoteSummary): void {
+  db.exec({
+    sql: `INSERT INTO notes(
+            id, title, folder_id, tags_json, is_favorite, scroll_direction,
+            created_at, updated_at, deleted_at, pages_json, audio_sessions_json, hlc_json
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          ON CONFLICT(id) DO UPDATE SET
+            title = excluded.title,
+            folder_id = excluded.folder_id,
+            tags_json = excluded.tags_json,
+            is_favorite = excluded.is_favorite,
+            scroll_direction = excluded.scroll_direction,
+            updated_at = excluded.updated_at,
+            deleted_at = excluded.deleted_at,
+            pages_json = excluded.pages_json,
+            audio_sessions_json = excluded.audio_sessions_json,
+            hlc_json = excluded.hlc_json`,
+    bind: [
+      summary.id,
+      summary.title,
+      summary.folderId,
+      JSON.stringify(summary.tags ?? []),
+      summary.isFavorite ? 1 : 0,
+      summary.scrollDirection,
+      summary.createdAt,
+      summary.updatedAt,
+      summary.deletedAt ?? null,
+      JSON.stringify(summary.pages),
+      JSON.stringify(summary.audioSessions ?? []),
+      JSON.stringify(summary.hlc ?? { ts: 0, counter: 0, deviceId: 'local' }),
+    ],
+  });
+}
+
 function collectBlobKeysFromNote(
   pages: PageDescriptor[],
-  audioSessions: AudioSession[],
-  imagesByPage?: Record<string, Array<{ blobKey: string }>>
+  audioSessions: AudioSession[]
 ): Set<string> {
   const keys = new Set<string>();
   for (const p of pages) {
@@ -389,11 +541,6 @@ function collectBlobKeysFromNote(
   }
   for (const a of audioSessions) {
     keys.add(a.blobKey);
-  }
-  if (imagesByPage) {
-    for (const imgs of Object.values(imagesByPage)) {
-      for (const img of imgs) keys.add(img.blobKey);
-    }
   }
   return keys;
 }
@@ -412,7 +559,7 @@ async function loadPagePayload(pageId: string, salvage = false): Promise<PagePay
       return decodePageQbin(qbinBytes);
     } catch (err) {
       if (!salvage) throw err;
-      // One torn page must not lock the user out of the rest of the note. Keep the damaged bytes
+      // One damaged page must not lock the user out of the rest of the note. Keep the damaged bytes
       // aside, because the next save of this page replaces the file.
       console.error(`Page ${pageId} is damaged and opens blank`, err);
       await writeOpfsSync(pagesDir!, `${pageId}.corrupt`, qbinBytes);
@@ -421,23 +568,40 @@ async function loadPagePayload(pageId: string, salvage = false): Promise<PagePay
   return { pageId, strokes: [], textBoxes: [], images: [] };
 }
 
-async function savePagePayload(
-  noteId: string,
-  payload: PagePayload,
-  compact = false,
-  skipFts = false
-): Promise<void> {
-  await ensureOpfsDirs();
-  const isEmpty =
+/** Damaged pages open blank here (see loadPagePayload); unreadable ones still fail the load. */
+async function hydrateNote(summary: NoteSummary): Promise<NoteDocument> {
+  const payloads = new Map<string, PagePayload>();
+  await forEachConcurrent([...new Set(summary.pages.map((p) => p.pageId))], async (pageId) => {
+    payloads.set(pageId, await loadPagePayload(pageId, true));
+  });
+  const strokesByPage: NoteDocument['strokesByPage'] = {};
+  const textBoxesByPage: NoteDocument['textBoxesByPage'] = {};
+  const imagesByPage: NoteDocument['imagesByPage'] = {};
+  for (const { pageId } of summary.pages) {
+    const payload = payloads.get(pageId)!;
+    strokesByPage[pageId] = payload.strokes;
+    textBoxesByPage[pageId] = payload.textBoxes;
+    imagesByPage[pageId] = payload.images;
+  }
+  return { ...summary, strokesByPage, textBoxesByPage, imagesByPage };
+}
+
+function isEmptyPayload(payload: PagePayload): boolean {
+  return (
     payload.strokes.length === 0 &&
     payload.textBoxes.length === 0 &&
-    payload.images.length === 0;
+    payload.images.length === 0
+  );
+}
+
+async function writePageFiles(payload: PagePayload, compact: boolean): Promise<void> {
+  await ensureOpfsDirs();
   // Always log the new content first. Replacing or deleting the snapshot is not atomic, and the WAL
   // outranks the snapshot on load: a kill before the final WAL delete must replay this payload,
   // never a torn snapshot or an older frame.
   const qbin = encodePageQbin(payload);
   const walSize = await appendOpfsSync(walDir!, `${payload.pageId}.wal`, encodeWalFrame(qbin));
-  if (isEmpty && compact) {
+  if (isEmptyPayload(payload) && compact) {
     // Empty page has no ink/text/images: remove any stale files instead of writing empty .qbin
     await deleteOpfsFile(pagesDir!, `${payload.pageId}.qbin`);
     await deleteOpfsFile(walDir!, `${payload.pageId}.wal`);
@@ -445,24 +609,88 @@ async function savePagePayload(
     await writeOpfsSync(pagesDir!, `${payload.pageId}.qbin`, qbin);
     await deleteOpfsFile(walDir!, `${payload.pageId}.wal`);
   }
+}
 
-  const plainText = payload.textBoxes.map((b) => b.plainText).filter(Boolean).join('\n');
-  if (plainText || !isEmpty) {
-    db.exec({
-      sql: `INSERT INTO page_index(page_id, note_id, plain_text)
-            VALUES (?, ?, ?)
-            ON CONFLICT(page_id) DO UPDATE SET note_id = excluded.note_id, plain_text = excluded.plain_text`,
-      bind: [payload.pageId, noteId, plainText],
-    });
-  } else {
-    db.exec({
-      sql: 'DELETE FROM page_index WHERE page_id = ?',
-      bind: [payload.pageId],
+/**
+ * Writes the pages, carrying on past a failing one, then indexes those that reached the disk.
+ * Returns the failures, for the caller to throw once everything else is safe.
+ */
+async function writePages(
+  noteId: string,
+  payloads: PagePayload[],
+  compact: boolean
+): Promise<unknown[]> {
+  const failures: unknown[] = [];
+  const failedIds = new Set<string>();
+  await forEachConcurrent(payloads, async (payload) => {
+    try {
+      await writePageFiles(payload, compact);
+    } catch (err) {
+      failures.push(err);
+      failedIds.add(payload.pageId);
+    }
+  });
+  try {
+    indexPages(noteId, payloads.filter((p) => !failedIds.has(p.pageId)), failedIds);
+  } catch (err) {
+    failures.push(err);
+  }
+  return failures;
+}
+
+/** Indexes pages whose files are already on disk, in one transaction, then the note's FTS row. */
+function indexPages(noteId: string, payloads: PagePayload[], failedIds: Set<string>): void {
+  if (payloads.length > 0 || failedIds.size > 0) {
+    inTransaction(() => {
+      for (const pageId of failedIds) {
+        // Its WAL frame may have been stored: without a row, a later full save would take the page
+        // for never stored and leave erased ink on disk
+        db.exec({
+          sql: "INSERT OR IGNORE INTO page_index(page_id, note_id, plain_text) VALUES (?, ?, '')",
+          bind: [pageId, noteId],
+        });
+      }
+      for (const payload of payloads) {
+        const plainText = payload.textBoxes.map((b) => b.plainText).filter(Boolean).join('\n');
+        if (plainText || !isEmptyPayload(payload)) {
+          // The WHERE keeps an ink-only save from dirtying (and fsyncing) an identical row
+          db.exec({
+            sql: `INSERT INTO page_index(page_id, note_id, plain_text)
+                  VALUES (?, ?, ?)
+                  ON CONFLICT(page_id) DO UPDATE SET note_id = excluded.note_id, plain_text = excluded.plain_text
+                  WHERE note_id <> excluded.note_id OR plain_text <> excluded.plain_text`,
+            bind: [payload.pageId, noteId, plainText],
+          });
+        } else {
+          db.exec({
+            sql: 'DELETE FROM page_index WHERE page_id = ?',
+            bind: [payload.pageId],
+          });
+        }
+      }
     });
   }
-  if (!skipFts) {
-    rebuildNoteFts(noteId);
+  rebuildNoteFts(noteId);
+}
+
+/**
+ * The `images` of a page without reading or decoding its point streams: a `.qbin` prefix that
+ * ends where the points start decodes to the same page with empty strokes.
+ */
+async function loadPageImages(pageId: string): Promise<PagePayload['images']> {
+  await ensureOpfsDirs();
+  // Strict: a page that cannot be read right now must not look like one without images
+  const walBytes = await readOpfsSync(walDir!, `${pageId}.wal`, true);
+  if (walBytes && walBytes.byteLength > 0) {
+    const walDecoded = decodeLatestWalFrame(walBytes);
+    if (walDecoded) return walDecoded.images;
   }
+  const head = await readOpfsSync(pagesDir!, `${pageId}.qbin`, true, (prefix, size) => {
+    if (size < 12) return size;
+    const metaLen = new DataView(prefix.buffer).getUint32(8, true);
+    return Math.min(size, Math.ceil((12 + metaLen) / 4) * 4);
+  });
+  return head && head.byteLength > 0 ? decodePageQbin(head).images : [];
 }
 
 function listPageIds(sql: string, noteId: string): string[] {
@@ -482,7 +710,7 @@ async function releaseSessionBlobs(noteId: string): Promise<void> {
     const audioSessions = parseList<AudioSession>(row.audio_sessions_json);
     for (const k of collectBlobKeysFromNote(pages, audioSessions)) sessionBlobKeys.delete(k);
     for (const p of pages) {
-      for (const img of (await loadPagePayload(p.pageId)).images) sessionBlobKeys.delete(img.blobKey);
+      for (const img of await loadPageImages(p.pageId)) sessionBlobKeys.delete(img.blobKey);
     }
   } catch {
     // Unreadable note: its blobs stay until a later launch
@@ -492,59 +720,66 @@ async function releaseSessionBlobs(noteId: string): Promise<void> {
 /** Housekeeping: a failure purges nothing more and must not fail the delete or launch that ran it. */
 async function runBlobGc(): Promise<number> {
   try {
-    return await purgeUnreferencedBlobs();
+    return await purgeUnreferencedBlobs(true);
   } catch (err) {
     console.warn('Blob GC skipped: could not read every note', err);
     return 0;
   }
 }
 
-async function purgeUnreferencedBlobs(): Promise<number> {
+async function purgeUnreferencedBlobs(keepSessionBlobs: boolean): Promise<number> {
   await ensureOpfsDirs();
+  const tracked: Array<{ blob_key: string }> = db.selectObjects('SELECT blob_key FROM blob_refs');
+  const orphans = new Set(
+    tracked
+      .map((row) => row.blob_key)
+      .filter((k) => !openAudioHandles.has(k) && !(keepSessionBlobs && sessionBlobKeys.has(k)))
+  );
+  // Text- and ink-only libraries have no blobs: skip parsing every note's metadata
+  if (orphans.size === 0) return 0;
+  const pageIds = new Set<string>();
   const allNoteRows: Array<Record<string, unknown>> = db.selectObjects(
     'SELECT id, pages_json, audio_sessions_json FROM notes'
   );
-  const liveKeys = new Set<string>();
   for (const row of allNoteRows) {
     const pages = parseList<PageDescriptor>(row.pages_json);
     const audioSessions = parseList<AudioSession>(row.audio_sessions_json);
-    for (const k of collectBlobKeysFromNote(pages, audioSessions)) {
-      liveKeys.add(k);
-    }
-    for (const p of pages) {
-      const payload = await loadPagePayload(p.pageId);
-      for (const img of payload.images) {
-        liveKeys.add(img.blobKey);
-      }
-    }
+    for (const k of collectBlobKeysFromNote(pages, audioSessions)) orphans.delete(k);
+    for (const p of pages) pageIds.add(p.pageId);
   }
 
-  const tracked: Array<{ blob_key: string }> = db.selectObjects('SELECT blob_key FROM blob_refs');
-  let purged = 0;
-  for (const row of tracked) {
-    if (
-      !liveKeys.has(row.blob_key) &&
-      !sessionBlobKeys.has(row.blob_key) &&
-      !openAudioHandles.has(row.blob_key)
-    ) {
-      await deleteOpfsFile(blobsDir!, row.blob_key);
-      db.exec({ sql: 'DELETE FROM blob_refs WHERE blob_key = ?', bind: [row.blob_key] });
-      purged++;
-    }
+  // Only a page image can still reference what is left, so stop reading once nothing is
+  await forEachConcurrent([...pageIds], async (pageId) => {
+    if (orphans.size === 0) return;
+    for (const img of await loadPageImages(pageId)) orphans.delete(img.blobKey);
+  });
+
+  // Files first: a crash in between leaves rows that the next GC retries
+  await forEachConcurrent([...orphans], (key) => deleteOpfsFile(blobsDir!, key));
+  if (orphans.size > 0) {
+    inTransaction(() => {
+      for (const key of orphans) {
+        db.exec({ sql: 'DELETE FROM blob_refs WHERE blob_key = ?', bind: [key] });
+      }
+    });
   }
-  return purged;
+  return orphans.size;
 }
 
 async function handleRpc(method: string, params: Record<string, unknown> = {}): Promise<unknown> {
   if (method === 'init') {
-    await ensureOpfsDirs();
+    const dirsReady = ensureOpfsDirs();
     if (!sahPool) {
       const initFn = sqlite3InitModule as unknown as (opts?: {
         locateFile?: (file: string) => string;
       }) => ReturnType<typeof sqlite3InitModule>;
-      const sqlite3 = await initFn({
-        locateFile: (file: string) => (file.endsWith('.wasm') ? sqliteWasmUrl : file),
-      });
+      // First paint of the library waits on this: open directories while the WASM compiles
+      const [sqlite3] = await Promise.all([
+        initFn({
+          locateFile: (file: string) => (file.endsWith('.wasm') ? sqliteWasmUrl : file),
+        }),
+        dirsReady,
+      ]);
       const poolOptions = {
         name: 'quire-sahpool',
         directory: '/quire-sqlite-v2',
@@ -554,6 +789,7 @@ async function handleRpc(method: string, params: Record<string, unknown> = {}): 
       };
       sahPool = await retryWhileLocked(() => sqlite3.installOpfsSAHPoolVfs(poolOptions));
     }
+    await dirsReady;
     openCatalogDb();
     paused = false;
     return { backend: 'sqlite-opfs' };
@@ -565,6 +801,7 @@ async function handleRpc(method: string, params: Record<string, unknown> = {}): 
       if (db) {
         db.close();
         db = null;
+        ftsRowids = null;
       }
       if (sahPool) {
         sahPool.pauseVfs();
@@ -639,22 +876,28 @@ async function handleRpc(method: string, params: Record<string, unknown> = {}): 
 
     case 'saveFolder': {
       const f = params.folder as Folder;
-      db.exec({
-        sql: `INSERT INTO folders(id, name, parent_id, color, created_at, deleted_at)
-              VALUES (?, ?, ?, ?, ?, ?)
-              ON CONFLICT(id) DO UPDATE SET
-                name = excluded.name,
-                parent_id = excluded.parent_id,
-                color = excluded.color,
-                deleted_at = excluded.deleted_at`,
-        bind: [f.id, f.name, f.parentId, f.color, f.createdAt, f.deletedAt ?? null],
+      const previous = db.selectObject('SELECT name FROM folders WHERE id = ?', [f.id]);
+      // One transaction: a new name stored without its re-index would never be repaired,
+      // because later saves of the same name skip it
+      inTransaction(() => {
+        db.exec({
+          sql: `INSERT INTO folders(id, name, parent_id, color, created_at, deleted_at)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                  name = excluded.name,
+                  parent_id = excluded.parent_id,
+                  color = excluded.color,
+                  deleted_at = excluded.deleted_at`,
+          bind: [f.id, f.name, f.parentId, f.color, f.createdAt, f.deletedAt ?? null],
+        });
+        // Only the name is indexed: recolouring, moving or trashing a folder needs no re-index
+        if (previous && previous.name === f.name) return;
+        const affected: Array<{ id: string }> = db.selectObjects(
+          'SELECT id FROM notes WHERE folder_id = ?',
+          [f.id]
+        );
+        for (const n of affected) reindexNote(n.id);
       });
-      // Re-index notes in this folder so FTS5 reflects folder renames
-      const affected: Array<{ id: string }> = db.selectObjects(
-        'SELECT id FROM notes WHERE folder_id = ?',
-        [f.id]
-      );
-      for (const n of affected) rebuildNoteFts(n.id);
       return true;
     }
 
@@ -691,30 +934,14 @@ async function handleRpc(method: string, params: Record<string, unknown> = {}): 
       const noteId = String(params.noteId);
       const row = db.selectObject('SELECT * FROM notes WHERE id = ?', [noteId]);
       if (!row) return null;
-      const summary = rowToSummary(row);
-      const strokesByPage: NoteDocument['strokesByPage'] = {};
-      const textBoxesByPage: NoteDocument['textBoxesByPage'] = {};
-      const imagesByPage: NoteDocument['imagesByPage'] = {};
-      for (const p of summary.pages) {
-        const payload = await loadPagePayload(p.pageId, true);
-        strokesByPage[p.pageId] = payload.strokes;
-        textBoxesByPage[p.pageId] = payload.textBoxes;
-        imagesByPage[p.pageId] = payload.images;
-      }
-      return {
-        ...summary,
-        strokesByPage,
-        textBoxesByPage,
-        imagesByPage,
-      } satisfies NoteDocument;
+      return await hydrateNote(rowToSummary(row));
     }
 
     case 'loadAllNotes': {
       const summaries = (await handleRpc('loadNoteSummaries')) as NoteSummary[];
       const docs: NoteDocument[] = [];
       for (const s of summaries) {
-        const doc = (await handleRpc('loadNote', { noteId: s.id })) as NoteDocument | null;
-        if (doc) docs.push(doc);
+        docs.push(await hydrateNote(s));
       }
       return docs;
     }
@@ -722,37 +949,7 @@ async function handleRpc(method: string, params: Record<string, unknown> = {}): 
     case 'saveNoteMetadata': {
       const summary = params.summary as NoteSummary;
       assertStorableNote(summary);
-      db.exec({
-        sql: `INSERT INTO notes(
-                id, title, folder_id, tags_json, is_favorite, scroll_direction,
-                created_at, updated_at, deleted_at, pages_json, audio_sessions_json, hlc_json
-              ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-              ON CONFLICT(id) DO UPDATE SET
-                title = excluded.title,
-                folder_id = excluded.folder_id,
-                tags_json = excluded.tags_json,
-                is_favorite = excluded.is_favorite,
-                scroll_direction = excluded.scroll_direction,
-                updated_at = excluded.updated_at,
-                deleted_at = excluded.deleted_at,
-                pages_json = excluded.pages_json,
-                audio_sessions_json = excluded.audio_sessions_json,
-                hlc_json = excluded.hlc_json`,
-        bind: [
-          summary.id,
-          summary.title,
-          summary.folderId,
-          JSON.stringify(summary.tags ?? []),
-          summary.isFavorite ? 1 : 0,
-          summary.scrollDirection,
-          summary.createdAt,
-          summary.updatedAt,
-          summary.deletedAt ?? null,
-          JSON.stringify(summary.pages),
-          JSON.stringify(summary.audioSessions ?? []),
-          JSON.stringify(summary.hlc ?? { ts: 0, counter: 0, deviceId: 'local' }),
-        ],
-      });
+      upsertNoteRow(summary);
       rebuildNoteFts(summary.id);
       return true;
     }
@@ -762,7 +959,8 @@ async function handleRpc(method: string, params: Record<string, unknown> = {}): 
       const noteId = String(params.noteId);
       const payload = params.payload as PagePayload;
       const compact = Boolean(params.compact);
-      await savePagePayload(noteId, payload, compact);
+      const failures = await writePages(noteId, [payload], compact);
+      if (failures.length > 0) throw failures[0];
       return true;
     }
 
@@ -774,47 +972,38 @@ async function handleRpc(method: string, params: Record<string, unknown> = {}): 
       const dirtyPageIds = params.dirtyPageIds as string[] | undefined;
       // One failing step must not discard the ink of the remaining pages: callers do not resend it
       const failures: unknown[] = [];
+      const dirty = dirtyPageIds && dirtyPageIds.length > 0 ? new Set(dirtyPageIds) : null;
       // Pages with stored content (page_index only keeps rows of non-empty pages). A full save must
       // also write those that are empty now, or erased ink comes back on the next load.
       const storedPageIds = new Set<string>();
       try {
-        await handleRpc('saveNoteMetadata', { summary: note });
-        const stored: Array<{ page_id: string }> = db.selectObjects(
-          'SELECT page_id FROM page_index WHERE note_id = ?',
-          [note.id]
-        );
-        for (const r of stored) storedPageIds.add(r.page_id);
+        upsertNoteRow(note);
+        if (!dirty) {
+          const stored: Array<{ page_id: string }> = db.selectObjects(
+            'SELECT page_id FROM page_index WHERE note_id = ?',
+            [note.id]
+          );
+          for (const r of stored) storedPageIds.add(r.page_id);
+        }
       } catch (err) {
         failures.push(err);
       }
-      const targetPages =
-        dirtyPageIds && dirtyPageIds.length > 0
-          ? note.pages.filter((p) => dirtyPageIds.includes(p.pageId))
-          : note.pages.filter(
-              (p) =>
-                (note.strokesByPage[p.pageId]?.length ?? 0) > 0 ||
-                (note.textBoxesByPage[p.pageId]?.length ?? 0) > 0 ||
-                (note.imagesByPage[p.pageId]?.length ?? 0) > 0 ||
-                (note.strokesByPage[p.pageId] !== undefined && storedPageIds.has(p.pageId))
-            );
-      for (const p of targetPages) {
-        try {
-          await savePagePayload(
-            note.id,
-            {
-              pageId: p.pageId,
-              strokes: note.strokesByPage[p.pageId] ?? [],
-              textBoxes: note.textBoxesByPage[p.pageId] ?? [],
-              images: note.imagesByPage[p.pageId] ?? [],
-            },
-            !dirtyPageIds,
-            true
-          );
-        } catch (err) {
-          failures.push(err);
-        }
+      const targets = new Map<string, PagePayload>();
+      for (const { pageId } of note.pages) {
+        const payload: PagePayload = {
+          pageId,
+          strokes: note.strokesByPage[pageId] ?? [],
+          textBoxes: note.textBoxesByPage[pageId] ?? [],
+          images: note.imagesByPage[pageId] ?? [],
+        };
+        const wanted = dirty
+          ? dirty.has(pageId)
+          : !isEmptyPayload(payload) ||
+            // Absent content means "unchanged" (the facade leaves out pages already on disk)
+            (note.strokesByPage[pageId] !== undefined && storedPageIds.has(pageId));
+        if (wanted) targets.set(pageId, payload);
       }
-      rebuildNoteFts(note.id);
+      failures.push(...(await writePages(note.id, [...targets.values()], !dirtyPageIds)));
       if (failures.length > 0) throw failures[0];
       return true;
     }
@@ -856,15 +1045,17 @@ async function handleRpc(method: string, params: Record<string, unknown> = {}): 
         pageIds.delete(pid);
       }
       await ensureOpfsDirs();
-      for (const pid of pageIds) {
+      await forEachConcurrent([...pageIds], async (pid) => {
         await deleteOpfsFile(pagesDir!, `${pid}.qbin`);
         await deleteOpfsFile(pagesDir!, `${pid}.corrupt`);
         await deleteOpfsFile(walDir!, `${pid}.wal`);
         await deleteOpfsFile(thumbsDir!, `${pid}.webp`);
-      }
-      db.exec({ sql: 'DELETE FROM page_index WHERE note_id = ?', bind: [noteId] });
-      db.exec({ sql: 'DELETE FROM notes WHERE id = ?', bind: [noteId] });
-      rebuildNoteFts(noteId); // only removes the entry now; a broken index must not keep the note
+      });
+      inTransaction(() => {
+        db.exec({ sql: 'DELETE FROM page_index WHERE note_id = ?', bind: [noteId] });
+        db.exec({ sql: 'DELETE FROM notes WHERE id = ?', bind: [noteId] });
+        reindexNote(noteId); // only removes the entry now
+      });
       if (!skipGc) {
         await runBlobGc();
       }
@@ -1021,11 +1212,13 @@ async function handleRpc(method: string, params: Record<string, unknown> = {}): 
     case 'loadThumbnail': {
       await ensureOpfsDirs();
       const pageId = String(params.pageId);
-      return await readOpfsSync(thumbsDir!, `${pageId}.webp`);
+      // Strict: the facade remembers `null` as "has no preview"
+      return await readOpfsSync(thumbsDir!, `${pageId}.webp`, true);
     }
 
     case 'runBlobGc': {
-      return await runBlobGc();
+      // Explicit request: failures are reported. The app always asks to keep this session's blobs.
+      return await purgeUnreferencedBlobs(Boolean(params.keepSessionBlobs));
     }
 
     case 'getStats': {
@@ -1042,10 +1235,18 @@ async function handleRpc(method: string, params: Record<string, unknown> = {}): 
   }
 }
 
-const SQLITE_IOERR = 10;
+let reopening: Promise<void> | null = null;
+
+/** Overlapping thumbnail reads share one reopen instead of closing each other's catalog. */
+function reopenStorage(): Promise<void> {
+  reopening ??= doReopenStorage().finally(() => {
+    reopening = null;
+  });
+  return reopening;
+}
 
 /** Drops every OPFS handle and opens the catalog again (SQLite rolls back a hot journal itself). */
-async function reopenStorage(): Promise<void> {
+async function doReopenStorage(): Promise<void> {
   closeAllStreamingHandles();
   try {
     db?.close();
@@ -1079,10 +1280,20 @@ async function runRpc(method: string, params?: Record<string, unknown>): Promise
 }
 
 let rpcQueue: Promise<void> = Promise.resolve();
+// The library asks for thumbnails in bursts. Those reads may overlap each other but nothing
+// else; one lane per page id keeps two reads of a file off its exclusive access handle.
+let thumbLanes: Array<Promise<void> | undefined> = [];
+
+function thumbLaneOf(pageId: string): number {
+  const key = sanitizeFileKey(pageId);
+  let hash = 0;
+  for (let i = 0; i < key.length; i++) hash = (Math.imul(hash, 31) + key.charCodeAt(i)) >>> 0;
+  return hash % OPFS_CONCURRENCY;
+}
 
 self.onmessage = (ev: MessageEvent<StorageRpcRequest>) => {
   const { id, method, params } = ev.data;
-  rpcQueue = rpcQueue.then(async () => {
+  const run = async () => {
     try {
       const result = await runRpc(method, params);
       const transfer: Transferable[] = [];
@@ -1097,5 +1308,12 @@ self.onmessage = (ev: MessageEvent<StorageRpcRequest>) => {
         error: err instanceof Error ? err.message : String(err),
       } satisfies StorageRpcResponse);
     }
-  });
+  };
+  if (method === 'loadThumbnail') {
+    const lane = thumbLaneOf(String(params?.pageId));
+    thumbLanes[lane] = (thumbLanes[lane] ?? rpcQueue).then(run);
+  } else {
+    rpcQueue = Promise.all([rpcQueue, ...thumbLanes]).then(run);
+    thumbLanes = [];
+  }
 };
