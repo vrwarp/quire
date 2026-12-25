@@ -379,4 +379,21 @@ describe('pinch lifecycle', () => {
     expect(pageEl().style.width).not.toBe(widthBefore);
     expect(scroller().scrollTop).toBe(0);
   });
+
+  it('ends a pinch whose touched element was removed from the page', () => {
+    draw();
+    const touched = document.createElement('a');
+    pageEl().appendChild(touched);
+    const fingers = [
+      { ...finger(1, 300, 300), target: touched },
+      { ...finger(2, 400, 400), target: touched },
+    ];
+    touch('touchstart', fingers, fingers, touched);
+    touched.remove();
+    touch('touchend', [], fingers, touched); // no longer bubbles to window
+    pointer('pointerdown', 100, 100, 'mouse');
+    pointer('pointermove', 140, 130, 'mouse');
+    pointer('pointerup', 140, 130, 'mouse');
+    expect(firstPageStrokes()).toHaveLength(1);
+  });
 });

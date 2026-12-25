@@ -926,7 +926,20 @@ export function NoteEditor({
       previewPinch(pinch.startZoom * (zoomSpan / pinch.startDist), midX, midY);
     };
 
+    // Touch events keep going to the element the finger landed on. Once that element leaves the
+    // document (page or text box removed, PDF links reloaded) they no longer bubble to window, so
+    // the release is also watched on the touched elements. Those still in the document are left to
+    // the window listener: the undo recognizer on `scroller` must see the pinch before it ends.
+    let pinchTouchTargets: EventTarget[] = [];
+    const onOrphanTouchEnd = (ev: Event) => {
+      if (!(ev.currentTarget as Node).isConnected) onPinchTouchEnd(ev as TouchEvent);
+    };
     const detachTempTouchPinch = () => {
+      for (const target of pinchTouchTargets) {
+        target.removeEventListener('touchend', onOrphanTouchEnd);
+        target.removeEventListener('touchcancel', onOrphanTouchEnd);
+      }
+      pinchTouchTargets = [];
       window.removeEventListener('touchmove', onPinchTouchMove);
       window.removeEventListener('touchend', onPinchTouchEnd);
       window.removeEventListener('touchcancel', onPinchTouchEnd);
@@ -1002,6 +1015,12 @@ export function NoteEditor({
       const midX = (t0.clientX + t1.clientX) / 2;
       const midY = (t0.clientY + t1.clientY) / 2;
       beginPinch('touch', midX, midY, dist);
+      detachTempTouchPinch();
+      pinchTouchTargets = [t0.target, t1.target];
+      for (const target of pinchTouchTargets) {
+        target.addEventListener('touchend', onOrphanTouchEnd, { passive: true });
+        target.addEventListener('touchcancel', onOrphanTouchEnd, { passive: true });
+      }
       // Dynamically attach non-passive touchmove ONLY during active 2-finger pinch!
       window.addEventListener('touchmove', onPinchTouchMove, { passive: false });
       window.addEventListener('touchend', onPinchTouchEnd, { passive: true });
