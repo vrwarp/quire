@@ -338,3 +338,19 @@ describe('PageSlot with damaged imported content', () => {
     expect(host.querySelectorAll('.canvas-image-box')).toHaveLength(1);
   });
 });
+
+describe('PageSlot PDF links', () => {
+  it('never resolves a link to our own origin or to a script URL', async () => {
+    const rectPt = [0, 0, 10, 10];
+    pdfEngine.getPageLinks.mockResolvedValue([
+      { rectPt, url: 'www.example.com/a' },
+      { rectPt, url: 'https://example.org/' },
+      { rectPt, url: 'javascript:alert(1)' },
+      { rectPt, destPageNumber: 2 },
+    ]);
+    await show({});
+    await act(async () => {});
+    const hrefs = [...host.querySelectorAll('a')].map((a) => a.getAttribute('href'));
+    expect(hrefs).toEqual(['https://www.example.com/a', 'https://example.org/', '#']);
+  });
+});

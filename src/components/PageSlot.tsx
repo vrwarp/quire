@@ -33,6 +33,19 @@ function sameStrokeRefs(a: VectorStroke[], b: VectorStroke[]): boolean {
   return true;
 }
 
+/**
+ * PDFs often carry scheme-less links ("www.example.com"). Used as-is they resolve against our own
+ * origin and open a second Quire that fights this one for the storage lock. Script-like schemes from
+ * hostile files are refused.
+ */
+function pdfLinkHref(url: string | undefined): string | undefined {
+  const raw = url?.trim();
+  if (!raw) return undefined;
+  if (/^(https?|mailto|tel):/i.test(raw)) return raw;
+  if (/^[a-z][a-z0-9+-]*:/i.test(raw)) return undefined;
+  return `https://${raw.replace(/^\/+/, '')}`;
+}
+
 /** Longest sub-tile edge: covers a 13" iPad viewport at 2x in either orientation. */
 const MAX_SUB_TILE_PX = 2800;
 
@@ -953,14 +966,17 @@ export function PageSlot({
 
           {/* Internal PDF Hyperlinks (Active in Pan / Read mode, FR-PDF-05) */}
           {activeTool === 'pan' &&
-            pdfLinks.map((link, idx) => (
+            pdfLinks.map((link, idx) => {
+              const href = pdfLinkHref(link.url);
+              if (!href && !link.destPageNumber) return null;
+              return (
               <a
                 key={idx}
                 class="pdf-link-region"
                 title={link.url ?? `Jump to PDF page ${link.destPageNumber}`}
-                href={link.url ?? '#'}
-                target={link.url ? '_blank' : undefined}
-                rel={link.url ? 'noopener noreferrer' : undefined}
+                href={href ?? '#'}
+                target={href ? '_blank' : undefined}
+                rel={href ? 'noopener noreferrer' : undefined}
                 style={{
                   left: `${link.rectPt[0] * zoom}px`,
                   top: `${link.rectPt[1] * zoom}px`,
@@ -974,7 +990,8 @@ export function PageSlot({
                   }
                 }}
               />
-            ))}
+              );
+            })}
         </>
       )}
 
