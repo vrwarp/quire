@@ -183,4 +183,18 @@ describe('editor suspend / resume', () => {
     expect(firstPageStrokes()[0].points.length).toBeGreaterThan(1);
     expect(savedBeforeAppFlush).toBe(1);
   });
+
+  it('accepts pen strokes again after an app switch cut a trackpad pinch short', () => {
+    draw();
+    vi.spyOn(track(), 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 0, 600, 1600));
+    act(() => {
+      scroller().dispatchEvent(new Event('gesturestart', { cancelable: true }));
+      window.dispatchEvent(new Event('blur')); // no gestureend ever arrives
+    });
+    pointer('pointerdown', 100, 100);
+    pointer('pointermove', 140, 130);
+    pointer('pointerup', 140, 130);
+    expect(firstPageStrokes()).toHaveLength(1);
+    expect(track().style.transform).toBe('');
+  });
 });

@@ -1042,7 +1042,9 @@ export function NoteEditor({
     const onWindowBlurOrHidden = () => {
       palmGuardRef.current.reset();
       touchContactCount = 0;
-      if (pinch.active && pinch.source === 'touch') {
+      // Any source: a trackpad pinch interrupted by an app switch never gets its `gestureend`,
+      // and a pinch left active makes handlePointerDown reject every pointer, pen included.
+      if (pinch.active) {
         detachTempTouchPinch();
         commitPinch();
       }
