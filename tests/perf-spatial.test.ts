@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import type { BBox, VectorStroke } from '../src/types';
+import { decodeLatestWalFrame, encodePageQbin, encodeWalFrame } from '../src/engine/qbin';
 import { PageSpatialIndex } from '../src/engine/spatialIndex';
 
 /** Deterministic PRNG so failures reproduce. */
@@ -105,5 +106,24 @@ describe('PageSpatialIndex incremental sync', () => {
     expect(index.queryBBox(a.bbox)).toEqual([a]);
     index.sync([a]);
     expect(index.queryBBox(a.bbox)).toEqual([a]);
+  });
+});
+
+describe('decodeLatestWalFrame', () => {
+  it('falls back to the newest frame whose checksum is valid', () => {
+    const frames = ['a', 'b', 'c'].map((pageId) =>
+      encodeWalFrame(encodePageQbin({ pageId, strokes: [], textBoxes: [], images: [] }))
+    );
+    const size = frames[0].length;
+    const wal = new Uint8Array(size * 3);
+    frames.forEach((f, i) => wal.set(f, i * size));
+
+    expect(decodeLatestWalFrame(wal)!.pageId).toBe('c');
+    wal[size * 2 + 20] ^= 0xff;
+    expect(decodeLatestWalFrame(wal)!.pageId).toBe('b');
+    wal[size + 20] ^= 0xff;
+    expect(decodeLatestWalFrame(wal)!.pageId).toBe('a');
+    wal[20] ^= 0xff;
+    expect(decodeLatestWalFrame(wal)).toBeNull();
   });
 });

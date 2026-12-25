@@ -176,24 +176,28 @@ export function encodeWalFrame(qbinBytes: Uint8Array): Uint8Array {
  * Scans an append-only WAL buffer and returns the last complete, checksum-valid `.qbin` frame.
  */
 export function decodeLatestWalFrame(walBytes: Uint8Array): PagePayload | null {
-  let offset = 0;
-  let latestSlice: Uint8Array | null = null;
+  const frameOffsets: number[] = [];
   const view = new DataView(walBytes.buffer, walBytes.byteOffset, walBytes.byteLength);
 
+  let offset = 0;
   while (offset + 8 <= walBytes.byteLength) {
     const len = view.getUint32(offset, true);
-    const expectedHash = view.getUint32(offset + 4, true);
     if (len === 0 || offset + 8 + len > walBytes.byteLength) {
       break; // Truncated tail frame from crash
     }
-    const slice = walBytes.subarray(offset + 8, offset + 8 + len);
-    if (fnv1a32(slice) === expectedHash) {
-      latestSlice = slice;
-    }
+    frameOffsets.push(offset);
     offset += 8 + len;
   }
 
-  return latestSlice ? decodePageQbin(latestSlice) : null;
+  // Every frame is a full page snapshot, so only the newest valid one needs its checksum computed
+  for (let i = frameOffsets.length - 1; i >= 0; i--) {
+    const start = frameOffsets[i] + 8;
+    const slice = walBytes.subarray(start, start + view.getUint32(start - 8, true));
+    if (fnv1a32(slice) === view.getUint32(start - 4, true)) {
+      return decodePageQbin(slice);
+    }
+  }
+  return null;
 }
 
 function fnv1a32(bytes: Uint8Array): number {
