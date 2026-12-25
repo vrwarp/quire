@@ -359,3 +359,24 @@ describe('layout changes under the pen', () => {
     expect(firstPageStrokes()).toHaveLength(1);
   });
 });
+
+describe('pinch lifecycle', () => {
+  it('leaves no zoom anchor behind when a double-tap or pinch does not change the zoom', () => {
+    draw();
+    Object.defineProperty(scroller(), 'clientWidth', { configurable: true, get: () => 9000 });
+    act(() => resizeCallbacks.forEach((cb) => cb())); // Fit Width now sits at the 4x ceiling
+    vi.spyOn(pageEl(), 'getBoundingClientRect').mockReturnValue(new DOMRect(0, 0, 2400, 3200));
+    for (let i = 0; i < 2; i++) {
+      touch('touchstart', [finger(1, 500, 500)]);
+      touch('touchend', [], [finger(1, 500, 500)]);
+    }
+    scroller().scrollTop = 0;
+    vi.mocked(pageEl().getBoundingClientRect).mockReturnValue(new DOMRect(0, 900, 600, 800));
+    Object.defineProperty(scroller(), 'clientWidth', { configurable: true, get: () => 672 });
+    draw();
+    const widthBefore = pageEl().style.width;
+    act(() => host.querySelector<HTMLElement>('#btn-zoom-out')!.click());
+    expect(pageEl().style.width).not.toBe(widthBefore);
+    expect(scroller().scrollTop).toBe(0);
+  });
+});

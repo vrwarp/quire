@@ -839,7 +839,10 @@ export function NoteEditor({
       const fitZoom = getFitWidthForScroller();
       const snappedToFit = Math.abs(pinch.targetZoom - fitZoom) / fitZoom <= 0.06;
       const nextZoom = snappedToFit ? fitZoom : pinch.targetZoom;
-      const changed = Math.abs(nextZoom - pinch.startZoom) > 0.004;
+      // Also compared with the zoom on screen: a resize can refit it mid-pinch, and an anchor left
+      // pending by a zoom that changes nothing would yank the view on some later, unrelated zoom.
+      const changed =
+        Math.abs(nextZoom - pinch.startZoom) > 0.004 && nextZoom !== zoomRef.current;
       // Taken while the preview transform is still applied: the spot shown under the fingers.
       // The preview scales the whole track, gaps and padding included, but the real layout
       // only scales the pages, so the view is re-anchored on that spot rather than on a scaled
@@ -1082,7 +1085,8 @@ export function NoteEditor({
         const nextZoom = isNearFit ? clampZoom(fitZoom * 2) : fitZoom;
         setFitWidthMode(!isNearFit);
         // Keep the tapped spot under the finger as far as the new layout allows
-        pendingScrollRestoreRef.current = { anchor, settle: false };
+        pendingScrollRestoreRef.current =
+          nextZoom === curZoom ? null : { anchor, settle: false };
         setZoom(nextZoom);
         inputTraceRecorder.recordDecision(
           ArbitrationDecision.DOUBLE_TAP_ZOOM,
