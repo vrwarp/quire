@@ -345,19 +345,35 @@ function writeNoteFts(noteId: string): void {
   });
 }
 
+/** A stored `null` (from a malformed import) must not reach the UI as a list. */
+function parseList<T>(json: unknown): T[] {
+  const list: unknown = JSON.parse(String(json || '[]'));
+  return Array.isArray(list) ? (list as T[]) : [];
+}
+
+/** Rejects notes that would crash the library on every launch once they are stored. */
+function assertStorableNote(note: NoteSummary): void {
+  const pagesOk =
+    Array.isArray(note?.pages) &&
+    note.pages.every((p) => p && typeof p.pageId === 'string' && p.source && typeof p.source === 'object');
+  if (!pagesOk || typeof note.id !== 'string') {
+    throw new Error('Invalid note data: damaged page list');
+  }
+}
+
 function rowToSummary(row: Record<string, unknown>): NoteSummary {
   return {
     id: String(row.id),
     title: String(row.title),
     folderId: (row.folder_id as string | null) ?? null,
-    tags: JSON.parse(String(row.tags_json || '[]')) as string[],
+    tags: parseList<string>(row.tags_json),
     isFavorite: Boolean(row.is_favorite),
     scrollDirection: (row.scroll_direction as NoteSummary['scrollDirection']) || 'vertical',
     createdAt: Number(row.created_at),
     updatedAt: Number(row.updated_at),
     deletedAt: row.deleted_at === null || row.deleted_at === undefined ? null : Number(row.deleted_at),
-    pages: JSON.parse(String(row.pages_json || '[]')) as PageDescriptor[],
-    audioSessions: JSON.parse(String(row.audio_sessions_json || '[]')) as AudioSession[],
+    pages: parseList<PageDescriptor>(row.pages_json),
+    audioSessions: parseList<AudioSession>(row.audio_sessions_json),
     hlc: JSON.parse(String(row.hlc_json || '{"ts":0,"counter":0,"deviceId":"local"}')),
   };
 }
@@ -451,9 +467,7 @@ async function savePagePayload(
 
 function listPageIds(sql: string, noteId: string): string[] {
   const rows: Array<{ pages_json: string }> = db.selectObjects(sql, [noteId]);
-  return rows.flatMap((r) =>
-    (JSON.parse(r.pages_json || '[]') as PageDescriptor[]).map((p) => p.pageId)
-  );
+  return rows.flatMap((r) => parseList<PageDescriptor>(r.pages_json).map((p) => p.pageId));
 }
 
 /** Lets the next GC reclaim the blobs of a note that is about to be deleted for good. */
@@ -464,8 +478,8 @@ async function releaseSessionBlobs(noteId: string): Promise<void> {
   ]);
   if (!row) return;
   try {
-    const pages = JSON.parse(String(row.pages_json || '[]')) as PageDescriptor[];
-    const audioSessions = JSON.parse(String(row.audio_sessions_json || '[]')) as AudioSession[];
+    const pages = parseList<PageDescriptor>(row.pages_json);
+    const audioSessions = parseList<AudioSession>(row.audio_sessions_json);
     for (const k of collectBlobKeysFromNote(pages, audioSessions)) sessionBlobKeys.delete(k);
     for (const p of pages) {
       for (const img of (await loadPagePayload(p.pageId)).images) sessionBlobKeys.delete(img.blobKey);
@@ -492,8 +506,8 @@ async function purgeUnreferencedBlobs(): Promise<number> {
   );
   const liveKeys = new Set<string>();
   for (const row of allNoteRows) {
-    const pages = JSON.parse(String(row.pages_json || '[]')) as PageDescriptor[];
-    const audioSessions = JSON.parse(String(row.audio_sessions_json || '[]')) as AudioSession[];
+    const pages = parseList<PageDescriptor>(row.pages_json);
+    const audioSessions = parseList<AudioSession>(row.audio_sessions_json);
     for (const k of collectBlobKeysFromNote(pages, audioSessions)) {
       liveKeys.add(k);
     }
@@ -707,6 +721,7 @@ async function handleRpc(method: string, params: Record<string, unknown> = {}): 
 
     case 'saveNoteMetadata': {
       const summary = params.summary as NoteSummary;
+      assertStorableNote(summary);
       db.exec({
         sql: `INSERT INTO notes(
                 id, title, folder_id, tags_json, is_favorite, scroll_direction,
@@ -727,15 +742,15 @@ async function handleRpc(method: string, params: Record<string, unknown> = {}): 
           summary.id,
           summary.title,
           summary.folderId,
-          JSON.stringify(summary.tags),
+          JSON.stringify(summary.tags ?? []),
           summary.isFavorite ? 1 : 0,
           summary.scrollDirection,
           summary.createdAt,
           summary.updatedAt,
           summary.deletedAt ?? null,
           JSON.stringify(summary.pages),
-          JSON.stringify(summary.audioSessions),
-          JSON.stringify(summary.hlc),
+          JSON.stringify(summary.audioSessions ?? []),
+          JSON.stringify(summary.hlc ?? { ts: 0, counter: 0, deviceId: 'local' }),
         ],
       });
       rebuildNoteFts(summary.id);
@@ -752,6 +767,7 @@ async function handleRpc(method: string, params: Record<string, unknown> = {}): 
 
     case 'saveNote': {
       const note = params.note as NoteDocument;
+      assertStorableNote(note);
       const dirtyPageIds = params.dirtyPageIds as string[] | undefined;
       // One failing step must not discard the ink of the remaining pages: callers do not resend it
       const failures: unknown[] = [];

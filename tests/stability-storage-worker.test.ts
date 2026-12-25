@@ -356,6 +356,20 @@ describe('storage worker: damaged data', () => {
   });
 });
 
+describe('storage worker: malformed notes', () => {
+  it('rejects a note without a page list and stores nothing', async () => {
+    const bad = { ...note('bad', []), pages: null };
+    await expect(rpc('saveNote', { note: bad })).rejects.toThrow('Invalid note data');
+    expect(await rpc('loadNoteSummaries')).toEqual([]);
+  });
+
+  it('fills in missing lists of an older note', async () => {
+    const old = { ...note('n1', [page('p1', 'a')]), tags: undefined, audioSessions: null };
+    await rpc('saveNote', { note: old });
+    expect(await rpc('loadNote', { noteId: 'n1' })).toMatchObject({ tags: [], audioSessions: [] });
+  });
+});
+
 describe('storage worker: blob streams', () => {
   it('keeps recording after one chunk write failed', async () => {
     await rpc('appendBlobChunk', { key: 'aud', data: new Uint8Array([1, 2]) });
