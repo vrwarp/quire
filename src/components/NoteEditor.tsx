@@ -72,6 +72,7 @@ import { formatDuration, type RecordingState } from '../engine/audio';
 import { createBlankPage, createId, quireStorage } from '../engine/storage';
 import { drawVectorStroke, resolveStrokeColor } from '../engine/canvasRenderer';
 import { pdfEngine } from '../engine/pdfEngine';
+import { ReplayTimeTracker } from '../engine/replayTime';
 import { resolveEffectivePaperTheme, shouldInvertPdfCanvas } from '../engine/theme';
 import {
   DEFAULT_PEN_WIDTH_FACTOR,
@@ -2473,14 +2474,27 @@ export function NoteEditor({
     });
   };
 
+  const liveStrokesRef = useRef<{ list: VectorStroke[]; set: Set<VectorStroke> } | null>(null);
+
   const applyEraserAt = (pageId: string, xPt: number, yPt: number) => {
     const radius = getEraserRadiusPt();
     const strokes = noteRef.current.strokesByPage[pageId] ?? [];
     if (strokes.length === 0) return;
 
     // O(1) spatial hash lookup so 5,000+ stroke pages erase at 120 FPS (<0.15ms)
-    const candidates = getSpatialIndex(pageId, strokes).queryPoint(xPt, yPt, radius);
+    let candidates = getSpatialIndex(pageId, strokes).queryPoint(xPt, yPt, radius);
     if (candidates.length === 0) return;
+    // The index's append shortcut can keep objects that were since replaced (recolor or move,
+    // then write): rebuild it rather than clip stale geometry. The set is built once per edit.
+    let live = liveStrokesRef.current;
+    if (live?.list !== strokes) {
+      liveStrokesRef.current = live = { list: strokes, set: new Set(strokes) };
+    }
+    const { set } = live;
+    if (candidates.some((c) => !set.has(c))) {
+      spatialIndexMapRef.current.delete(pageId);
+      candidates = getSpatialIndex(pageId, strokes).queryPoint(xPt, yPt, radius);
+    }
 
     if (settingsRef.current.eraserMode === 'stroke') {
       const hitIds = new Set<string>();
@@ -2494,25 +2508,21 @@ export function NoteEditor({
         'Erase stroke'
       );
     } else {
-      const candidateIds = new Set(candidates.map((c) => c.id));
-      let changed = false;
+      // Clip the few candidates first: most sweep moves only pass near ink, and must not
+      // rebuild the whole 5,000-stroke list just to find out nothing changed.
+      let splits: Map<VectorStroke, VectorStroke[]> | null = null;
+      for (const s of candidates) {
+        const split = partialEraseStroke(s, xPt, yPt, radius, () => createId('str'));
+        if (split !== null) (splits ??= new Map()).set(s, split);
+      }
+      if (splits === null) return;
       const next: VectorStroke[] = [];
       for (const s of strokes) {
-        if (!candidateIds.has(s.id)) {
-          next.push(s);
-          continue;
-        }
-        const split = partialEraseStroke(s, xPt, yPt, radius, () => createId('str'));
-        if (split !== null) {
-          changed = true;
-          next.push(...split);
-        } else {
-          next.push(s);
-        }
+        const split = splits.get(s);
+        if (split === undefined) next.push(s);
+        else next.push(...split);
       }
-      if (changed) {
-        mutatePageStrokes(pageId, () => next, 'Partial vector erase');
-      }
+      mutatePageStrokes(pageId, () => next, 'Partial vector erase');
     }
   };
 
@@ -2619,10 +2629,16 @@ export function NoteEditor({
     setDimCurtain(false);
   };
 
+  /**
+   * Saves note fields that live in the metadata row (title, tags, audio sessions, ...). Omitting
+   * dirtyPageIds means "every page", so name an id no page has: only the metadata is written.
+   */
+  const updateNoteMetadata = (updated: NoteDocument) => onUpdateNote(updated, ['metadata-only']);
+
   const handleRenameAudioSession = (sessionId: string, nextName: string) => {
     const clean = nextName.trim();
     if (!clean) return;
-    onUpdateNote({
+    updateNoteMetadata({
       ...noteRef.current,
       updatedAt: Date.now(),
       audioSessions: noteRef.current.audioSessions.map((s) =>
@@ -2639,10 +2655,15 @@ export function NoteEditor({
       audioElRef.current.pause();
       audioElRef.current.src = '';
       delete audioElRef.current.dataset.sessionId;
+      // Otherwise the deleted recording's bytes stay in memory until the editor closes.
+      if (audioObjectUrlRef.current) {
+        URL.revokeObjectURL(audioObjectUrlRef.current);
+        audioObjectUrlRef.current = null;
+      }
       setIsPlaying(false);
     }
     const remaining = noteRef.current.audioSessions.filter((s) => s.id !== sessionId);
-    onUpdateNote({
+    updateNoteMetadata({
       ...noteRef.current,
       updatedAt: Date.now(),
       audioSessions: remaining,
@@ -2682,7 +2703,8 @@ export function NoteEditor({
       if (audioObjectUrlRef.current) {
         URL.revokeObjectURL(audioObjectUrlRef.current);
       }
-      const url = URL.createObjectURL(new Blob([new Uint8Array(bytes)], { type: session.mimeType }));
+      // No intermediate copy: an hour-long recording is tens of MB.
+      const url = URL.createObjectURL(new Blob([bytes as BlobPart], { type: session.mimeType }));
       audioObjectUrlRef.current = url;
       el.src = url;
       el.dataset.sessionId = sessionId;
@@ -2745,11 +2767,14 @@ export function NoteEditor({
       crop: { x: 0, y: 0, w: 1, h: 1 },
     };
     const prev = noteRef.current.imagesByPage[page.pageId] ?? [];
-    onUpdateNote({
-      ...noteRef.current,
-      updatedAt: Date.now(),
-      imagesByPage: { ...noteRef.current.imagesByPage, [page.pageId]: [...prev, newImg] },
-    });
+    onUpdateNote(
+      {
+        ...noteRef.current,
+        updatedAt: Date.now(),
+        imagesByPage: { ...noteRef.current.imagesByPage, [page.pageId]: [...prev, newImg] },
+      },
+      [page.pageId]
+    );
     setSelectedImageId(newImg.id);
     onToast('Inserted image onto page');
   };
@@ -2762,7 +2787,7 @@ export function NoteEditor({
       setTagInputOpen(false);
       return;
     }
-    onUpdateNote({ ...note, updatedAt: Date.now(), tags: [...note.tags, clean] });
+    updateNoteMetadata({ ...note, updatedAt: Date.now(), tags: [...note.tags, clean] });
     setTagDraft('');
     setTagInputOpen(false);
   };
@@ -2804,6 +2829,188 @@ export function NoteEditor({
     setTool(nextTool);
   };
 
+  /** Pages mounted with canvases on either side of the active one. */
+  const PAGE_WINDOW = 2;
+
+  // PageSlot and FloatingToolbar are memo()'d: hand them callbacks that never change identity and
+  // read this render's handlers through a ref, or every tick, keystroke and scrolled-past page
+  // would re-render all 300 slots.
+  const handlers = {
+    onUpdateNote,
+    handlePointerDown,
+    handlePointerMove,
+    handlePointerUp,
+    handleInsertImageFile,
+    handleSelectPreset,
+    handleSelectUtilityTool,
+    getPenWidthFactor,
+    performUndo,
+    performRedo,
+  };
+  const handlersRef = useRef(handlers);
+  handlersRef.current = handlers;
+  const stable = useMemo(() => {
+    const updatePageTextBoxes = (pid: string, edit: (prev: TextBoxItem[]) => TextBoxItem[]) => {
+      const cur = noteRef.current;
+      handlersRef.current.onUpdateNote(
+        {
+          ...cur,
+          updatedAt: Date.now(),
+          textBoxesByPage: {
+            ...cur.textBoxesByPage,
+            [pid]: edit(cur.textBoxesByPage[pid] ?? []),
+          },
+        },
+        [pid]
+      );
+    };
+    const updatePageImages = (pid: string, edit: (prev: ImageItem[]) => ImageItem[]) => {
+      const cur = noteRef.current;
+      handlersRef.current.onUpdateNote(
+        {
+          ...cur,
+          updatedAt: Date.now(),
+          imagesByPage: { ...cur.imagesByPage, [pid]: edit(cur.imagesByPage[pid] ?? []) },
+        },
+        [pid]
+      );
+    };
+    return {
+      pointerDown: (e: PointerEvent, page: PageDescriptor, el: HTMLDivElement) =>
+        handlersRef.current.handlePointerDown(e, page, el),
+      pointerMove: (e: PointerEvent, page: PageDescriptor, el: HTMLDivElement) =>
+        handlersRef.current.handlePointerMove(e, page, el),
+      pointerUp: (e: PointerEvent, page: PageDescriptor, el: HTMLDivElement, cancelled?: boolean) =>
+        handlersRef.current.handlePointerUp(e, page, el, cancelled),
+      updateTextBox: (pid: string, box: TextBoxItem) =>
+        updatePageTextBoxes(pid, (prev) => prev.map((b) => (b.id === box.id ? box : b))),
+      deleteTextBox: (pid: string, id: string) => {
+        updatePageTextBoxes(pid, (prev) => prev.filter((b) => b.id !== id));
+        setSelectedTextBoxId(null);
+      },
+      updateImage: (pid: string, img: ImageItem) =>
+        updatePageImages(pid, (prev) => prev.map((i) => (i.id === img.id ? img : i))),
+      deleteImage: (pid: string, id: string) => {
+        updatePageImages(pid, (prev) => prev.filter((i) => i.id !== id));
+        setSelectedImageId(null);
+      },
+      jumpToPdfPage: (pdfPageNum: number) => {
+        const targetIdx = noteRef.current.pages.findIndex(
+          (p) => p.source.kind === 'pdf' && p.source.pdfPageNumber === pdfPageNum
+        );
+        if (targetIdx >= 0) {
+          const slot = scrollerRef.current?.querySelector<HTMLElement>(
+            `[data-page-index="${targetIdx}"]`
+          );
+          slot?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        }
+      },
+      dropFile: (file: File, pid: string, xPt: number, yPt: number) => {
+        if (file.type.startsWith('image/')) {
+          void handlersRef.current.handleInsertImageFile(file, pid, xPt, yPt);
+        }
+      },
+      getPenWidthFactor: () => handlersRef.current.getPenWidthFactor(),
+      selectPreset: (preset: ToolPreset, skipSettingsUpdate?: boolean) =>
+        handlersRef.current.handleSelectPreset(preset, skipSettingsUpdate),
+      selectUtilityTool: (next: 'eraser' | 'lasso' | 'text' | 'pan') =>
+        handlersRef.current.handleSelectUtilityTool(next),
+      undo: () => handlersRef.current.performUndo(),
+      redo: () => handlersRef.current.performRedo(),
+    };
+  }, []);
+
+  // Pages with no ink from the playing session keep a null replay session and are left alone.
+  const replayTrackerRef = useRef<ReplayTimeTracker | null>(null);
+  const replayTimes = (replayTrackerRef.current ??= new ReplayTimeTracker()).resolve(
+    isPlaying
+      ? note.pages
+          .slice(Math.max(0, activePageIndex - PAGE_WINDOW), activePageIndex + PAGE_WINDOW + 1)
+          .map((p) => p.pageId)
+      : [],
+    note.strokesByPage,
+    isPlaying ? playbackSessionId : null,
+    playbackTimeMs
+  );
+
+  // Pages outside the window use the tool only to decide whether a finger draws or scrolls, so
+  // switching between ink tools (or the eraser's auto-return) need not touch all 300 of them.
+  const { fingerDrawMode, nightCanvasMode } = settings;
+  const offWindowTool: ToolKind =
+    fingerDrawMode && tool !== 'pan' && tool !== 'text' ? 'pen' : 'pan';
+
+  // Same vnodes, no diff: playback and recording ticks, title/tag typing, popovers and audio-bar
+  // state re-render this component without changing anything a page shows.
+  const { pages, strokesByPage, textBoxesByPage, imagesByPage } = note;
+  const pageSlots = useMemo(
+    () => (
+      <>
+        {pages.map((page, idx) => {
+          const isVisible = Math.abs(idx - activePageIndex) <= PAGE_WINDOW;
+          const textBoxes = textBoxesByPage[page.pageId] ?? EMPTY_TEXTBOXES;
+          const images = imagesByPage[page.pageId] ?? EMPTY_IMAGES;
+          const effectivePaperTheme = getEffectivePaperTheme(page);
+          const invertPdf = shouldInvertPdfCanvas(page.source, resolvedTheme, nightCanvasMode);
+          return (
+            <PageSlot
+              key={page.pageId}
+              page={page}
+              pageIndex={idx}
+              zoom={zoom}
+              isVisible={isVisible}
+              effectivePaperTheme={effectivePaperTheme}
+              invertPdf={invertPdf}
+              activeTool={isVisible ? tool : offWindowTool}
+              fingerDrawMode={fingerDrawMode}
+              strokes={strokesByPage[page.pageId] ?? EMPTY_STROKES}
+              textBoxes={textBoxes}
+              images={images}
+              hiddenStrokeIds={page.pageId === lassoPageId ? hiddenStrokeIds : EMPTY_HIDDEN_IDS}
+              selectedTextBoxId={
+                textBoxes.some((b) => b.id === selectedTextBoxId) ? selectedTextBoxId : null
+              }
+              selectedImageId={images.some((i) => i.id === selectedImageId) ? selectedImageId : null}
+              replaySessionId={replayTimes[page.pageId] !== undefined ? playbackSessionId : null}
+              replayTimeMs={replayTimes[page.pageId] ?? 0}
+              onPointerDown={stable.pointerDown}
+              onPointerMove={stable.pointerMove}
+              onPointerUp={stable.pointerUp}
+              onSelectTextBox={setSelectedTextBoxId}
+              onUpdateTextBox={stable.updateTextBox}
+              onDeleteTextBox={stable.deleteTextBox}
+              onSelectImage={setSelectedImageId}
+              onUpdateImage={stable.updateImage}
+              onDeleteImage={stable.deleteImage}
+              onJumpToPdfPage={stable.jumpToPdfPage}
+              onDropFile={stable.dropFile}
+            />
+          );
+        })}
+      </>
+    ),
+    [
+      pages,
+      strokesByPage,
+      textBoxesByPage,
+      imagesByPage,
+      zoom,
+      activePageIndex,
+      resolvedTheme,
+      nightCanvasMode,
+      getEffectivePaperTheme,
+      tool,
+      offWindowTool,
+      fingerDrawMode,
+      lassoPageId,
+      hiddenStrokeIds,
+      selectedTextBoxId,
+      selectedImageId,
+      playbackSessionId,
+      replayTimes,
+      stable,
+    ]
+  );
+
   return (
     <div ref={editorShellRef} class="editor-shell">
       {/* Top Editor Header */}
@@ -2826,7 +3033,7 @@ export function NoteEditor({
             aria-label="Note title"
             value={note.title}
             onInput={(e) =>
-              onUpdateNote({
+              updateNoteMetadata({
                 ...note,
                 updatedAt: Date.now(),
                 title: (e.target as HTMLInputElement).value,
@@ -2838,7 +3045,7 @@ export function NoteEditor({
             class={`btn-icon ${note.isFavorite ? 'active' : ''}`}
             title="Favorite note"
             aria-label="Toggle favorite"
-            onClick={() => onUpdateNote({ ...note, isFavorite: !note.isFavorite })}
+            onClick={() => updateNoteMetadata({ ...note, isFavorite: !note.isFavorite })}
           >
             <Star size={16} fill={note.isFavorite ? 'currentColor' : 'none'} />
           </button>
@@ -2950,7 +3157,7 @@ export function NoteEditor({
             title={`Switch to ${note.scrollDirection === 'vertical' ? 'Horizontal' : 'Vertical'} Scroll`}
             aria-label="Toggle Scroll Direction"
             onClick={() =>
-              onUpdateNote({
+              updateNoteMetadata({
                 ...note,
                 scrollDirection: note.scrollDirection === 'vertical' ? 'horizontal' : 'vertical',
               })
@@ -3044,13 +3251,13 @@ export function NoteEditor({
         activePreset={activePreset}
         activePagePaperTheme={activePagePaperTheme}
         zoom={zoom}
-        getPenWidthFactor={getPenWidthFactor}
+        getPenWidthFactor={stable.getPenWidthFactor}
         closePopoverSignal={closePopoverSignal}
-        onSelectPreset={handleSelectPreset}
-        onSelectUtilityTool={handleSelectUtilityTool}
+        onSelectPreset={stable.selectPreset}
+        onSelectUtilityTool={stable.selectUtilityTool}
         onUpdateSettings={onUpdateSettings}
-        onUndo={() => performUndo()}
-        onRedo={() => performRedo()}
+        onUndo={stable.undo}
+        onRedo={stable.redo}
       />
 
       {/* Lasso Contextual Actions */}
@@ -3108,103 +3315,7 @@ export function NoteEditor({
               !fitWidthMode && zoom > computeFitWidthZoom() * 1.03 ? 'is-zoomed-in' : ''
             }`}
           >
-            {note.pages.map((page, idx) => {
-              const isVisible = Math.abs(idx - activePageIndex) <= 2;
-              const effectivePaperTheme = getEffectivePaperTheme(page);
-              const invertPdf = shouldInvertPdfCanvas(
-                page.source,
-                resolvedTheme,
-                settings.nightCanvasMode
-              );
-              return (
-                <PageSlot
-                  key={page.pageId}
-                  page={page}
-                  pageIndex={idx}
-                  zoom={zoom}
-                  isVisible={isVisible}
-                  effectivePaperTheme={effectivePaperTheme}
-                  invertPdf={invertPdf}
-                  activeTool={tool}
-                  fingerDrawMode={settings.fingerDrawMode}
-                  strokes={note.strokesByPage[page.pageId] ?? EMPTY_STROKES}
-                  textBoxes={note.textBoxesByPage[page.pageId] ?? EMPTY_TEXTBOXES}
-                  images={note.imagesByPage[page.pageId] ?? EMPTY_IMAGES}
-                  hiddenStrokeIds={page.pageId === lassoPageId ? hiddenStrokeIds : EMPTY_HIDDEN_IDS}
-                  selectedTextBoxId={selectedTextBoxId}
-                  selectedImageId={selectedImageId}
-                  replaySessionId={isPlaying ? playbackSessionId : null}
-                  replayTimeMs={playbackTimeMs}
-                  onPointerDown={handlePointerDown}
-                  onPointerMove={handlePointerMove}
-                  onPointerUp={handlePointerUp}
-                  onSelectTextBox={setSelectedTextBoxId}
-                  onUpdateTextBox={(pid, box) => {
-                    const prev = noteRef.current.textBoxesByPage[pid] ?? [];
-                    onUpdateNote({
-                      ...noteRef.current,
-                      updatedAt: Date.now(),
-                      textBoxesByPage: {
-                        ...noteRef.current.textBoxesByPage,
-                        [pid]: prev.map((b) => (b.id === box.id ? box : b)),
-                      },
-                    });
-                  }}
-                  onDeleteTextBox={(pid, id) => {
-                    const prev = noteRef.current.textBoxesByPage[pid] ?? [];
-                    onUpdateNote({
-                      ...noteRef.current,
-                      updatedAt: Date.now(),
-                      textBoxesByPage: {
-                        ...noteRef.current.textBoxesByPage,
-                        [pid]: prev.filter((b) => b.id !== id),
-                      },
-                    });
-                    setSelectedTextBoxId(null);
-                  }}
-                  onSelectImage={setSelectedImageId}
-                  onUpdateImage={(pid, img) => {
-                    const prev = noteRef.current.imagesByPage[pid] ?? [];
-                    onUpdateNote({
-                      ...noteRef.current,
-                      updatedAt: Date.now(),
-                      imagesByPage: {
-                        ...noteRef.current.imagesByPage,
-                        [pid]: prev.map((i) => (i.id === img.id ? img : i)),
-                      },
-                    });
-                  }}
-                  onDeleteImage={(pid, id) => {
-                    const prev = noteRef.current.imagesByPage[pid] ?? [];
-                    onUpdateNote({
-                      ...noteRef.current,
-                      updatedAt: Date.now(),
-                      imagesByPage: {
-                        ...noteRef.current.imagesByPage,
-                        [pid]: prev.filter((i) => i.id !== id),
-                      },
-                    });
-                    setSelectedImageId(null);
-                  }}
-                  onJumpToPdfPage={(pdfPageNum) => {
-                    const targetIdx = note.pages.findIndex(
-                      (p) => p.source.kind === 'pdf' && p.source.pdfPageNumber === pdfPageNum
-                    );
-                    if (targetIdx >= 0) {
-                      const slot = scrollerRef.current?.querySelector<HTMLElement>(
-                        `[data-page-index="${targetIdx}"]`
-                      );
-                      slot?.scrollIntoView({ behavior: 'smooth', block: 'start' });
-                    }
-                  }}
-                  onDropFile={(file, pid, xPt, yPt) => {
-                    if (file.type.startsWith('image/')) {
-                      void handleInsertImageFile(file, pid, xPt, yPt);
-                    }
-                  }}
-                />
-              );
-            })}
+            {pageSlots}
           </div>
         </div>
       </div>
