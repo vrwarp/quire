@@ -1328,6 +1328,19 @@ export function NoteEditor({
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [performUndo, performRedo]);
 
+  // Built outside mutatePageStrokes on purpose: closures sharing a scope share their captured
+  // variables, so an inline version would pin `before`/`after` on the Add stroke entries too.
+  const snapshotCommand = (
+    description: string,
+    apply: (list: VectorStroke[]) => void,
+    before: VectorStroke[],
+    after: VectorStroke[]
+  ): UndoCommand => ({
+    description,
+    undo: () => apply(before),
+    redo: () => apply(after),
+  });
+
   const mutatePageStrokes = useCallback(
     (
       pageId: string,
@@ -1413,11 +1426,7 @@ export function NoteEditor({
         });
         return;
       }
-      pushCommand({
-        description: label,
-        undo: () => apply(before),
-        redo: () => apply(after),
-      });
+      pushCommand(snapshotCommand(label, apply, before, after));
     },
     [onUpdateNote, pushCommand, settings.defaultTemplate, settings.defaultPaperTheme]
   );
