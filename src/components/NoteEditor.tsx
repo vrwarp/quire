@@ -1318,10 +1318,17 @@ export function NoteEditor({
     redoStackRef.current = [];
   }, []);
 
+  // An open lasso selection shows its strokes on the wet overlay and hides them on the page, so
+  // undoing under it would leave the old ink on screen (and transform it on the next drag).
+  const dropSelectionBeforeHistory = () => {
+    if (lassoBBoxRef.current) clearLasso();
+  };
+
   const performUndo = useCallback(
     (fromGesture = false) => {
       const cmd = popApplicableCommand(undoStackRef.current, noteRef.current.pages);
       if (!cmd) return;
+      dropSelectionBeforeHistory();
       cmd.undo();
       redoStackRef.current.push(cmd);
       if (fromGesture) onToast(`Undo: ${cmd.description}`, 1400);
@@ -1333,6 +1340,7 @@ export function NoteEditor({
     (fromGesture = false) => {
       const cmd = popApplicableCommand(redoStackRef.current, noteRef.current.pages);
       if (!cmd) return;
+      dropSelectionBeforeHistory();
       cmd.redo();
       undoStackRef.current.push(cmd);
       if (fromGesture) onToast(`Redo: ${cmd.description}`, 1400);
