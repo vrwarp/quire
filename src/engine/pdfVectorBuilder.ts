@@ -15,6 +15,7 @@ import {
   pushGraphicsState,
   rgb,
   type PDFFont,
+  type PDFImage,
 } from 'pdf-lib';
 import fontkit from '@pdf-lib/fontkit';
 import type { NoteDocument, PageDescriptor, PaperTheme, VectorStroke } from '../types';
@@ -417,6 +418,7 @@ export async function buildVectorPdfBytes(input: VectorPdfBuildInput): Promise<U
 
   // `null` marks a source PDF that is missing or that pdf-lib cannot read (corrupt / encrypted).
   const loadedSourcePdfs = new Map<string, SourcePdf | null>();
+  const embeddedImages = new Map<string, PDFImage>();
   const indices =
     pageIndices && pageIndices.length > 0
       ? pageIndices.filter((i) => i >= 0 && i < note.pages.length)
@@ -487,11 +489,19 @@ export async function buildVectorPdfBytes(input: VectorPdfBuildInput): Promise<U
       const rawBytes = blobs[img.blobKey];
       if (!rawBytes) continue;
       try {
-        const prepared = await prepareImageForPdf(rawBytes, img.crop);
-        if (!prepared) continue;
-        const embedded = prepared.isPng
-          ? await outPdf.embedPng(prepared.bytes)
-          : await outPdf.embedJpg(prepared.bytes);
+        const { x, y, w, h } = img.crop;
+        const cacheKey = `${img.blobKey}|${x}|${y}|${w}|${h}`;
+        let embedded = embeddedImages.get(cacheKey);
+        if (!embedded) {
+          const prepared = await prepareImageForPdf(rawBytes, img.crop);
+          if (!prepared) continue;
+          embedded = prepared.isPng
+            ? await outPdf.embedPng(prepared.bytes)
+            : await outPdf.embedJpg(prepared.bytes);
+          // Compress now: pdf-lib otherwise holds the fully decoded pixels until save().
+          await embedded.embed();
+          embeddedImages.set(cacheKey, embedded);
+        }
         pdfPage.drawImage(embedded, {
           x: img.x,
           y: pageHeight - img.y - img.height,

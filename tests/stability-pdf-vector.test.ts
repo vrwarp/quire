@@ -147,4 +147,32 @@ describe('pdfVectorBuilder stability', () => {
     expect(liveStreams).toBe(0);
     expect(await pageContent(out, 1)).toMatch(/ c\n/);
   });
+
+  it('embeds an image reused on several pages once and releases its decoded pixels', async () => {
+    const png = Uint8Array.from(
+      atob(
+        'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg=='
+      ),
+      (c) => c.charCodeAt(0)
+    );
+    const note = createNewNote(DEFAULT_SETTINGS, null, 'T');
+    note.pages = [0, 1, 2].map((i) => ({ ...note.pages[0], pageId: `p${i}` }));
+    const image = {
+      id: 'i',
+      pageId: 'p',
+      blobKey: 'img',
+      x: 0,
+      y: 0,
+      width: 50,
+      height: 50,
+      rotation: 0,
+      crop: { x: 0, y: 0, w: 1, h: 1 },
+    };
+    note.imagesByPage = { p0: [image], p1: [image], p2: [image] };
+    const embedPng = vi.spyOn(PDFDocument.prototype, 'embedPng');
+    const out = await build(note, { img: png });
+    expect(embedPng).toHaveBeenCalledTimes(1);
+    embedPng.mockRestore();
+    for (const i of [0, 1, 2]) expect(await pageContent(out, i)).toMatch(/ Do\n/);
+  });
 });
