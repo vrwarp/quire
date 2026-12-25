@@ -84,7 +84,12 @@ export async function generateAndCacheThumbnail(
       Math.max(0.5, scale),
       page.source.rotation
     );
-    if (tile) ctx.drawImage(tile, 0, 0, w, h);
+    if (!tile) {
+      // Transient PDF worker failure: keep the stored preview instead of replacing it with a blank
+      releaseCanvas(canvas);
+      return getCachedThumbUrl(page.pageId);
+    }
+    ctx.drawImage(tile, 0, 0, w, h);
   } else {
     drawPaperTemplateCanvas(ctx, page.source.template, paperTheme, page.widthPt, page.heightPt, scale, {
       fillBackground: true,
