@@ -101,3 +101,42 @@ describe('pdfEngine link requests', () => {
     expect(count('getPageLinks')).toBe(2);
   });
 });
+
+describe('pdfEngine scheduling', () => {
+  const sentBytes = () => FakeWorker.calls.filter((c) => c.params.bytes).map((c) => c.worker);
+
+  it('reads and sends a PDF at most once per worker when many pages open at once', async () => {
+    const engine = await freshEngine();
+    const tiles = await Promise.all(
+      Array.from({ length: 8 }, (_, i) => engine.renderPageTile('a', i + 1, 1))
+    );
+    expect(tiles.every(Boolean)).toBe(true);
+    expect(sentBytes().sort()).toEqual([0, 1]);
+    expect(loadBlob).toHaveBeenCalledTimes(2);
+    // Both workers keep sharing the pages afterwards
+    FakeWorker.calls = [];
+    await Promise.all(Array.from({ length: 6 }, (_, i) => engine.renderPageTile('a', i + 1, 2)));
+    expect(new Set(FakeWorker.calls.map((c) => c.worker)).size).toBe(2);
+  });
+
+  it('keeps a large PDF in a single worker', async () => {
+    loadBlob.mockImplementation(async () => new Uint8Array(33 * 1024 * 1024));
+    const engine = await freshEngine();
+    await Promise.all(Array.from({ length: 5 }, (_, i) => engine.renderPageTile('big', i + 1, 1)));
+    expect(FakeWorker.all.length).toBe(1);
+    expect(sentBytes()).toEqual([0]);
+  });
+
+  it('resolves null for a missing blob and keeps serving other requests', async () => {
+    loadBlob.mockImplementation(async (key: string) => (key === 'gone' ? null : new Uint8Array(8)));
+    const engine = await freshEngine();
+    const [gone, links, ok] = await Promise.all([
+      engine.renderPageTile('gone', 1, 1),
+      engine.getPageLinks('gone', 1),
+      engine.renderPageTile('a', 1, 1),
+    ]);
+    expect(gone).toBeNull();
+    expect(links).toEqual([]);
+    expect(ok).not.toBeNull();
+  });
+});
