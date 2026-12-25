@@ -773,11 +773,12 @@ export function App() {
   }, [showToast]);
 
   // Page Manager actions (FR-PDF-04, FR-INK-07)
-  const handleInsertPageAfter = (
+  const handleInsertPageAfter = useCallback((
     index: number,
     template: PaperTemplate,
     theme: PaperTheme
   ) => {
+    const activeNote = activeNoteRef.current;
     if (!activeNote) return;
     const prevKey = activeNote.pages[index]?.orderKey ?? null;
     const nextKey = activeNote.pages[index + 1]?.orderKey ?? null;
@@ -797,9 +798,10 @@ export function App() {
       true
     );
     showToast(`Inserted ${template} page after Page ${index + 1}`);
-  };
+  }, [persistNote, showToast]);
 
-  const handleDuplicatePage = (index: number) => {
+  const handleDuplicatePage = useCallback((index: number) => {
+    const activeNote = activeNoteRef.current;
     if (!activeNote) return;
     const src = activeNote.pages[index];
     if (!src) return;
@@ -844,17 +846,19 @@ export function App() {
       [copyId],
       true
     );
-  };
+  }, [persistNote]);
 
-  const handleMovePage = (fromIndex: number, toIndex: number) => {
+  const handleMovePage = useCallback((fromIndex: number, toIndex: number) => {
+    const activeNote = activeNoteRef.current;
     if (!activeNote || toIndex < 0 || toIndex >= activeNote.pages.length) return;
     const nextPages = [...activeNote.pages];
     const [moved] = nextPages.splice(fromIndex, 1);
     nextPages.splice(toIndex, 0, moved);
     persistNote({ ...activeNote, updatedAt: Date.now(), pages: nextPages }, undefined, true);
-  };
+  }, [persistNote]);
 
-  const handleDeletePage = (index: number) => {
+  const handleDeletePage = useCallback((index: number) => {
+    const activeNote = activeNoteRef.current;
     if (!activeNote || activeNote.pages.length <= 1) return;
     setConfirmDialog({
       title: `Delete Page ${index + 1}?`,
@@ -868,14 +872,15 @@ export function App() {
         setConfirmDialog(null);
       },
     });
-  };
+  }, [persistNote]);
 
-  const handleChangePageTemplate = (
+  const handleChangePageTemplate = useCallback((
     index: number,
     template: PaperTemplate,
     theme: PaperTheme,
     applyToAll: boolean
   ) => {
+    const activeNote = activeNoteRef.current;
     if (!activeNote) return;
     const nextPages = activeNote.pages.map((p, i) => {
       if (!applyToAll && i !== index) return p;
@@ -891,7 +896,7 @@ export function App() {
         ? `Applied ${template} template to all template pages`
         : `Switched Page ${index + 1} to ${template} paper`
     );
-  };
+  }, [persistNote, showToast]);
 
   // Full-Library Backup / Restore & Chromium local-folder auto-backup
   const handleExportFullBackup = async (preferShare: boolean) => {
@@ -1131,6 +1136,9 @@ export function App() {
   );
   const handleOpenPageManager = useCallback((idx: number) => setPageManagerPageIdx(idx), []);
   const handleOpenExport = useCallback((idx: number) => setExportPageIdx(idx), []);
+  const handleClosePageManager = useCallback(() => setPageManagerPageIdx(null), []);
+  const handleJumpToPage = useCallback((idx: number) => setJumpToPageRequest(idx), []);
+  const handleCloseExport = useCallback(() => setExportPageIdx(null), []);
   const handleClearJumpRequest = useCallback(() => setJumpToPageRequest(null), []);
 
   if (!hydrated) {
@@ -1391,11 +1399,11 @@ export function App() {
       )}
 
       {activeNote && pageManagerPageIdx !== null && (
-        <PageManagerModal
+        <MemoPageManagerModal
           note={activeNote}
           activePageIndex={pageManagerPageIdx}
-          onClose={() => setPageManagerPageIdx(null)}
-          onJumpToPage={(idx) => setJumpToPageRequest(idx)}
+          onClose={handleClosePageManager}
+          onJumpToPage={handleJumpToPage}
           onInsertPageAfter={handleInsertPageAfter}
           onDuplicatePage={handleDuplicatePage}
           onMovePage={handleMovePage}
@@ -1405,10 +1413,10 @@ export function App() {
       )}
 
       {activeNote && exportPageIdx !== null && (
-        <ExportModal
+        <MemoExportModal
           note={activeNote}
           activePageIndex={exportPageIdx}
-          onClose={() => setExportPageIdx(null)}
+          onClose={handleCloseExport}
           onToast={showToast}
         />
       )}
@@ -1469,6 +1477,9 @@ const NO_NOTES: NoteSummary[] = [];
 
 // App re-renders on every toast, recording tick and modal toggle; none of those concern the open editor.
 const MemoNoteEditor = memo(NoteEditor);
+// One tile per page (300+ for a textbook PDF), so the same applies while these sheets are open.
+const MemoPageManagerModal = memo(PageManagerModal);
+const MemoExportModal = memo(ExportModal);
 
 /**
  * True when both lists look the same to the sidebar, which only derives counts and tags. Lets a
