@@ -166,6 +166,9 @@ function drawPaperTemplatePdf(page: PDFPage, desc: PageDescriptor): void {
   }
 }
 
+/** Longest canvas side and thus area (4096² px) that iOS Safari still rasterizes. */
+const MAX_RASTER_SIDE_PX = 4096;
+
 /**
  * Normalizes cropped or WebP images to PNG bytes via OffscreenCanvas when available.
  */
@@ -188,12 +191,18 @@ async function prepareImageForPdf(
       const sy = Math.max(0, Math.round(crop.y * bmp.height));
       const sw = Math.max(1, Math.min(bmp.width - sx, Math.round(crop.w * bmp.width)));
       const sh = Math.max(1, Math.min(bmp.height - sy, Math.round(crop.h * bmp.height)));
-      const canvas = new OffscreenCanvas(sw, sh);
+      // Camera originals can exceed the canvas limit; failing here would export them uncropped.
+      const fit = Math.min(1, MAX_RASTER_SIDE_PX / Math.max(sw, sh));
+      const outW = Math.max(1, Math.round(sw * fit));
+      const outH = Math.max(1, Math.round(sh * fit));
+      const canvas = new OffscreenCanvas(outW, outH);
       const ctx = canvas.getContext('2d');
       if (ctx) {
-        ctx.drawImage(bmp, sx, sy, sw, sh, 0, 0, sw, sh);
+        ctx.drawImage(bmp, sx, sy, sw, sh, 0, 0, outW, outH);
         bmp.close();
         const blob = await canvas.convertToBlob({ type: 'image/png' });
+        // WebKit counts canvas memory against a small budget until GC runs; hand it back now.
+        canvas.width = canvas.height = 0;
         return { bytes: new Uint8Array(await blob.arrayBuffer()), isPng: true };
       }
       bmp.close();
@@ -204,9 +213,6 @@ async function prepareImageForPdf(
 
   return isPng || isJpg ? { bytes, isPng } : null;
 }
-
-/** Longest canvas side and thus area (4096² px) that iOS Safari still rasterizes. */
-const MAX_RASTER_SIDE_PX = 4096;
 
 /**
  * Fallback 3x rasterizer for text lines containing glyphs absent from DejaVuSans (e.g., CJK / emoji).

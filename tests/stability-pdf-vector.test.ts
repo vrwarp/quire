@@ -220,6 +220,43 @@ describe('pdfVectorBuilder stability', () => {
     expect(await pageContent(out, 1)).toContain('Tj');
   });
 
+  it('keeps the crop of photos larger than the iOS canvas limit and frees each canvas', async () => {
+    const canvases: Array<{ width: number; height: number; drawnTo?: number[] }> = [];
+    vi.stubGlobal('createImageBitmap', async () => ({ width: 8064, height: 6048, close() {} }));
+    vi.stubGlobal(
+      'OffscreenCanvas',
+      class {
+        drawnTo?: number[];
+        constructor(
+          public width: number,
+          public height: number
+        ) {
+          if (width * height > 4096 * 4096) throw new Error('canvas too large');
+          canvases.push(this);
+        }
+        getContext() {
+          return { drawImage: (...a: unknown[]) => (this.drawnTo = a.slice(5) as number[]) };
+        }
+        async convertToBlob() {
+          return { arrayBuffer: async () => PNG_1PX.slice().buffer };
+        }
+      }
+    );
+    try {
+      const note = createNewNote(DEFAULT_SETTINGS, null, 'T');
+      const pageId = note.pages[0].pageId;
+      const crop = { x: 0, y: 0, w: 1, h: 0.9 };
+      const box = { x: 0, y: 0, width: 50, height: 50, rotation: 0 };
+      note.imagesByPage = { [pageId]: [{ id: 'i', pageId, blobKey: 'img', crop, ...box }] };
+      await build(note, { img: PNG_1PX });
+      expect(canvases).toHaveLength(1);
+      expect(canvases[0].drawnTo).toEqual([0, 0, 4096, 2765]);
+      expect(canvases[0].width).toBe(0);
+    } finally {
+      vi.unstubAllGlobals();
+    }
+  });
+
   describe('text the fonts cannot encode', () => {
     const textNote = (plainText: string): NoteDocument => {
       const note = createNewNote(DEFAULT_SETTINGS, null, 'T');
