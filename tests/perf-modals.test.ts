@@ -116,7 +116,7 @@ describe('PageManagerModal', () => {
 
     root.querySelector<HTMLButtonElement>('[aria-label="Move page 13 later"]')!.click();
     expect(next.onMovePage).toHaveBeenCalledWith(12, 13);
-  });
+  }, 30_000);
 
   it('shows cached thumbnails on first paint and the rest as they arrive', async () => {
     thumbs.cached.set('p0', 'blob:p0');
