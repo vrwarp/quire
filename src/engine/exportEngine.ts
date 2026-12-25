@@ -5,7 +5,7 @@ import { drawPaperTemplateCanvas } from './paperTemplate';
 import { buildVectorPdfBytes } from './pdfVectorBuilder';
 import { quireStorage } from './storage';
 import { pdfEngine } from './pdfEngine';
-import { mergeNoteVersions } from './syncEngine';
+import { mergeNoteVersions, withFreshPageIds } from './syncEngine';
 import { logDiagnostic } from './diagnostics';
 import type { ExportWorkerRequest, ExportWorkerResponse } from '../workers/export.worker';
 
@@ -437,8 +437,9 @@ export async function importQuireArchive(
       await quireStorage.saveNote(merged);
       importedNotes.push(merged);
       if (conflictCopy) {
-        await quireStorage.saveNote(conflictCopy);
-        conflictCopies.push(conflictCopy);
+        const copy = withFreshPageIds(conflictCopy);
+        await quireStorage.saveNote(copy);
+        conflictCopies.push(copy);
       }
     }
   }

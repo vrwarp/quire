@@ -183,17 +183,28 @@ export function decodeLatestWalFrame(walBytes: Uint8Array): PagePayload | null {
   while (offset + 8 <= walBytes.byteLength) {
     const len = view.getUint32(offset, true);
     const expectedHash = view.getUint32(offset + 4, true);
-    if (len === 0 || offset + 8 + len > walBytes.byteLength) {
-      break; // Truncated tail frame from crash
+    if (len > 0 && offset + 8 + len <= walBytes.byteLength) {
+      const slice = walBytes.subarray(offset + 8, offset + 8 + len);
+      if (fnv1a32(slice) === expectedHash) {
+        latestSlice = slice;
+        offset += 8 + len;
+        continue;
+      }
     }
-    const slice = walBytes.subarray(offset + 8, offset + 8 + len);
-    if (fnv1a32(slice) === expectedHash) {
-      latestSlice = slice;
-    }
-    offset += 8 + len;
+    // Torn frame from a crash or a full disk. Later sessions append after it, so its length
+    // field cannot be trusted: look for the next frame instead of dropping everything newer.
+    offset = findNextWalFrame(view, offset + 1);
   }
 
   return latestSlice ? decodePageQbin(latestSlice) : null;
+}
+
+/** Offset of the next possible frame (its payload starts with the .qbin magic), or the end. */
+function findNextWalFrame(view: DataView, from: number): number {
+  for (let offset = from; offset + 12 <= view.byteLength; offset++) {
+    if (view.getUint32(offset + 8, true) === MAGIC) return offset;
+  }
+  return view.byteLength;
 }
 
 function fnv1a32(bytes: Uint8Array): number {
