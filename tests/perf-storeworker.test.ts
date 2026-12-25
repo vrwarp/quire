@@ -274,3 +274,28 @@ describe('storage worker page saves', () => {
     expect(loaded.strokesByPage.empty_p0).toEqual([]);
   });
 });
+
+describe('storage worker note loads', () => {
+  it('hydrates pages concurrently, in page order, with the WAL winning over the snapshot', async () => {
+    const note = makeNote('load', 20);
+    await rpc('saveNote', { note });
+    const [first] = note.pages;
+    note.strokesByPage[first.pageId] = [stroke('newer', first.pageId)];
+    await rpc('saveNote', { note, dirtyPageIds: [first.pageId] });
+    opfs.maxOpen = 0;
+    const loaded = await rpc<NoteDocument>('loadNote', { noteId: 'load' });
+    expect(opfs.maxOpen).toBeGreaterThan(1);
+    expect(opfs.maxOpen).toBeLessThanOrEqual(8);
+    expect(loaded).toEqual(note);
+    expect(Object.keys(loaded.imagesByPage)).toEqual(note.pages.map((p) => p.pageId));
+    expect(await rpc('loadAllNotes')).toEqual([loaded]);
+  });
+
+  it('closes every handle before reporting a corrupt page', async () => {
+    const note = makeNote('corrupt', 12);
+    await rpc('saveNote', { note });
+    (dir('pages').entries.get('corrupt_p1.qbin') as FakeFile).data[0] ^= 0xff;
+    await expect(rpc('loadNote', { noteId: 'corrupt' })).rejects.toThrow('invalid magic');
+    expect(opfs.open).toBe(0);
+  });
+});

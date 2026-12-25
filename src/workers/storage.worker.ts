@@ -409,6 +409,23 @@ async function loadPagePayload(pageId: string): Promise<PagePayload> {
   return { pageId, strokes: [], textBoxes: [], images: [] };
 }
 
+async function hydrateNote(summary: NoteSummary): Promise<NoteDocument> {
+  const payloads = new Map<string, PagePayload>();
+  await forEachConcurrent([...new Set(summary.pages.map((p) => p.pageId))], async (pageId) => {
+    payloads.set(pageId, await loadPagePayload(pageId));
+  });
+  const strokesByPage: NoteDocument['strokesByPage'] = {};
+  const textBoxesByPage: NoteDocument['textBoxesByPage'] = {};
+  const imagesByPage: NoteDocument['imagesByPage'] = {};
+  for (const { pageId } of summary.pages) {
+    const payload = payloads.get(pageId)!;
+    strokesByPage[pageId] = payload.strokes;
+    textBoxesByPage[pageId] = payload.textBoxes;
+    imagesByPage[pageId] = payload.images;
+  }
+  return { ...summary, strokesByPage, textBoxesByPage, imagesByPage };
+}
+
 function isEmptyPayload(payload: PagePayload): boolean {
   return (
     payload.strokes.length === 0 &&
@@ -647,30 +664,14 @@ async function handleRpc(method: string, params: Record<string, unknown> = {}): 
       const noteId = String(params.noteId);
       const row = db.selectObject('SELECT * FROM notes WHERE id = ?', [noteId]);
       if (!row) return null;
-      const summary = rowToSummary(row);
-      const strokesByPage: NoteDocument['strokesByPage'] = {};
-      const textBoxesByPage: NoteDocument['textBoxesByPage'] = {};
-      const imagesByPage: NoteDocument['imagesByPage'] = {};
-      for (const p of summary.pages) {
-        const payload = await loadPagePayload(p.pageId);
-        strokesByPage[p.pageId] = payload.strokes;
-        textBoxesByPage[p.pageId] = payload.textBoxes;
-        imagesByPage[p.pageId] = payload.images;
-      }
-      return {
-        ...summary,
-        strokesByPage,
-        textBoxesByPage,
-        imagesByPage,
-      } satisfies NoteDocument;
+      return await hydrateNote(rowToSummary(row));
     }
 
     case 'loadAllNotes': {
       const summaries = (await handleRpc('loadNoteSummaries')) as NoteSummary[];
       const docs: NoteDocument[] = [];
       for (const s of summaries) {
-        const doc = (await handleRpc('loadNote', { noteId: s.id })) as NoteDocument | null;
-        if (doc) docs.push(doc);
+        docs.push(await hydrateNote(s));
       }
       return docs;
     }
