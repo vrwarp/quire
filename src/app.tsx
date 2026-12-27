@@ -56,6 +56,7 @@ import {
   type PwaUpdateController,
 } from './engine/pwa';
 import { logDiagnostic } from './engine/diagnostics';
+import { inputTraceRecorder } from './engine/inputRecorder';
 import { LibrarySidebar, type LibraryFilter } from './components/LibrarySidebar';
 import { NoteEditor } from './components/NoteEditor';
 import {
@@ -462,6 +463,10 @@ export function App() {
     window.addEventListener('popstate', onPopState);
     return () => window.removeEventListener('popstate', onPopState);
   }, [openNoteById]);
+
+  useEffect(() => {
+    if (hydrated && !settings.recordInputTrace) inputTraceRecorder.stopLaunchWatch();
+  }, [hydrated, settings.recordInputTrace]);
 
   // Register Workbox Service Worker with safe update prompt
   useEffect(() => {

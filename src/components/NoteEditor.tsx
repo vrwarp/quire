@@ -587,6 +587,9 @@ export function NoteEditor({
       // sends one on every zoom or page change) would drop its points in the worker, which then
       // ignores the rest of the stroke; whoever ends a stroke resets activeStrokeRef first.
       if (msg.type === 'clear' && msg.seq === undefined && activeStrokeRef.current) return;
+      if (inputTraceRecorder.isActive && (msg.type === 'wet-start' || msg.type === 'wet-append')) {
+        msg.sentAt = Date.now();
+      }
       postToWetSurface(msg);
       if (msg.type === 'lasso-overlay') {
         lassoOverlayRef.current = msg.liftedStrokes.length > 0 ? msg : null;
@@ -703,6 +706,13 @@ export function NoteEditor({
               offscreenCanvasActive: true,
               rendererBackend: ev.data.backend,
             }));
+          } else if (ev.data?.type === 'ink-late') {
+            inputTraceRecorder.recordDecision(
+              ArbitrationDecision.INK_LATE,
+              0,
+              ev.data.delayMs,
+              ev.data.paintMs
+            );
           } else if (ev.data?.type === 'telemetry') {
             // Update latency badge via direct DOM ref so active 120 Hz strokes cause ZERO Preact VDOM re-renders!
             // Paced: a changed badge re-lays out the header, and a steady stroke can report
@@ -1421,10 +1431,12 @@ export function NoteEditor({
       onUndo: () => {
         inputTraceRecorder.recordDecision(ArbitrationDecision.UNDO_2F, 0, 0, 0, InputTypeCode.TOUCH);
         performUndo(true);
+        inputTraceRecorder.recordHistoryTiming();
       },
       onRedo: () => {
         inputTraceRecorder.recordDecision(ArbitrationDecision.REDO_3F, 0, 0, 0, InputTypeCode.TOUCH);
         performRedo(true);
+        inputTraceRecorder.recordHistoryTiming();
       },
       // Every two-finger tap also arms the pinch on the same touchstart, and a glancing tap can
       // nudge it into a scroll, so only a pinch that is really zooming may veto the tap (the
