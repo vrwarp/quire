@@ -40,6 +40,8 @@ export type InkWorkerMessage =
       offsetY: number;
       zoom: number;
       point: StrokePoint;
+      /** Wall clock, set only while an input trace is recorded: late paints are then reported. */
+      sentAt?: number;
     }
   | {
       type: 'wet-append';
@@ -49,6 +51,7 @@ export type InkWorkerMessage =
       zoom: number;
       newPoints: StrokePoint[];
       predicted: StrokePoint[];
+      sentAt?: number;
     }
   | {
       type: 'wet-trim';
@@ -139,6 +142,11 @@ const PAINT_BUDGET_MS = 8;
 let lastPaintMs = 0;
 let prevPaintMs = 0;
 let catchUpTimer = 0;
+
+/** Ink on screen later than this after the main thread sent it is reported to the input trace. */
+const LATE_INK_MS = 25;
+/** `sentAt` of the oldest ink not painted yet, 0 when untracked. */
+let unpaintedSince = 0;
 
 /** Present times of the last second as a ring (240 Hz worst case fits comfortably). */
 const PRESENT_RING = 512;
@@ -731,6 +739,11 @@ function paintScene() {
   prevPaintMs = lastPaintMs;
   lastPaintMs = performance.now() - t0;
   recordPresent(t0);
+  if (unpaintedSince > 0) {
+    const delayMs = Date.now() - unpaintedSince;
+    unpaintedSince = 0;
+    if (delayMs >= LATE_INK_MS) self.postMessage({ type: 'ink-late', delayMs, paintMs: lastPaintMs });
+  }
 }
 
 /** Paints right away, or once after the already queued messages when painting cannot keep up. */
@@ -815,6 +828,7 @@ self.onmessage = (event: MessageEvent<InkWorkerMessage>) => {
     wetWidth = msg.width;
     wetPaperTheme = msg.paperTheme;
     wetPoints = [msg.point];
+    unpaintedSince = msg.sentAt ?? 0;
     wetMinX = msg.point.x;
     wetMinY = msg.point.y;
     wetMaxX = msg.point.x;
@@ -825,6 +839,7 @@ self.onmessage = (event: MessageEvent<InkWorkerMessage>) => {
 
   if (msg.type === 'wet-append') {
     if (msg.seq !== activeSeq || wetPoints.length === 0) return;
+    if (unpaintedSince === 0) unpaintedSince = msg.sentAt ?? 0;
     for (let i = 0; i < msg.newPoints.length; i++) {
       const p = msg.newPoints[i];
       wetPoints.push(p);

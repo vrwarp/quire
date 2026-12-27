@@ -35,6 +35,9 @@ const NO_BUFFER = new Float64Array(0);
 const HEARTBEAT_MS = 50;
 /** Shorter gaps between heartbeats are ordinary frames and timer jitter. */
 const STALL_MIN_MS = 150;
+/** Two frames at 60 Hz: anything longer is visible while writing. */
+const LATE_FRAME_MS = 32;
+const MAX_LAUNCH_STALLS = 100;
 
 export class InputTraceRecorder {
   private worker: Worker | null = null;
@@ -49,6 +52,10 @@ export class InputTraceRecorder {
   private idleFlushTimer = 0;
   private heartbeatTimer = 0;
   private lastBeat = 0;
+  private frameId = 0;
+  private lastFrame = 0;
+  /** Freezes seen before a note was open, as start/end pairs: attach() moves them into the trace. */
+  private launchStalls: number[] = [];
 
   private reqSeq = 1;
   private pendingStats = new Map<number, (stats: InputRecorderStats | null) => void>();
@@ -131,7 +138,7 @@ export class InputTraceRecorder {
   }
 
   attach(target: HTMLElement, getContextFlags: () => number): void {
-    this.detach();
+    if (this.active) this.detach();
     if (!this.ensureWorker()) return;
 
     this.target = target;
@@ -156,9 +163,44 @@ export class InputTraceRecorder {
     // leading up to whatever went wrong) with it: push them to durable storage on the way out.
     window.addEventListener('pagehide', this.onPageHidden);
     document.addEventListener('visibilitychange', this.onPageHidden);
+    // Attaching runs at the end of opening a note: catch a freeze that is still in progress
+    if (this.heartbeatTimer) this.onHeartbeat();
+    else this.startHeartbeat();
+    const early = this.launchStalls;
+    this.launchStalls = [];
+    for (let i = 0; i < early.length; i += 2) this.recordStall(early[i], early[i + 1]);
+  }
+
+  /**
+   * Watches for freezes from the moment the app loads, before settings or a note are available.
+   * attach() keeps the result; stopLaunchWatch() drops it when tracing turns out to be off.
+   */
+  startLaunchWatch(): void {
+    if (this.heartbeatTimer) return;
+    document.addEventListener('visibilitychange', this.onLaunchVisibility);
+    this.startHeartbeat();
+  }
+
+  stopLaunchWatch(): void {
+    if (this.active) return;
+    this.stopHeartbeat();
+    this.launchStalls = [];
+  }
+
+  private startHeartbeat(): void {
     this.lastBeat = performance.now();
     this.heartbeatTimer = window.setInterval(this.onHeartbeat, HEARTBEAT_MS);
   }
+
+  private stopHeartbeat(): void {
+    window.clearInterval(this.heartbeatTimer);
+    this.heartbeatTimer = 0;
+    document.removeEventListener('visibilitychange', this.onLaunchVisibility);
+  }
+
+  private onLaunchVisibility = () => {
+    this.lastBeat = performance.now();
+  };
 
   detach(): void {
     if (this.target) {
@@ -179,7 +221,8 @@ export class InputTraceRecorder {
     }
     this.persist();
     window.clearTimeout(this.idleFlushTimer);
-    window.clearInterval(this.heartbeatTimer);
+    if (this.active) this.stopHeartbeat();
+    this.stopFrameWatch();
     this.target = null;
     this.getContextFlags = null;
     this.active = false;
@@ -229,19 +272,43 @@ export class InputTraceRecorder {
     });
   }
 
+  private onFrame = () => {
+    const now = performance.now();
+    const gap = now - this.lastFrame;
+    this.lastFrame = now;
+    if (gap > LATE_FRAME_MS) this.recordDecision(ArbitrationDecision.FRAME_LATE, 0, Math.round(gap));
+    this.frameId = requestAnimationFrame(this.onFrame);
+  };
+
+  private startFrameWatch(): void {
+    this.stopFrameWatch();
+    this.lastFrame = performance.now();
+    this.frameId = requestAnimationFrame(this.onFrame);
+  }
+
+  private stopFrameWatch(): void {
+    if (this.frameId) cancelAnimationFrame(this.frameId);
+    this.frameId = 0;
+  }
+
   private onHeartbeat = () => {
     const now = performance.now();
     const since = this.lastBeat;
     this.lastBeat = now;
     // Browsers slow or stop timers in the background: that is not a freeze
     if (now - since < STALL_MIN_MS || document.visibilityState === 'hidden') return;
+    if (this.active) this.recordStall(since, now);
+    else if (this.launchStalls.length < MAX_LAUNCH_STALLS * 2) this.launchStalls.push(since, now);
+  };
+
+  private recordStall(start: number, end: number): void {
     this.pushRaw(
-      now,
-      since,
+      end,
+      start,
       InputEventKind.DECISION,
       0,
       InputTypeCode.UNKNOWN,
-      Math.round(now - since),
+      Math.round(end - start),
       0,
       0,
       0,
@@ -253,7 +320,7 @@ export class InputTraceRecorder {
       this.getContextFlags ? this.getContextFlags() : 0,
       ArbitrationDecision.MAIN_THREAD_STALL
     );
-  };
+  }
 
   flush(): void {
     if (this.writeCount === 0) return;
@@ -371,6 +438,7 @@ export class InputTraceRecorder {
   }
 
   private onPageHidden = (e: Event) => {
+    this.stopFrameWatch();
     this.lastBeat = performance.now(); // Time spent in the background is not a freeze
     if (e.type === 'visibilitychange' && document.visibilityState !== 'hidden') return;
     this.persist();
@@ -544,16 +612,20 @@ export class InputTraceRecorder {
     );
   }
 
-  private onPointerDown = (e: PointerEvent) =>
+  private onPointerDown = (e: PointerEvent) => {
     this.recordPointerEvent(e, InputEventKind.POINTER_DOWN);
+    if (e.pointerType === 'pen') this.startFrameWatch();
+  };
   private onPointerMove = (e: PointerEvent) =>
     this.recordPointerEvent(e, InputEventKind.POINTER_MOVE);
   private onPointerUp = (e: PointerEvent) => {
     this.recordPointerEvent(e, InputEventKind.POINTER_UP);
+    if (e.pointerType === 'pen') this.stopFrameWatch();
     this.scheduleIdleFlush();
   };
   private onPointerCancel = (e: PointerEvent) => {
     this.recordPointerEvent(e, InputEventKind.POINTER_CANCEL);
+    if (e.pointerType === 'pen') this.stopFrameWatch();
     this.scheduleIdleFlush();
   };
   private onTouchStart = (e: TouchEvent) =>

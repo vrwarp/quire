@@ -357,4 +357,37 @@ describe('input recorder main-thread shim', () => {
       vi.useRealTimers();
     }
   });
+
+  it('keeps freezes from before a note was open, and stops watching when tracing is off', async () => {
+    vi.useFakeTimers();
+    const now = vi.spyOn(performance, 'now').mockImplementation(() => Date.now());
+    try {
+      const rec = await makeRecorder();
+      rec.startLaunchWatch();
+      const start = Date.now();
+      vi.setSystemTime(start + 700);
+      vi.advanceTimersByTime(100);
+      rec.attach(document.createElement('div'), () => 0);
+      rec.flush();
+      const chunk = FakeWorker.all[0].sent[0] as Extract<
+        InputRecorderToWorkerMessage,
+        { type: 'chunk' }
+      >;
+      const buf = new Float64Array(chunk.buffer);
+      expect(chunk.count).toBe(1);
+      expect(buf[1]).toBe(start);
+      expect(buf[15]).toBe(ArbitrationDecision.MAIN_THREAD_STALL);
+      rec.detach();
+      expect(vi.getTimerCount()).toBe(0);
+
+      const off = await makeRecorder();
+      off.startLaunchWatch();
+      off.stopLaunchWatch();
+      expect(vi.getTimerCount()).toBe(0);
+      expect(FakeWorker.all).toHaveLength(0);
+    } finally {
+      now.mockRestore();
+      vi.useRealTimers();
+    }
+  });
 });

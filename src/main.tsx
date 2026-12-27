@@ -3,9 +3,11 @@ import './styles/index.css';
 import { App } from './app';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { installGlobalDiagnostics } from './engine/diagnostics';
+import { inputTraceRecorder } from './engine/inputRecorder';
 import { installChromeInsets } from './engine/safeArea';
 
 installGlobalDiagnostics();
+inputTraceRecorder.startLaunchWatch();
 installChromeInsets();
 
 // A file dropped anywhere except on a page would make the browser open it in place of the app,

@@ -104,7 +104,7 @@ export const ArbitrationDecision = {
   THUMB_ERASER_CANCEL: 18,
   /** A two-finger drag (already `PINCH_STARTED`, scrolling) crossed the slop and began zooming. */
   PINCH_ZOOM_BEGAN: 19,
-  // 20-23 time what follows an Undo/Redo tap and any freeze, to tell slow app code from slow
+  // 20-25 time what follows an Undo/Redo tap and any freeze, to tell slow app code from slow
   // painting and from touches that were delivered late.
   /** The undo/redo handler returned (the re-render may still be pending). */
   HISTORY_APPLIED: 20,
@@ -114,6 +114,10 @@ export const ArbitrationDecision = {
   HISTORY_PAINTED: 22,
   /** The main thread did not run between `ets` and `t`; `x` is that time in ms. */
   MAIN_THREAD_STALL: 23,
+  /** Live ink was painted late: `x` is ms from sending it to the ink worker, `y` the paint alone. */
+  INK_LATE: 24,
+  /** A frame was dropped while the pen was down: `x` is the ms between two animation frames. */
+  FRAME_LATE: 25,
 } as const;
 
 export type ArbitrationDecisionCode =
@@ -144,6 +148,8 @@ export const DECISION_NAMES: Record<number, string> = {
   [ArbitrationDecision.HISTORY_FRAME]: 'history-frame',
   [ArbitrationDecision.HISTORY_PAINTED]: 'history-painted',
   [ArbitrationDecision.MAIN_THREAD_STALL]: 'main-thread-stall',
+  [ArbitrationDecision.INK_LATE]: 'ink-late',
+  [ArbitrationDecision.FRAME_LATE]: 'frame-late',
 };
 
 export interface InputRecorderStats {
