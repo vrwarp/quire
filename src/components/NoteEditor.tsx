@@ -1421,10 +1421,12 @@ export function NoteEditor({
       onUndo: () => {
         inputTraceRecorder.recordDecision(ArbitrationDecision.UNDO_2F, 0, 0, 0, InputTypeCode.TOUCH);
         performUndo(true);
+        inputTraceRecorder.recordHistoryTiming();
       },
       onRedo: () => {
         inputTraceRecorder.recordDecision(ArbitrationDecision.REDO_3F, 0, 0, 0, InputTypeCode.TOUCH);
         performRedo(true);
+        inputTraceRecorder.recordHistoryTiming();
       },
       // Every two-finger tap also arms the pinch on the same touchstart, and a glancing tap can
       // nudge it into a scroll, so only a pinch that is really zooming may veto the tap (the

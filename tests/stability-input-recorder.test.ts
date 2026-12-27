@@ -310,4 +310,51 @@ describe('input recorder main-thread shim', () => {
     expect(new Float64Array(chunk.buffer)[3]).toBe(CHUNK_CAPACITY);
     rec.detach();
   });
+
+  it('times an undo and any freeze, but not time spent in the background', async () => {
+    vi.useFakeTimers();
+    const now = vi.spyOn(performance, 'now').mockImplementation(() => Date.now());
+    try {
+      const rec = await makeRecorder();
+      rec.attach(document.createElement('div'), () => 0);
+      const decisions = () => {
+        rec.flush();
+        return FakeWorker.all[0].sent.flatMap((m) => {
+          if (m.type !== 'chunk') return [];
+          const buf = new Float64Array(m.buffer);
+          return Array.from({ length: m.count }, (_, r) => ({
+            code: buf[r * RECORD_STRIDE + 15],
+            ms: buf[r * RECORD_STRIDE + 5],
+          }));
+        });
+      };
+      const block = (ms: number) => vi.setSystemTime(Date.now() + ms);
+      vi.advanceTimersByTime(500);
+      rec.recordHistoryTiming();
+      vi.advanceTimersByTime(100);
+      expect(decisions().map((d) => d.code)).toEqual([
+        ArbitrationDecision.HISTORY_APPLIED,
+        ArbitrationDecision.HISTORY_FRAME,
+        ArbitrationDecision.HISTORY_PAINTED,
+      ]);
+
+      block(5000); // Suspended in the background: the page hears about it before timers resume
+      document.dispatchEvent(new Event('visibilitychange'));
+      vi.advanceTimersByTime(100);
+      expect(decisions()).toHaveLength(3);
+
+      block(500);
+      vi.advanceTimersByTime(100);
+      const stall = decisions()[3];
+      expect(stall.code).toBe(ArbitrationDecision.MAIN_THREAD_STALL);
+      expect(stall.ms).toBeGreaterThanOrEqual(500);
+      expect(stall.ms).toBeLessThanOrEqual(600);
+
+      rec.detach();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      now.mockRestore();
+      vi.useRealTimers();
+    }
+  });
 });

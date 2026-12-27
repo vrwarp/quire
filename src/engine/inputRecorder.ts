@@ -32,6 +32,10 @@ type SafariGestureEvent = Event & { scale?: number; clientX?: number; clientY?: 
 
 const NO_BUFFER = new Float64Array(0);
 
+const HEARTBEAT_MS = 50;
+/** Shorter gaps between heartbeats are ordinary frames and timer jitter. */
+const STALL_MIN_MS = 150;
+
 export class InputTraceRecorder {
   private worker: Worker | null = null;
   private active = false;
@@ -43,6 +47,8 @@ export class InputTraceRecorder {
   private writeCount = 0;
   private pool: Float64Array[] = [];
   private idleFlushTimer = 0;
+  private heartbeatTimer = 0;
+  private lastBeat = 0;
 
   private reqSeq = 1;
   private pendingStats = new Map<number, (stats: InputRecorderStats | null) => void>();
@@ -150,6 +156,8 @@ export class InputTraceRecorder {
     // leading up to whatever went wrong) with it: push them to durable storage on the way out.
     window.addEventListener('pagehide', this.onPageHidden);
     document.addEventListener('visibilitychange', this.onPageHidden);
+    this.lastBeat = performance.now();
+    this.heartbeatTimer = window.setInterval(this.onHeartbeat, HEARTBEAT_MS);
   }
 
   detach(): void {
@@ -171,6 +179,7 @@ export class InputTraceRecorder {
     }
     this.persist();
     window.clearTimeout(this.idleFlushTimer);
+    window.clearInterval(this.heartbeatTimer);
     this.target = null;
     this.getContextFlags = null;
     this.active = false;
@@ -209,6 +218,42 @@ export class InputTraceRecorder {
       decision
     );
   }
+
+  /** Call right after an undo/redo ran: marks when it was applied, rendered and painted. */
+  recordHistoryTiming(): void {
+    if (!this.active) return;
+    this.recordDecision(ArbitrationDecision.HISTORY_APPLIED);
+    requestAnimationFrame(() => {
+      this.recordDecision(ArbitrationDecision.HISTORY_FRAME);
+      window.setTimeout(() => this.recordDecision(ArbitrationDecision.HISTORY_PAINTED), 0);
+    });
+  }
+
+  private onHeartbeat = () => {
+    const now = performance.now();
+    const since = this.lastBeat;
+    this.lastBeat = now;
+    // Browsers slow or stop timers in the background: that is not a freeze
+    if (now - since < STALL_MIN_MS || document.visibilityState === 'hidden') return;
+    this.pushRaw(
+      now,
+      since,
+      InputEventKind.DECISION,
+      0,
+      InputTypeCode.UNKNOWN,
+      Math.round(now - since),
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      0,
+      this.getContextFlags ? this.getContextFlags() : 0,
+      ArbitrationDecision.MAIN_THREAD_STALL
+    );
+  };
 
   flush(): void {
     if (this.writeCount === 0) return;
@@ -326,6 +371,7 @@ export class InputTraceRecorder {
   }
 
   private onPageHidden = (e: Event) => {
+    this.lastBeat = performance.now(); // Time spent in the background is not a freeze
     if (e.type === 'visibilitychange' && document.visibilityState !== 'hidden') return;
     this.persist();
   };

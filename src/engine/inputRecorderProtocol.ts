@@ -104,6 +104,16 @@ export const ArbitrationDecision = {
   THUMB_ERASER_CANCEL: 18,
   /** A two-finger drag (already `PINCH_STARTED`, scrolling) crossed the slop and began zooming. */
   PINCH_ZOOM_BEGAN: 19,
+  // 20-23 time what follows an Undo/Redo tap and any freeze, to tell slow app code from slow
+  // painting and from touches that were delivered late.
+  /** The undo/redo handler returned (the re-render may still be pending). */
+  HISTORY_APPLIED: 20,
+  /** First animation frame after it: the re-render is done, style and paint come next. */
+  HISTORY_FRAME: 21,
+  /** First task after that frame was painted. */
+  HISTORY_PAINTED: 22,
+  /** The main thread did not run between `ets` and `t`; `x` is that time in ms. */
+  MAIN_THREAD_STALL: 23,
 } as const;
 
 export type ArbitrationDecisionCode =
@@ -130,6 +140,10 @@ export const DECISION_NAMES: Record<number, string> = {
   [ArbitrationDecision.THUMB_ERASER_UP]: 'thumb-eraser-up',
   [ArbitrationDecision.THUMB_ERASER_CANCEL]: 'thumb-eraser-cancel',
   [ArbitrationDecision.PINCH_ZOOM_BEGAN]: 'pinch-zoom-began',
+  [ArbitrationDecision.HISTORY_APPLIED]: 'history-applied',
+  [ArbitrationDecision.HISTORY_FRAME]: 'history-frame',
+  [ArbitrationDecision.HISTORY_PAINTED]: 'history-painted',
+  [ArbitrationDecision.MAIN_THREAD_STALL]: 'main-thread-stall',
 };
 
 export interface InputRecorderStats {
