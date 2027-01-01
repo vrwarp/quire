@@ -32,3 +32,7 @@ E2E_BROWSER=all python3 tests/e2e_validate.py  # Run Playwright Chromium + WebKi
 ```
 
 See [docs/TDD.md](docs/TDD.md) for the complete V1.0 technical design document.
+
+## License
+
+Quire is released under the [MIT License](LICENSE). Bundled third-party components remain under their own licenses.
