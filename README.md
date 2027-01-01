@@ -32,3 +32,7 @@ E2E_BROWSER=all python3 tests/e2e_validate.py  # Run Playwright Chromium + WebKi
 ```
 
 See [docs/TDD.md](docs/TDD.md) for the complete V1.0 technical design document.
+
+## License
+
+Copyright 2026 Benson Tsai. Quire is released under the [Apache License 2.0](LICENSE). Bundled third-party components remain under their own licenses, listed in [THIRD_PARTY_NOTICES.txt](public/THIRD_PARTY_NOTICES.txt), which ships with every build.
