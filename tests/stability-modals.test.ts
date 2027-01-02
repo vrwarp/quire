@@ -176,6 +176,7 @@ describe('SettingsModal restore', () => {
       onExportFullBackup: async () => {},
       onImportFullBackup,
       onPickLocalBackupFolder: async () => {},
+      onInstallApp: () => {},
       onClose: noop,
     });
   const pick = (name = 'backup.quire') => {
@@ -266,6 +267,7 @@ describe('SettingsModal downloads', () => {
         onExportFullBackup: async () => {},
         onImportFullBackup: async () => {},
         onPickLocalBackupFolder: async () => {},
+        onInstallApp: () => {},
         onClose: noop,
       })
     );

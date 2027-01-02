@@ -22,6 +22,8 @@ export default defineConfig({
           '**/fonts/**',
           '**/sqlite3-worker1-*.js',
           '**/sqlite3-opfs-async-proxy-*.js',
+          // Install dialog: loaded on demand in a browser tab, never by the installed app.
+          '**/pwa-install*.js',
         ],
         maximumFileSizeToCacheInBytes: 6 * 1024 * 1024,
       },

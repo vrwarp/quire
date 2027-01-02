@@ -13,9 +13,11 @@
   },
   "dependencies": {
     "@embedpdf/pdfium": "^2.15.1",
+    "@khmyznikov/pwa-install": "^0.7.0",
     "@pdf-lib/fontkit": "^1.1.1",
     "@sqlite.org/sqlite-wasm": "^3.54.1-build1",
     "fflate": "^0.8.3",
+    "lit": "^3.3.3",
     "lucide-preact": "^1.80.0",
     "pdf-lib": "^1.17.1",
     "preact": "^11.1.1",
@@ -26,6 +28,7 @@
   },
   "devDependencies": {
     "@preact/preset-vite": "^2.10.6",
+    "@types/dom-chromium-installation-events": "^101.0.4",
     "@types/node": "^24.19.2",
     "@vitest/coverage-v8": "^5.1.1",
     "jsdom": "^31.0.1",

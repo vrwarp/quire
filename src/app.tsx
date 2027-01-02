@@ -56,6 +56,7 @@ import {
   type PwaUpdateController,
 } from './engine/pwa';
 import { logDiagnostic } from './engine/diagnostics';
+import { openInstallDialog } from './engine/installPrompt';
 import { inputTraceRecorder } from './engine/inputRecorder';
 import { LibrarySidebar, type LibraryFilter } from './components/LibrarySidebar';
 import { NoteEditor } from './components/NoteEditor';
@@ -154,6 +155,13 @@ export function App() {
     window.clearTimeout(toastTimerRef.current);
     toastTimerRef.current = window.setTimeout(() => setToast(null), durationMs);
   }, []);
+
+  const handleInstallApp = useCallback(() => {
+    openInstallDialog().catch((err: unknown) => {
+      logDiagnostic('warn', 'pwa', 'Install dialog did not open', err);
+      showToast("Could not open the install steps. Use your browser's menu to install Quire.");
+    });
+  }, [showToast]);
 
   const refreshStorageHealth = useCallback(async () => {
     try {
@@ -1948,7 +1956,11 @@ export function App() {
 
       {/* Modals & Sheets */}
       {!settings.hasCompletedOnboarding && (
-        <WelcomeSheet settings={settings} onStartWriting={handleCompleteOnboarding} />
+        <WelcomeSheet
+          settings={settings}
+          onStartWriting={handleCompleteOnboarding}
+          onInstallApp={handleInstallApp}
+        />
       )}
 
       {activeNote && pageManagerPageIdx !== null && (
@@ -1985,6 +1997,7 @@ export function App() {
           onExportFullBackup={handleExportFullBackup}
           onImportFullBackup={handleImportFile}
           onPickLocalBackupFolder={handlePickLocalBackupFolder}
+          onInstallApp={handleInstallApp}
           onClose={() => setSettingsOpen(false)}
         />
       )}

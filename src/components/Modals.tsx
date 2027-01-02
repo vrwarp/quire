@@ -12,6 +12,7 @@ import {
   Image as ImageIcon,
   Layers,
   Lock,
+  MonitorDown,
   RefreshCw,
   Share2,
   ShieldCheck,
@@ -41,9 +42,27 @@ import {
   logDiagnostic,
   subscribeDiagnostics,
 } from '../engine/diagnostics';
+import { getInstallTarget, subscribeInstallTarget, type InstallTarget } from '../engine/installPrompt';
 import { inputTraceRecorder } from '../engine/inputRecorder';
 import { MULTI_FINGER_TAP_MAX_MS } from '../engine/inputRouter';
 import type { InputRecorderStats } from '../engine/inputRecorderProtocol';
+
+const INSTALL_LABELS: Record<InstallTarget, string> = {
+  'apple-home-screen': 'Add Quire to Home Screen',
+  'apple-dock': 'Add Quire to Dock',
+  browser: 'Install Quire as an App',
+};
+
+function useInstallTarget(): InstallTarget | null {
+  const [target, setTarget] = useState(getInstallTarget);
+  // Layout effect: Chromium's install offer may arrive between render and a passive effect.
+  useLayoutEffect(() => {
+    const update = () => setTarget(getInstallTarget());
+    update();
+    return subscribeInstallTarget(update);
+  }, []);
+  return target;
+}
 
 /* ============================================================================
    1. Lightweight 1-Screen Welcome Sheet (CUJ 1 — Zero Mandatory Sign-up)
@@ -51,6 +70,7 @@ import type { InputRecorderStats } from '../engine/inputRecorderProtocol';
 export function WelcomeSheet({
   settings,
   onStartWriting,
+  onInstallApp,
 }: {
   settings: AppSettings;
   onStartWriting: (prefs: {
@@ -58,7 +78,9 @@ export function WelcomeSheet({
     theme: PaperTheme;
     scrollDirection: ScrollDirection;
   }) => void;
+  onInstallApp: () => void;
 }) {
+  const installTarget = useInstallTarget();
   const [template, setTemplate] = useState<PaperTemplate>(settings.defaultTemplate);
   const [theme, setTheme] = useState<PaperTheme>(settings.defaultPaperTheme);
   const [scrollDirection, setScrollDirection] = useState<ScrollDirection>(
@@ -141,6 +163,19 @@ export function WelcomeSheet({
         >
           Start Writing
         </button>
+
+        {/* Offered before the first note exists: on Apple devices notes do not move into the app. */}
+        {installTarget && (
+          <button
+            id="btn-welcome-install"
+            type="button"
+            class="btn-secondary"
+            style={{ width: '100%' }}
+            onClick={onInstallApp}
+          >
+            <MonitorDown size={15} /> {INSTALL_LABELS[installTarget]}
+          </button>
+        )}
       </div>
     </div>
   );
@@ -1048,6 +1083,7 @@ export function SettingsModal({
   onExportFullBackup,
   onImportFullBackup,
   onPickLocalBackupFolder,
+  onInstallApp,
   onClose,
 }: {
   settings: AppSettings;
@@ -1059,10 +1095,12 @@ export function SettingsModal({
   onExportFullBackup: (preferShare: boolean) => Promise<void>;
   onImportFullBackup: (file: File) => Promise<void>;
   onPickLocalBackupFolder: () => Promise<void>;
+  onInstallApp: () => void;
   onClose: () => void;
 }) {
   const [busy, setBusy] = useState(restoreJob !== null);
   const [restoreError, setRestoreError] = useState<string | null>(null);
+  const installTarget = useInstallTarget();
   const [checkingUpdate, setCheckingUpdate] = useState(false);
   // Written by InputTracePanel; only read when exporting the diagnostics log.
   const traceStatsRef = useRef<InputRecorderStats | null>(null);
@@ -1478,6 +1516,18 @@ export function SettingsModal({
               <code>.quire</code> backup here before installing, then Restore it inside the Home
               Screen app.
             </div>
+
+            {installTarget && (
+              <button
+                id="btn-settings-install"
+                type="button"
+                class="btn-secondary"
+                style={{ fontSize: '12.5px' }}
+                onClick={onInstallApp}
+              >
+                <MonitorDown size={15} /> {INSTALL_LABELS[installTarget]}
+              </button>
+            )}
 
             <InputTracePanel
               recording={settings.recordInputTrace}

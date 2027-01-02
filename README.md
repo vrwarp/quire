@@ -18,7 +18,7 @@
 - **Crash-Safe App-Level Audio Sync (`src/engine/audio.ts`)**:
   - `O(1)` 10-second OPFS `SyncAccessHandle` chunk appends with SQLite duration/segment checkpointing, `visibilitychange` auto-segmentation, Screen Wake Lock (+ iPadOS `<18.4` video fallback) + OLED Dim Curtain, `preservesPitch`, session rename/delete/export, and an App-level floating recording bar that survives navigating across notes.
 - **Air-Gapped Offline PWA (`src/sw.ts`, `src/engine/pwa.ts`, `index.html`)**:
-  - Workbox two-tier caching (Tier-1 eager App Shell + Ink + SQLite WASM; Tier-2 `requestIdleCallback` warm-up for PDFium-WASM & Unicode export font), safe "Update Ready" prompts, `window.launchQueue` (`file_handlers`) & `POST ?share-target=1` interception, strict `<meta>` CSP (`connect-src 'self' blob: data:`), `ErrorBoundary` with emergency `.quire` export, and local-only Diagnostics log export.
+  - Workbox two-tier caching (Tier-1 eager App Shell + Ink + SQLite WASM; Tier-2 `requestIdleCallback` warm-up for PDFium-WASM & Unicode export font), safe "Update Ready" prompts, on-demand install steps for iPadOS, macOS, Android and Chromium (`src/engine/installPrompt.ts`, [`@khmyznikov/pwa-install`](https://github.com/khmyznikov/pwa-install)), `window.launchQueue` (`file_handlers`) & `POST ?share-target=1` interception, strict `<meta>` CSP (`connect-src 'self' blob: data:`), `ErrorBoundary` with emergency `.quire` export, and local-only Diagnostics log export.
 
 ## Getting Started
 
