@@ -186,6 +186,7 @@ describe('SettingsModal', () => {
     onExportFullBackup: vi.fn(async () => {}),
     onImportFullBackup: vi.fn(async () => {}),
     onPickLocalBackupFolder: vi.fn(async () => {}),
+    onInstallApp: vi.fn(),
     onClose: vi.fn(),
   });
   const stats = (retainedRecords: number) => ({

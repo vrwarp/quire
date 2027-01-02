@@ -4,11 +4,13 @@ import { App } from './app';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { installGlobalDiagnostics } from './engine/diagnostics';
 import { inputTraceRecorder } from './engine/inputRecorder';
+import { captureInstallPrompt } from './engine/installPrompt';
 import { installChromeInsets } from './engine/safeArea';
 
 installGlobalDiagnostics();
 inputTraceRecorder.startLaunchWatch();
 installChromeInsets();
+captureInstallPrompt();
 
 // A file dropped anywhere except on a page would make the browser open it in place of the app,
 // ending an audio recording and dropping queued saves. Page drop targets have already claimed

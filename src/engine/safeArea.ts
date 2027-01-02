@@ -102,7 +102,7 @@ function detectIPad(): boolean {
   return /Macintosh/.test(ua) && navigator.maxTouchPoints > 1;
 }
 
-function detectStandalone(): boolean {
+export function detectStandalone(): boolean {
   const nav = navigator as Navigator & { standalone?: boolean };
   return (
     nav.standalone === true ||

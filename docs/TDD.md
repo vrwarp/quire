@@ -293,7 +293,7 @@ Inside `StorageSyncWorker`, OPFS is structured cleanly so individual pages sync 
 
 ### 7.2 Solving Safari Storage Eviction & PWA Container Isolation
 Two WebKit storage rules on iPadOS must be engineered around explicitly:
-1. **7-Day Script Eviction in Browser Tabs**: Safari’s ITP evicts script storage after 7 days of non-interaction in regular browser tabs, **but exempts installed Home Screen PWAs**. Quire calls `await navigator.storage.persist()` on first interaction and shows a non-blocking prompt encouraging users to **Add to Home Screen** (unlocking standalone full-screen canvas + ~60% disk quota).
+1. **7-Day Script Eviction in Browser Tabs**: Safari’s ITP evicts script storage after 7 days of non-interaction in regular browser tabs, **but exempts installed Home Screen PWAs**. Quire calls `await navigator.storage.persist()` on first interaction and shows a non-blocking prompt encouraging users to **Add to Home Screen** (unlocking standalone full-screen canvas + ~60% disk quota). The Welcome sheet and Settings offer this in browser tabs only, through the lazily loaded `<pwa-install>` dialog (`src/engine/installPrompt.ts`).
 2. **Safari Tab <-> Installed PWA Storage Isolation**: On iPadOS, adding a web app to the Home Screen creates a brand-new sandboxed OPFS container separate from Safari. To ensure Maya doesn’t "lose" a test note written in Safari before installing the PWA:
    - If the user signed in (Passkey / Sign in with Apple), Cloud Sync hydrates the installed PWA automatically.
    - Even *without* an account, clicking "Install to Home Screen" offers a 1-tap **"Transfer Notes Code / `.quire` Bundle"** handoff via short-lived encrypted relay token or Files export.
